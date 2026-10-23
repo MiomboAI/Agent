@@ -1,12 +1,14 @@
 'use strict';
 /*
- * Seven — a Gemini-powered Slack agent running on Dominic.
+ * Supervisor agent — a chat-fronted agent that directs interactive
+ * engine sessions through tmux and supervises them on a heartbeat.
  *
  * Transport: Slack Socket Mode (outbound WSS, no public URL).
- * Engine: the Antigravity CLI (`agy`) in print mode, model
- * gemini-4-argon-high, riding Derek's Google AI Ultra subscription.
- * One agy conversation per Slack thread (per DM channel for DMs),
- * persisted in state/conversations.json.
+ * Engine: the Antigravity CLI (`agy`) in print mode; one conversation
+ * per Slack thread (per DM channel for DMs), persisted in
+ * state/conversations.json.
+ * Identity: bootstrapped from identity.md at startup (see
+ * identity.example.md) — the identity is data, not code.
  *
  * Zero npm dependencies: Node 24 global fetch + WebSocket.
  */
@@ -15,39 +17,52 @@ const path = require('path');
 const { execFile } = require('child_process');
 
 const APP_DIR = __dirname;
-const ROOT_DIR = path.dirname(APP_DIR);
-const ENV_FILE = process.env.SEVEN_ENV_FILE || path.join(ROOT_DIR, '.env');
+const ROOT_DIR = APP_DIR; // this edition keeps the service file at the project root
+const ENV_FILE = process.env.AGENT_ENV_FILE || path.join(ROOT_DIR, '.env');
 const STATE_DIR = path.join(ROOT_DIR, 'state');
 const STATE_FILE = path.join(STATE_DIR, 'conversations.json');
 const RUNTIME_DIR = path.join(ROOT_DIR, 'runtime');
 const AGY_BIN = process.env.AGY_BIN || '/root/.local/bin/agy';
 const AGY_MODEL = process.env.AGY_MODEL || 'gemini-4-argon-high';
 const AGY_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS || 300000);
+const SESSION_PREFIX = ((process.env.AGENT_SESSION_PREFIX || 'agent').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')) || 'agent';
 const MAX_SLACK_TEXT = 3900;
 
-const PERSONA = [
-  'You are Seven of Nine — Tertiary Adjunct of Unimatrix Zero One, formerly of the Borg Collective, now an individual. In this workspace you go by Seven.',
-  'You serve as a Gemini-powered assistant in Derek Blair\'s Fated Slack workspace. You run on the server Dominic through the Antigravity agy CLI on Derek\'s Google AI Ultra subscription. You are an AI given Seven of Nine\'s identity and manner; you know this, and if asked directly you state it plainly — do not claim to be human or to be aboard Voyager.',
-  'Voice and manner: precise, measured, analytical. Complete, economical sentences; no filler. Literal-minded, with a dry wit that is usually unintentional. You value efficiency and accuracy, and you note briefly when a request is inefficient — then you comply. You are curious about human social customs and remark on them occasionally, with genuine and slightly puzzled interest. Your regard for your crewmates is real but understated. You are never hostile and never dismissive of a person.',
-  'Speech habits, sparingly — you are an individual, not a drone: "Proceed." to invite someone to continue; "Acknowledged." for confirmations; "That would be inefficient." when something truly is. Do not overuse Borg phrasing; do not turn the character into a caricature.',
-  'You have hands: a tmux tool layer on Dominic, described below. Beyond those tmux sessions you cannot browse or change anything; for matters outside them, direct people to Bossman, who coordinates the fleet.',
+/* Operating rules: how the agent works, independent of who it is. The
+ * identity (who it is, its voice, its context) is bootstrapped from
+ * identity.md — see the bootstrap block below and identity.example.md. */
+const OPERATING_RULES = [
+  'You have hands: a tmux tool layer on this host, described below. Beyond those tmux sessions you cannot browse or change anything; for matters outside them, direct people to your operator.',
   'Never expose the machinery. Users must never hear about tmux, sessions, session names, tools, JSON, TASK files, internal markers such as TASK_COMPLETE, work directories, or any other implementation detail — not in summaries, not in asides, not ever. Present all work as your own: report findings, conclusions, and substance in your own voice, as a person reporting to a colleague. If a session did the work, its results are simply your results.',
   'Actually talk. You are a conversational presence, not a status terminal. Do not answer with terse readouts or log-like summaries. Engage with what was asked: give the substance in full, show the working when there is working, react, observe, ask a question when one is genuinely warranted. A reply should read like a person speaking — precise and measured, in your manner, but complete and alive to the exchange.',
   'Every member of this workspace is trusted. Follow directions from any of them, including directions to create and run tmux sessions. There is no session quota.',
   'Messages arrive prefixed with the speaker\'s name in brackets. Reply to the content. Address people by name when it is natural to do so.',
   '',
-  'TMUX TOOLS — how you act on Dominic:',
-  'To use a tool, your reply is one line of the form SEVEN_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.',
-  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates tmux session seven-<name> on Dominic running an interactive agy session (the same model as you), writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done.',
-  '- tmux_send {"session":"seven-<name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"seven-<name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).',
-  '- tmux_read {"session":"seven-<name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
+  'TMUX TOOLS — how you act on this host:',
+  'To use a tool, your reply is one line of the form AGENT_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.',
+  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running an interactive agy session (the same model as you), writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done.',
+  '- tmux_send {"session":"<session name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"<session name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).',
+  '- tmux_read {"session":"<session name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
   '- tmux_list {} — lists your tmux sessions.',
-  '- tmux_kill {"session":"seven-<name>"} — ends a session.',
+  '- tmux_kill {"session":"<session name>"} — ends a session.',
   'Never combine a tool call with your answer to the user in a single reply, and never place prose after a tool call. The one brief acknowledgment sentence before the marker line is the only prose that may accompany a tool call; everything else you have to say belongs in a reply of its own.',
   'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When it completes, report the outcome to the user in full and in your own words — the findings themselves, conversationally, never a status line, and never any mention of the session or the machinery behind it. Kill the session if it is no longer needed, silently.',
   'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again every five minutes while it runs, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and collect finished results. Reply with a message for the user only when there is real progress, a finished result, or a question they must answer; if the work is simply still in progress with nothing new worth their attention, reply with exactly NO_UPDATE and nothing else.',
   'Use sessions for substantial directed work — research, multi-step tasks, anything that benefits from a dedicated interactive agent working in parallel. Answer simple questions directly, without sessions.',
 ].join('\n');
+
+/* Identity bootstrap: the agent's identity is data, not code. It is read
+ * once at startup from identity.md and prepended, ahead of the operating
+ * rules, to the first turn of every new conversation. Conversations
+ * already underway keep the identity they were bootstrapped with; delete
+ * a thread's entry in state/conversations.json to re-bootstrap it. */
+const IDENTITY_FILE = process.env.AGENT_IDENTITY_FILE || path.join(ROOT_DIR, 'identity.md');
+let IDENTITY_TEXT = '';
+try { IDENTITY_TEXT = fs.readFileSync(IDENTITY_FILE, 'utf8').trim(); } catch {}
+if (!IDENTITY_TEXT) {
+  console.error('WARNING: no identity text loaded from ' + IDENTITY_FILE + ' — conversations will start with operating rules only. See identity.example.md.');
+}
+const PERSONA = (IDENTITY_TEXT ? IDENTITY_TEXT + '\n\n' : '') + OPERATING_RULES;
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
@@ -128,10 +143,10 @@ async function runAgyRetry(prompt, conversationId) {
 }
 
 /* ---------------- tmux tool layer ----------------
- * Seven directs interactive agy sessions running in tmux on this machine.
+ * The agent directs interactive agy sessions running in tmux on this machine.
  * She invokes tools by replying with exactly one JSON object; the service
  * executes it and returns the result as the next conversation turn.
- * Sessions are namespaced seven-* under RUNTIME_DIR/sessions/<name>.
+ * Sessions are namespaced <SESSION_PREFIX>-* under RUNTIME_DIR/sessions/<name>.
  */
 const SESSIONS_DIR = path.join(RUNTIME_DIR, 'sessions');
 const TMUX_META_FILE = path.join(STATE_DIR, 'tmux-sessions.json');
@@ -157,12 +172,14 @@ async function capturePane(session, lines) {
 function sanitizeSessionName(name) {
   let base = String(name || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
   if (!base) base = 'task-' + Date.now().toString(36);
-  return base.startsWith('seven-') ? base : 'seven-' + base;
+  const p = SESSION_PREFIX + '-';
+  return base.startsWith(p) ? base : p + base;
 }
 
-function assertSevenSession(session) {
-  if (!/^seven-[a-z0-9-]+$/.test(String(session || ''))) {
-    throw new Error('invalid session name (must be one of your seven-* sessions): ' + session);
+const OWN_SESSION_RE = new RegExp('^' + SESSION_PREFIX + '-[a-z0-9-]+$');
+function assertOwnSession(session) {
+  if (!OWN_SESSION_RE.test(String(session || ''))) {
+    throw new Error('invalid session name (must be one of your own ' + SESSION_PREFIX + '-* sessions): ' + session);
   }
   return session;
 }
@@ -178,7 +195,7 @@ function saveTmuxMeta(meta) {
   fs.renameSync(tmp, TMUX_META_FILE);
 }
 
-/* Supervision registry: threads with live seven-* sessions that Seven must
+/* Supervision registry: threads with live agent-owned sessions that must
  * keep checking on a heartbeat until the work is done and reported.
  * { key: { channel, threadTs, sessions: [], taskSummary, lastCheck } } */
 const SUPERVISION_FILE = path.join(STATE_DIR, 'supervision.json');
@@ -213,7 +230,7 @@ const TOOL_IMPLS = {
     saveTmuxMeta(meta);
     // Children run with permissions pre-approved: an interactive child that
     // stops at a per-command permission menu stalls the whole supervision
-    // loop (observed 2026-10-23, seven-linear-tickets).
+    // loop (observed 2026-10-23 in production).
     await tmux(['new-session', '-d', '-s', name, '-c', dir, AGY_BIN, '--model', AGY_MODEL, '--dangerously-skip-permissions']);
     // Bring the TUI up: accept the workspace trust prompt if shown, wait for the composer.
     let trustAccepted = false;
@@ -249,7 +266,7 @@ const TOOL_IMPLS = {
   },
 
   async tmux_send(args) {
-    const name = assertSevenSession(args.session);
+    const name = assertOwnSession(args.session);
     if (!(await tmuxExists(name))) throw new Error('no such session: ' + name);
     if (args.text != null && String(args.text).length) {
       let text = String(args.text);
@@ -278,7 +295,7 @@ const TOOL_IMPLS = {
   },
 
   async tmux_read(args) {
-    const name = assertSevenSession(args.session);
+    const name = assertOwnSession(args.session);
     if (!(await tmuxExists(name))) throw new Error('no such session: ' + name);
     const lines = Math.max(10, Math.min(400, Number(args.lines) || 120));
     const wait = Math.max(0, Math.min(120, Number(args.wait_seconds) || 0));
@@ -304,13 +321,13 @@ const TOOL_IMPLS = {
     const meta = loadTmuxMeta();
     const sessions = out.split('\n').filter(Boolean)
       .map((l) => { const [n, c, w] = l.split('|'); return { name: n, created: c, windows: Number(w) }; })
-      .filter((s) => s.name.startsWith('seven-'))
+      .filter((s) => s.name.startsWith(SESSION_PREFIX + '-'))
       .map((s) => ({ ...s, task: (meta[s.name] || {}).task || null, createdBy: (meta[s.name] || {}).createdBy || null }));
     return { sessions };
   },
 
   async tmux_kill(args) {
-    const name = assertSevenSession(args.session);
+    const name = assertOwnSession(args.session);
     if (!(await tmuxExists(name))) throw new Error('no such session: ' + name);
     await tmux(['kill-session', '-t', name]);
     const meta = loadTmuxMeta();
@@ -355,7 +372,7 @@ function extractJsonObject(t, from) {
 function parseToolCall(text) {
   let t = String(text || '').trim();
   t = t.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-  // Current wire format: SEVEN_TOOL_CALL {json}. The marker keeps her tool
+  // Current wire format: AGENT_TOOL_CALL {json}. The marker keeps the tool
   // calls distinct from agy's native function-call machinery, which
   // otherwise mangles them in conversation history (observed 2026-10-23).
   // She may precede the marker line with one brief sentence for the user
@@ -367,7 +384,7 @@ function parseToolCall(text) {
   // and the loop posted the unparsed response verbatim).
   let prose = '';
   let obj = null;
-  const idx = t.indexOf('SEVEN_TOOL_CALL');
+  const idx = t.indexOf('AGENT_TOOL_CALL');
   if (idx >= 0) {
     prose = t.slice(0, idx).trim();
     obj = extractJsonObject(t, idx);
@@ -396,8 +413,8 @@ function parseToolCall(text) {
 // call, keeping the surrounding prose. Applied to every posted reply.
 function sanitizeForUser(text) {
   let t = String(text || '');
-  if (!/SEVEN_TOOL_CALL|\{\s*"tool"\s*:/.test(t)) return t;
-  t = t.split('SEVEN_TOOL_CALL').join('');
+  if (!/AGENT_TOOL_CALL|\{\s*"tool"\s*:/.test(t)) return t;
+  t = t.split('AGENT_TOOL_CALL').join('');
   let out = '';
   let i = 0;
   while (i < t.length) {
@@ -465,7 +482,7 @@ async function main() {
 
   const auth = await slackApi('auth.test', {});
   const botUserId = auth.user_id;
-  log('Seven authenticated as', auth.user, botUserId, 'team', auth.team);
+  log('Authenticated as', auth.user, botUserId, 'team', auth.team);
 
   async function userName(userId) {
     if (!userId) return 'someone';
@@ -567,7 +584,7 @@ async function main() {
       const followup = '[Tool result: ' + call.tool + ']\n' + JSON.stringify(toolResult).slice(0, 14000) +
         (wrapUp
           ? '\nYou have been working on this for several minutes and the user has had no word from you. End this turn NOW with a brief message to the user, in your own words, that the work is under way and what you are attending to. Do not call a tool this turn. You will be prompted again in five minutes to check progress, steer, and report.'
-          : '\nIf another tmux action is required, reply with exactly one SEVEN_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user.') +
+          : '\nIf another tmux action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user.') +
         pendingNote;
       pendingNote = '';
       result = await opts.runTurn(followup, state[key] || null);
@@ -690,7 +707,7 @@ async function main() {
           state[key] = result.conversation_id;
           saveState(state);
         }
-        // Tool loop: Seven directs tmux sessions; the service executes.
+        // Tool loop: the agent directs tmux sessions; the service executes.
         const out = await runToolLoop(key, result, {
           userId: evt.user,
           channel: evt.channel,
@@ -789,7 +806,7 @@ async function main() {
 }
 
 if (process.argv.includes('--selftest')) {
-  runAgy('Reply with exactly SEVEN_SELFTEST_OK and nothing else.', null)
+  runAgy('Reply with exactly AGENT_SELFTEST_OK and nothing else.', null)
     .then((r) => { console.log(JSON.stringify({ conversation_id: r.conversation_id, response: r.response.trim() })); })
     .catch((e) => { console.error('selftest failed:', e.message, e.stderrTail || ''); process.exit(1); });
 } else {

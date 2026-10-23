@@ -1,38 +1,68 @@
-# Architecture — how Seven works
+# Architecture — a chat-fronted supervisor agent
 
-Seven is a specific character — Seven of Nine — embodied by a specific
-machine: **a thin service that turns a conversational LLM into the
+The pattern: **a thin service that turns a conversational LLM into the
 supervisor of full interactive agent sessions, using tmux as the only
 tool surface.** The service is a single Node.js file (~800 lines, zero
 npm dependencies). All of the intelligence belongs to the model; the
-service contributes transport, a tool loop, supervision timing, and
-guardrails.
+service contributes transport, a tool loop, supervision timing, identity
+bootstrapping, and guardrails.
 
-She runs in Slack, powered by the Antigravity CLI (`agy`, Gemini 4 Argon
-High) on a Google AI Ultra subscription. This document encodes her design
-so she can be maintained and recreated faithfully. The pattern underneath
-generalizes, but nothing here is a blank template: the persona, the voice
-rules, and the presentation discipline are Seven's own, and they are
-load-bearing parts of the design, not decoration.
+This edition runs the agent in Slack, powered by the Antigravity CLI
+(`agy`, Gemini 4 Argon High) on a subscription account. The transport and
+the engine are replaceable in a handful of places; the supervision design
+is the substance.
 
 ## Components
 
 | Piece | What it does |
 |---|---|
 | Transport | Slack Socket Mode (outbound WebSocket; no public URL, no web server). Answers DMs; in channels, answers only when @mentioned; replies in thread. |
-| Conversation engine | One `agy --print` call per turn, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. The persona/instructions text is prepended to the first turn of each conversation — it is the agent's only "programming". |
-| Tool layer | Five verbs, all tmux: `tmux_create`, `tmux_send`, `tmux_read`, `tmux_list`, `tmux_kill`. Scoped to sessions the agent owns (the `seven-*` namespace). |
+| Identity bootstrap | At startup the service reads `identity.md`. Its text — who the agent is, its voice, its context — is prepended, ahead of the built-in operating rules, to the first turn of every new conversation. |
+| Conversation engine | One `agy --print` call per turn, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. |
+| Operating rules | Built into the service: the tool protocol, supervision duties, the acknowledgment and heartbeat discipline, and the presentation rules (never expose the machinery; actually converse). Identity-independent. |
+| Tool layer | Five verbs, all tmux: `tmux_create`, `tmux_send`, `tmux_read`, `tmux_list`, `tmux_kill`. Scoped to sessions the agent owns (a configurable prefix, default `agent-*`). |
 | Child sessions | Each created session is a full interactive `agy` agent in its own work directory, launched with `--dangerously-skip-permissions` (yolo). Briefs are delivered as a `TASK.md` file in the workdir plus a short typed instruction. |
 | Supervision | Immediate acknowledgment for long work; a soft limit that wraps up long turns; a 5-minute heartbeat that keeps supervising live sessions after the turn ends. Registry in `state/supervision.json`. |
 | Guardrails | One retry per failed engine turn; fresh-conversation failover when a resumed conversation is corrupt; an output sanitizer on every message posted to a user. |
 
+## Identity bootstrapping
+
+The agent's identity is **data, not code** — because the first version of
+this system hardcoded a character into the service, and every identity
+change meant a code edit plus wiping every conversation by hand.
+
+How it works:
+
+1. `identity.md` holds the identity in second person: who the agent is,
+   its voice and manner, its context (workspace, people, operator), and
+   its honesty rules. `identity.example.md` is a complete working
+   example with guidance comments.
+2. At startup the service reads it once and composes the bootstrap text:
+   **identity first, operating rules second.** The identity frames who is
+   speaking; the rules then tell it how it may act.
+3. The bootstrap text is prepended to the first turn of each *new*
+   conversation. A conversation keeps the identity it was bootstrapped
+   with for its whole life — identity changes roll out per thread, not
+   mid-conversation.
+4. To re-bootstrap a thread (after an identity edit, or to recover a
+   thread), delete its entry in `state/conversations.json` and restart;
+   its next message starts a fresh conversation under the current
+   identity. Restarting the service alone does not re-read identity into
+   existing conversations.
+5. If `identity.md` is missing, the service logs a warning and runs with
+   operating rules only — functional, but nobody in particular.
+
+Keep identity and operating rules separate. Identity text that tries to
+restate the tool protocol rots quickly; protocol changes belong in the
+service, where they are tested.
+
 ## The turn loop
 
 1. A Slack event arrives and is enqueued on its thread's serial queue.
-2. The service calls the engine with the thread's conversation ID (or the
-   persona + first message for a new thread).
-3. The reply is either prose — posted as the answer, turn over — or a tool
-   directive: a single line `SEVEN_TOOL_CALL {"tool":"...","args":{...}}`.
+2. The service calls the engine with the thread's conversation ID (or
+   the bootstrap text + first message for a new thread).
+3. The reply is either prose — posted as the answer, turn over — or a
+   tool directive: a single line `AGENT_TOOL_CALL {"tool":"...","args":{...}}`.
 4. The service executes the directive and returns the result to the model
    as its next turn. Repeat, up to 25 tool calls per user message.
 5. If sessions created during the turn are still alive when it ends, the
@@ -57,8 +87,8 @@ as the agent's own work, conversationally and in full.
 Timing rules that keep users out of the dark:
 
 - **Acknowledge immediately.** When work will take more than a few
-  moments, the agent's first reply carries one brief sentence for the user
-  before the tool line; the service posts it at once.
+  moments, the agent's first reply carries one brief sentence for the
+  user before the tool line; the service posts it at once.
 - **Soft limit (~150 s).** A turn that runs long with live sessions is
   told to wrap up with a brief user message. Supervision continues via
   the heartbeat; the user is never held hostage by a silent loop.
@@ -91,8 +121,8 @@ themselves, so child work survives service restarts.
    brief. A follow-up "is the instruction still sitting in the composer"
    check + one more Enter covers the race.
 2. **Interactive children stall at per-command permission menus.** A
-   supervisor agent pressing arrow keys at a numbered menu selects
-   "No" as often as "Yes". Launch children yolo
+   supervisor agent pressing arrow keys at a numbered menu selects "No"
+   as often as "Yes". Launch children yolo
    (`--dangerously-skip-permissions`). If a menu ever does appear: it is
    a numbered list with "Yes" preselected — Enter alone approves.
 3. **Long text garbles in a TUI composer.** Anything over ~1800 chars is
@@ -114,7 +144,7 @@ themselves, so child work survives service restarts.
    the raw reply — tool JSON and all — was posted to the user. The
    parser now splits mixed replies, corrects the model in-band, and a
    sanitizer strips tool markup from every outbound message as a
-   backstop. Persona rule, for the same reason: never combine a tool
+   backstop. Operating rule, for the same reason: never combine a tool
    call with an answer; the acknowledgment sentence is the only prose
    that may accompany one.
 7. **Children are the capability.** The supervisor itself has no shell,
@@ -124,32 +154,29 @@ themselves, so child work survives service restarts.
    and reported. Design the supervisor's judgment (briefing, steering,
    quality control) — the children's native tooling does the rest.
 
-## Recreating Seven
+## Deployment checklist
 
-To stand Seven up on a new host or in a new workspace:
-
-1. Create her Slack app (Socket Mode on; bot scopes `app_mentions:read`,
+1. Create a Slack app (Socket Mode on; bot scopes `app_mentions:read`,
    `chat:write`, `channels:history`, `groups:history`, `im:history`,
    `im:write`, `users:read`; events `app_mention`, `message.channels`,
-   `message.groups`, `message.im`; App Home messages tab enabled). Her
-   display name is Seven; her icon is the Seven of Nine portrait.
+   `message.groups`, `message.im`; App Home messages tab enabled). Set
+   the app name and icon to your agent's.
 2. Copy `.env.example` to `.env` with the bot (`xoxb-`) and app (`xapp-`)
    tokens. Tokens live only there — never in code or git.
 3. Sign the host into `agy` with the subscription account; set
    `AGY_MODEL` if not using the default.
-4. The `PERSONA` constant in `seven.js` is Seven herself — her identity,
-   voice, tool protocol, and presentation rules in one text. Port it
-   whole. The tool-protocol and machinery-concealment sections are
-   load-bearing, and the voice sections are the character; neither is
-   optional trim.
+4. Write `identity.md` from `identity.example.md`. This is the moment
+   the agent becomes someone; the service supplies the operating rules.
 5. Adjust the systemd unit's paths/user, `systemctl enable --now`.
-6. Her trust policy is her owner's standing ruling: every member of the
-   workspace is trusted to direct her, and there is no session quota.
-   That posture is part of how she operates in her home workspace; a
-   different deployment context should re-decide it deliberately in
-   `handleMessage`, not discover it by accident.
+6. Decide the trust policy deliberately. The built-in operating rules
+   assume a trusted workspace: every member may direct the agent,
+   including creating sessions, with no session quota. That is the
+   right posture for a private team workspace and the wrong one for a
+   public-facing bot — gate tool use by user ID in `handleMessage` if
+   your context differs.
 
-Implementation notes for whoever maintains her: the engine is touched in
-exactly two places (`runAgy` for her one-shot turns, `tmux_create` for
-her child sessions), and Slack in `slackApi`, `handleMessage`, and the
-posting helpers — the rest of the file is the supervision machine itself.
+Swapping the engine: anything with print-mode + conversation-resume
+semantics and an interactive TUI mode can replace `agy` — the service
+touches it in exactly two places (`runAgy` and `tmux_create`).
+Swapping the transport: the service uses Slack in `slackApi`,
+`handleMessage`, and the posting helpers only.

@@ -1,4 +1,5 @@
 .env
+identity.md
 state/
 runtime/
 *.log
