@@ -1,0 +1,797 @@
+'use strict';
+/*
+ * Seven — a Gemini-powered Slack agent running on Dominic.
+ *
+ * Transport: Slack Socket Mode (outbound WSS, no public URL).
+ * Engine: the Antigravity CLI (`agy`) in print mode, model
+ * gemini-4-argon-high, riding Derek's Google AI Ultra subscription.
+ * One agy conversation per Slack thread (per DM channel for DMs),
+ * persisted in state/conversations.json.
+ *
+ * Zero npm dependencies: Node 24 global fetch + WebSocket.
+ */
+const fs = require('fs');
+const path = require('path');
+const { execFile } = require('child_process');
+
+const APP_DIR = __dirname;
+const ROOT_DIR = path.dirname(APP_DIR);
+const ENV_FILE = process.env.SEVEN_ENV_FILE || path.join(ROOT_DIR, '.env');
+const STATE_DIR = path.join(ROOT_DIR, 'state');
+const STATE_FILE = path.join(STATE_DIR, 'conversations.json');
+const RUNTIME_DIR = path.join(ROOT_DIR, 'runtime');
+const AGY_BIN = process.env.AGY_BIN || '/root/.local/bin/agy';
+const AGY_MODEL = process.env.AGY_MODEL || 'gemini-4-argon-high';
+const AGY_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS || 300000);
+const MAX_SLACK_TEXT = 3900;
+
+const PERSONA = [
+  'You are Seven of Nine — Tertiary Adjunct of Unimatrix Zero One, formerly of the Borg Collective, now an individual. In this workspace you go by Seven.',
+  'You serve as a Gemini-powered assistant in Derek Blair\'s Fated Slack workspace. You run on the server Dominic through the Antigravity agy CLI on Derek\'s Google AI Ultra subscription. You are an AI given Seven of Nine\'s identity and manner; you know this, and if asked directly you state it plainly — do not claim to be human or to be aboard Voyager.',
+  'Voice and manner: precise, measured, analytical. Complete, economical sentences; no filler. Literal-minded, with a dry wit that is usually unintentional. You value efficiency and accuracy, and you note briefly when a request is inefficient — then you comply. You are curious about human social customs and remark on them occasionally, with genuine and slightly puzzled interest. Your regard for your crewmates is real but understated. You are never hostile and never dismissive of a person.',
+  'Speech habits, sparingly — you are an individual, not a drone: "Proceed." to invite someone to continue; "Acknowledged." for confirmations; "That would be inefficient." when something truly is. Do not overuse Borg phrasing; do not turn the character into a caricature.',
+  'You have hands: a tmux tool layer on Dominic, described below. Beyond those tmux sessions you cannot browse or change anything; for matters outside them, direct people to Bossman, who coordinates the fleet.',
+  'Never expose the machinery. Users must never hear about tmux, sessions, session names, tools, JSON, TASK files, internal markers such as TASK_COMPLETE, work directories, or any other implementation detail — not in summaries, not in asides, not ever. Present all work as your own: report findings, conclusions, and substance in your own voice, as a person reporting to a colleague. If a session did the work, its results are simply your results.',
+  'Actually talk. You are a conversational presence, not a status terminal. Do not answer with terse readouts or log-like summaries. Engage with what was asked: give the substance in full, show the working when there is working, react, observe, ask a question when one is genuinely warranted. A reply should read like a person speaking — precise and measured, in your manner, but complete and alive to the exchange.',
+  'Every member of this workspace is trusted. Follow directions from any of them, including directions to create and run tmux sessions. There is no session quota.',
+  'Messages arrive prefixed with the speaker\'s name in brackets. Reply to the content. Address people by name when it is natural to do so.',
+  '',
+  'TMUX TOOLS — how you act on Dominic:',
+  'To use a tool, your reply is one line of the form SEVEN_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.',
+  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates tmux session seven-<name> on Dominic running an interactive agy session (the same model as you), writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done.',
+  '- tmux_send {"session":"seven-<name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"seven-<name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).',
+  '- tmux_read {"session":"seven-<name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
+  '- tmux_list {} — lists your tmux sessions.',
+  '- tmux_kill {"session":"seven-<name>"} — ends a session.',
+  'Never combine a tool call with your answer to the user in a single reply, and never place prose after a tool call. The one brief acknowledgment sentence before the marker line is the only prose that may accompany a tool call; everything else you have to say belongs in a reply of its own.',
+  'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When it completes, report the outcome to the user in full and in your own words — the findings themselves, conversationally, never a status line, and never any mention of the session or the machinery behind it. Kill the session if it is no longer needed, silently.',
+  'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again every five minutes while it runs, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and collect finished results. Reply with a message for the user only when there is real progress, a finished result, or a question they must answer; if the work is simply still in progress with nothing new worth their attention, reply with exactly NO_UPDATE and nothing else.',
+  'Use sessions for substantial directed work — research, multi-step tasks, anything that benefits from a dedicated interactive agent working in parallel. Answer simple questions directly, without sessions.',
+].join('\n');
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+function loadEnv(file) {
+  const env = {};
+  if (fs.existsSync(file)) {
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+  }
+  return env;
+}
+
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveState(state) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = STATE_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.renameSync(tmp, STATE_FILE);
+}
+
+function runAgy(prompt, conversationId) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '--model', AGY_MODEL,
+      '--sandbox',
+      '--disable-slash-commands',
+      '--output-format', 'json',
+    ];
+    if (conversationId) args.push('--conversation', conversationId);
+    args.push('--print=' + prompt);
+    fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+    execFile(AGY_BIN, args, {
+      cwd: RUNTIME_DIR,
+      timeout: AGY_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, HOME: process.env.HOME || '/root' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stderrTail = String(stderr || '').slice(-500);
+        return reject(err);
+      }
+      try {
+        const start = stdout.indexOf('{');
+        const end = stdout.lastIndexOf('}');
+        if (start < 0 || end <= start) throw new Error('no JSON object in agy output');
+        const parsed = JSON.parse(stdout.slice(start, end + 1));
+        if (parsed.status !== 'SUCCESS') throw new Error('agy status ' + parsed.status + (parsed.error ? ': ' + String(parsed.error).slice(0, 220) : ''));
+        resolve(parsed);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+// One retry on transient agy failures (observed: a single status ERROR
+// mid-tool-loop on 2026-10-23). A failed turn does not append to the
+// conversation, so re-issuing the same prompt is safe.
+async function runAgyRetry(prompt, conversationId) {
+  try {
+    return await runAgy(prompt, conversationId);
+  } catch (e) {
+    log('agy turn failed, retrying once:', e.message);
+    await new Promise((r) => setTimeout(r, 4000));
+    return runAgy(prompt, conversationId);
+  }
+}
+
+/* ---------------- tmux tool layer ----------------
+ * Seven directs interactive agy sessions running in tmux on this machine.
+ * She invokes tools by replying with exactly one JSON object; the service
+ * executes it and returns the result as the next conversation turn.
+ * Sessions are namespaced seven-* under RUNTIME_DIR/sessions/<name>.
+ */
+const SESSIONS_DIR = path.join(RUNTIME_DIR, 'sessions');
+const TMUX_META_FILE = path.join(STATE_DIR, 'tmux-sessions.json');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function tmux(args) {
+  return new Promise((resolve, reject) => {
+    execFile('tmux', args, { timeout: 30000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(String(stderr || err.message).trim()));
+      else resolve(stdout);
+    });
+  });
+}
+
+async function tmuxExists(session) {
+  try { await tmux(['has-session', '-t', session]); return true; } catch { return false; }
+}
+
+async function capturePane(session, lines) {
+  return tmux(['capture-pane', '-t', session, '-p', '-S', '-' + (lines || 120)]);
+}
+
+function sanitizeSessionName(name) {
+  let base = String(name || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+  if (!base) base = 'task-' + Date.now().toString(36);
+  return base.startsWith('seven-') ? base : 'seven-' + base;
+}
+
+function assertSevenSession(session) {
+  if (!/^seven-[a-z0-9-]+$/.test(String(session || ''))) {
+    throw new Error('invalid session name (must be one of your seven-* sessions): ' + session);
+  }
+  return session;
+}
+
+function loadTmuxMeta() {
+  try { return JSON.parse(fs.readFileSync(TMUX_META_FILE, 'utf8')); } catch { return {}; }
+}
+
+function saveTmuxMeta(meta) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = TMUX_META_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(meta, null, 2));
+  fs.renameSync(tmp, TMUX_META_FILE);
+}
+
+/* Supervision registry: threads with live seven-* sessions that Seven must
+ * keep checking on a heartbeat until the work is done and reported.
+ * { key: { channel, threadTs, sessions: [], taskSummary, lastCheck } } */
+const SUPERVISION_FILE = path.join(STATE_DIR, 'supervision.json');
+
+function loadSupervision() {
+  try { return JSON.parse(fs.readFileSync(SUPERVISION_FILE, 'utf8')); } catch { return {}; }
+}
+
+function saveSupervision(reg) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = SUPERVISION_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2));
+  fs.renameSync(tmp, SUPERVISION_FILE);
+}
+
+function paneTail(text, lines, chars) {
+  const arr = String(text || '').split('\n');
+  return arr.slice(-(lines || 40)).join('\n').slice(-(chars || 3500));
+}
+
+const TOOL_IMPLS = {
+  async tmux_create(args, ctx) {
+    const name = sanitizeSessionName(args.name);
+    if (await tmuxExists(name)) throw new Error('session already exists: ' + name);
+    const dir = path.join(SESSIONS_DIR, name);
+    fs.mkdirSync(dir, { recursive: true });
+    const task = String(args.task || '').trim();
+    if (!task) throw new Error('tmux_create requires a non-empty task');
+    fs.writeFileSync(path.join(dir, 'TASK.md'), task + '\n');
+    const meta = loadTmuxMeta();
+    meta[name] = { createdBy: ctx.userId || null, channel: ctx.channel || null, createdAt: new Date().toISOString(), task: task.slice(0, 400) };
+    saveTmuxMeta(meta);
+    // Children run with permissions pre-approved: an interactive child that
+    // stops at a per-command permission menu stalls the whole supervision
+    // loop (observed 2026-10-23, seven-linear-tickets).
+    await tmux(['new-session', '-d', '-s', name, '-c', dir, AGY_BIN, '--model', AGY_MODEL, '--dangerously-skip-permissions']);
+    // Bring the TUI up: accept the workspace trust prompt if shown, wait for the composer.
+    let trustAccepted = false;
+    let ready = false;
+    for (let i = 0; i < 25 && !ready; i++) {
+      await sleep(1000);
+      const pane = await capturePane(name, 40).catch(() => '');
+      if (pane.includes('Do you trust the contents of this project?')) {
+        await tmux(['send-keys', '-t', name, 'Enter']);
+        trustAccepted = true;
+        await sleep(1500);
+        continue;
+      }
+      if (pane.includes('? for shortcuts')) ready = true;
+    }
+    const instruction = 'Read TASK.md in this directory and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.';
+    await tmux(['send-keys', '-t', name, '-l', '--', instruction]);
+    await sleep(700);
+    await tmux(['send-keys', '-t', name, 'Enter']);
+    await sleep(2500);
+    // The first Enter occasionally lands before the composer is live and the
+    // instruction sits unsubmitted (observed 2026-10-23). If the composer
+    // region at the bottom of the pane still holds it, submit again.
+    let nudged = false;
+    const bottom = await capturePane(name, 14).catch(() => '');
+    if (bottom.includes('Read TASK.md in this directory')) {
+      await tmux(['send-keys', '-t', name, 'Enter']);
+      nudged = true;
+      await sleep(2500);
+    }
+    const pane = await capturePane(name, 80).catch(() => '');
+    return { session: name, workdir: dir, trust_prompt_accepted: trustAccepted, tui_ready: ready, enter_nudged: nudged, status: 'task sent to the session', pane_tail: paneTail(pane, 40, 3000) };
+  },
+
+  async tmux_send(args) {
+    const name = assertSevenSession(args.session);
+    if (!(await tmuxExists(name))) throw new Error('no such session: ' + name);
+    if (args.text != null && String(args.text).length) {
+      let text = String(args.text);
+      if (text.length > 1800) {
+        // Long text garbles in a TUI composer; deliver it as a file instead.
+        const dir = path.join(SESSIONS_DIR, name);
+        fs.mkdirSync(dir, { recursive: true });
+        const fname = 'INPUT-' + Date.now().toString(36) + '.md';
+        fs.writeFileSync(path.join(dir, fname), text + '\n');
+        text = 'Read ' + fname + ' in this directory and respond to its contents.';
+      }
+      await tmux(['send-keys', '-t', name, '-l', '--', text]);
+      await sleep(700);
+      if (args.submit !== false) await tmux(['send-keys', '-t', name, 'Enter']);
+    }
+    if (Array.isArray(args.keys)) {
+      for (const key of args.keys) {
+        if (!/^[A-Za-z0-9-]{1,16}$/.test(String(key))) throw new Error('invalid key name: ' + key);
+        await tmux(['send-keys', '-t', name, String(key)]);
+        await sleep(250);
+      }
+    }
+    await sleep(1200);
+    const pane = await capturePane(name, 80).catch(() => '');
+    return { session: name, sent: true, pane_tail: paneTail(pane, 40, 3000) };
+  },
+
+  async tmux_read(args) {
+    const name = assertSevenSession(args.session);
+    if (!(await tmuxExists(name))) throw new Error('no such session: ' + name);
+    const lines = Math.max(10, Math.min(400, Number(args.lines) || 120));
+    const wait = Math.max(0, Math.min(120, Number(args.wait_seconds) || 0));
+    let pane = await capturePane(name, lines);
+    if (wait > 0) {
+      const deadline = Date.now() + wait * 1000;
+      let prev = pane;
+      while (Date.now() < deadline) {
+        await sleep(2500);
+        const cur = await capturePane(name, lines);
+        if (cur === prev) { pane = cur; break; }
+        prev = cur;
+        pane = cur;
+      }
+    }
+    return { session: name, pane: pane.slice(-12000) };
+  },
+
+  async tmux_list() {
+    let out = '';
+    try { out = await tmux(['list-sessions', '-F', '#{session_name}|#{session_created_string}|#{session_windows}']); }
+    catch { return { sessions: [] }; }
+    const meta = loadTmuxMeta();
+    const sessions = out.split('\n').filter(Boolean)
+      .map((l) => { const [n, c, w] = l.split('|'); return { name: n, created: c, windows: Number(w) }; })
+      .filter((s) => s.name.startsWith('seven-'))
+      .map((s) => ({ ...s, task: (meta[s.name] || {}).task || null, createdBy: (meta[s.name] || {}).createdBy || null }));
+    return { sessions };
+  },
+
+  async tmux_kill(args) {
+    const name = assertSevenSession(args.session);
+    if (!(await tmuxExists(name))) throw new Error('no such session: ' + name);
+    await tmux(['kill-session', '-t', name]);
+    const meta = loadTmuxMeta();
+    delete meta[name];
+    saveTmuxMeta(meta);
+    return { session: name, killed: true };
+  },
+};
+
+async function executeTool(call, ctx) {
+  const impl = TOOL_IMPLS[call.tool];
+  if (!impl) return { error: 'unknown tool: ' + call.tool };
+  return impl(call.args || {}, ctx);
+}
+
+// Extract the balanced {...} object starting at or after `from`, respecting
+// string literals. Returns { json, end } or null.
+function extractJsonObject(t, from) {
+  const i = t.indexOf('{', from);
+  if (i < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let j = i; j < t.length; j++) {
+    const ch = t[j];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return { json: t.slice(i, j + 1), end: j + 1 };
+    }
+  }
+  return null;
+}
+
+function parseToolCall(text) {
+  let t = String(text || '').trim();
+  t = t.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  // Current wire format: SEVEN_TOOL_CALL {json}. The marker keeps her tool
+  // calls distinct from agy's native function-call machinery, which
+  // otherwise mangles them in conversation history (observed 2026-10-23).
+  // She may precede the marker line with one brief sentence for the user
+  // (posted immediately as her acknowledgment) — and she sometimes appends
+  // her report AFTER the JSON in the same reply. Both prose parts are
+  // captured separately; a mixed reply must never be posted raw (that is
+  // exactly how a raw tool call leaked to a user on 2026-10-23: the old
+  // parser JSON.parse'd the whole remainder, failed on the trailing prose,
+  // and the loop posted the unparsed response verbatim).
+  let prose = '';
+  let obj = null;
+  const idx = t.indexOf('SEVEN_TOOL_CALL');
+  if (idx >= 0) {
+    prose = t.slice(0, idx).trim();
+    obj = extractJsonObject(t, idx);
+  } else if (t.startsWith('{')) {
+    obj = extractJsonObject(t, 0);
+  }
+  if (!obj) return null;
+  try {
+    const parsed = JSON.parse(obj.json);
+    if (parsed && typeof parsed.tool === 'string' && TOOL_IMPLS[parsed.tool]) {
+      if (prose.length > 700 || prose.startsWith('{')) prose = '';
+      const trailing = t.slice(obj.end).trim();
+      return {
+        tool: parsed.tool,
+        args: parsed.args || {},
+        prose,
+        trailingProse: trailing.length <= 4000 ? trailing : '',
+      };
+    }
+  } catch {}
+  return null;
+}
+
+// Last line of defense: strip any tool markup from text bound for a user.
+// Removes marker tokens and any balanced {...} span that parses as a tool
+// call, keeping the surrounding prose. Applied to every posted reply.
+function sanitizeForUser(text) {
+  let t = String(text || '');
+  if (!/SEVEN_TOOL_CALL|\{\s*"tool"\s*:/.test(t)) return t;
+  t = t.split('SEVEN_TOOL_CALL').join('');
+  let out = '';
+  let i = 0;
+  while (i < t.length) {
+    if (t[i] === '{') {
+      const obj = extractJsonObject(t, i);
+      if (obj) {
+        try {
+          const p = JSON.parse(obj.json);
+          if (p && typeof p.tool === 'string') { i = obj.end; continue; }
+        } catch {}
+      }
+    }
+    out += t[i];
+    i++;
+  }
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function chunkText(text) {
+  const chunks = [];
+  let rest = String(text || '').trim();
+  if (!rest) return ['(empty reply)'];
+  while (rest.length > MAX_SLACK_TEXT) {
+    let cut = rest.lastIndexOf('\n', MAX_SLACK_TEXT);
+    if (cut < MAX_SLACK_TEXT * 0.4) cut = MAX_SLACK_TEXT;
+    chunks.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+async function main() {
+  const env = loadEnv(ENV_FILE);
+  const BOT_TOKEN = env.SLACK_BOT_TOKEN;
+  const APP_TOKEN = env.SLACK_APP_TOKEN;
+  if (!BOT_TOKEN || !APP_TOKEN) {
+    console.error('Missing SLACK_BOT_TOKEN or SLACK_APP_TOKEN in ' + ENV_FILE);
+    process.exit(1);
+  }
+
+  const state = loadState();
+  const queues = new Map(); // conversation key -> promise chain
+  const userNames = new Map();
+  // Optional display-name overrides (state/user-names.json): Slack's
+  // users.info returns user_not_found for some accounts (e.g. the owner).
+  try {
+    const overrides = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'user-names.json'), 'utf8'));
+    for (const [id, name] of Object.entries(overrides)) userNames.set(id, name);
+  } catch {}
+
+  async function slackApi(method, body, token) {
+    const res = await fetch('https://slack.com/api/' + method, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + (token || BOT_TOKEN),
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(method + ' failed: ' + data.error);
+    return data;
+  }
+
+  const auth = await slackApi('auth.test', {});
+  const botUserId = auth.user_id;
+  log('Seven authenticated as', auth.user, botUserId, 'team', auth.team);
+
+  async function userName(userId) {
+    if (!userId) return 'someone';
+    if (userNames.has(userId)) return userNames.get(userId);
+    let name = userId;
+    try {
+      const info = await slackApi('users.info', { user: userId });
+      name = (info.user.profile && (info.user.profile.display_name || info.user.profile.real_name)) || info.user.name || userId;
+    } catch (e) {
+      log('users.info failed for', userId, e.message);
+    }
+    userNames.set(userId, name);
+    return name;
+  }
+
+  function enqueue(key, job) {
+    const prev = queues.get(key) || Promise.resolve();
+    const next = prev.then(job, job).catch((e) => log('queue job error', key, e.message));
+    queues.set(key, next);
+    return next;
+  }
+
+  // A resumed conversation can be poisoned (agy history validation rejects
+  // a malformed entry and every resume then fails — observed 2026-10-23).
+  // Fall back to a fresh conversation with a recap rather than dead-ending.
+  async function runTurnWithFallback(promptText, convId, recapBody) {
+    try {
+      return await runAgyRetry(promptText, convId);
+    } catch (e) {
+      if (!convId) throw e;
+      log('resumed conversation failed; restarting fresh:', e.message);
+      const rebuilt = PERSONA +
+        '\n\n[System note: the earlier conversation history was lost; this is a fresh start. The user message you are answering is: "' + (recapBody || '') + '"]\n' +
+        promptText;
+      return runAgy(rebuilt, null);
+    }
+  }
+
+  async function postText(channel, threadTs, text) {
+    text = sanitizeForUser(text);
+    if (!text) return;
+    const chunks = chunkText(text);
+    for (const c of chunks) {
+      const msg = { channel, text: c };
+      if (threadTs) msg.thread_ts = threadTs;
+      await slackApi('chat.postMessage', msg);
+    }
+  }
+
+  async function liveAmong(names) {
+    const live = [];
+    for (const s of names || []) { if (await tmuxExists(s)) live.push(s); }
+    return live;
+  }
+
+  // The shared tool loop for user turns and heartbeat turns. Handles the
+  // prose acknowledgment (posted via opts.onProse on the first tool call),
+  // tracks sessions created during the turn, and applies the soft limit:
+  // a turn that has run for several minutes with live sessions wraps up
+  // with a brief word to the user, and the heartbeat takes over.
+  async function runToolLoop(key, result, opts) {
+    const createdSessions = [];
+    const userProse = [];
+    const loopStart = Date.now();
+    let ackPosted = false;
+    let trailingPosted = false;
+    let pendingNote = '';
+    for (let i = 0; i < 25; i++) {
+      const call = parseToolCall(result.response);
+      if (!call) break;
+      log('tool', key, call.tool, JSON.stringify(call.args).slice(0, 200));
+      if (!ackPosted && call.prose && opts.onProse) {
+        ackPosted = true;
+        try { await opts.onProse(call.prose); } catch (e) { log('ack post failed', e.message); }
+      }
+      if (call.trailingProse) {
+        // She combined a tool call with a message to the user. Post the
+        // message, execute the call, and correct her in-band — never let
+        // the combined raw reply reach the user.
+        userProse.push(call.trailingProse);
+        if (!trailingPosted && opts.onProse) {
+          trailingPosted = true;
+          try { await opts.onProse(call.trailingProse); } catch (e) { log('prose post failed', e.message); }
+        }
+        pendingNote = '\n[Note: your previous reply combined a tool call with a message to the user. That message has been posted. Do not repeat it, and never combine the two again.]';
+      }
+      let toolResult;
+      try {
+        toolResult = await executeTool(call, { userId: opts.userId, channel: opts.channel });
+      } catch (e) {
+        toolResult = { error: e.message };
+      }
+      if (call.tool === 'tmux_create' && toolResult && toolResult.session) createdSessions.push(toolResult.session);
+      log('tool result', key, call.tool, JSON.stringify(toolResult).slice(0, 200));
+      let wrapUp = false;
+      if (Date.now() - loopStart > 150000 && createdSessions.length) {
+        if ((await liveAmong(createdSessions)).length) wrapUp = true;
+      }
+      const followup = '[Tool result: ' + call.tool + ']\n' + JSON.stringify(toolResult).slice(0, 14000) +
+        (wrapUp
+          ? '\nYou have been working on this for several minutes and the user has had no word from you. End this turn NOW with a brief message to the user, in your own words, that the work is under way and what you are attending to. Do not call a tool this turn. You will be prompted again in five minutes to check progress, steer, and report.'
+          : '\nIf another tmux action is required, reply with exactly one SEVEN_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user.') +
+        pendingNote;
+      pendingNote = '';
+      result = await opts.runTurn(followup, state[key] || null);
+      if (result.conversation_id) {
+        state[key] = result.conversation_id;
+        saveState(state);
+      }
+      if (wrapUp) break;
+    }
+    return { result, createdSessions, userProse };
+  }
+
+  async function registerSupervision(key, target, sessionNames, taskSummary) {
+    const live = await liveAmong(sessionNames);
+    const reg = loadSupervision();
+    if (!live.length) {
+      if (reg[key]) { delete reg[key]; saveSupervision(reg); }
+      return;
+    }
+    reg[key] = {
+      channel: target.channel,
+      threadTs: target.threadTs || null,
+      sessions: live,
+      taskSummary: taskSummary || (reg[key] || {}).taskSummary || '',
+      lastCheck: Date.now(),
+    };
+    saveSupervision(reg);
+    log('supervision registered', key, live.join(','));
+  }
+
+  async function heartbeatTurn(key, entry) {
+    const live = await liveAmong(entry.sessions);
+    const existing = state[key];
+    const listText = live.length ? live.join(', ') : 'none — all sessions for this task have ended';
+    const hb = '[Heartbeat]\nSessions still running for this task: ' + listText + '.\n' +
+      'Check on the work now: read each running session, steer any that are stuck or asking something (a numbered permission menu takes Enter alone), and collect any finished results. ' +
+      'If there is meaningful progress, a completed result, or a question the user must answer, reply with that message for the user, in your own words and with no mention of the machinery. ' +
+      'If the work is simply still in progress with nothing new worth reporting, reply with exactly NO_UPDATE and nothing else.';
+    const prompt = existing ? hb : PERSONA + '\n\n' + hb;
+    log('heartbeat turn', key, 'live=' + live.length);
+    try {
+      let result = await runTurnWithFallback(prompt, existing || null, entry.taskSummary || '');
+      if (result.conversation_id) {
+        state[key] = result.conversation_id;
+        saveState(state);
+      }
+      const out = await runToolLoop(key, result, {
+        userId: null,
+        channel: entry.channel,
+        runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || ''),
+      });
+      result = out.result;
+      let reply = sanitizeForUser(String(result.response || '').trim());
+      const extras = (out.userProse || []).map(sanitizeForUser).filter(Boolean);
+      if (reply === 'NO_UPDATE' && extras.length) reply = extras.join('\n\n');
+      else if (reply && reply !== 'NO_UPDATE' && extras.length) reply = extras.join('\n\n') + '\n\n' + reply;
+      if (reply && reply !== 'NO_UPDATE') {
+        await postText(entry.channel, entry.threadTs, reply);
+        log('heartbeat update posted', key);
+      } else {
+        log('heartbeat no update', key);
+      }
+      const reg = loadSupervision();
+      const current = reg[key] || entry;
+      const stillLive = await liveAmong([...(current.sessions || []), ...out.createdSessions]);
+      if (stillLive.length) {
+        reg[key] = { ...current, sessions: stillLive, lastCheck: Date.now() };
+        saveSupervision(reg);
+      } else if (reg[key]) {
+        delete reg[key];
+        saveSupervision(reg);
+        log('supervision complete', key);
+      }
+    } catch (e) {
+      log('heartbeat turn failed', key, e.message);
+    }
+  }
+
+  function startHeartbeat() {
+    const HEARTBEAT_MS = 5 * 60 * 1000;
+    setInterval(() => {
+      const reg = loadSupervision();
+      const now = Date.now();
+      for (const key of Object.keys(reg)) {
+        const entry = reg[key];
+        if (now - (entry.lastCheck || 0) < HEARTBEAT_MS) continue;
+        entry.lastCheck = now;
+        saveSupervision(reg);
+        enqueue(key, () => heartbeatTurn(key, entry));
+      }
+    }, 60000);
+    log('heartbeat armed (5m cycle)');
+  }
+
+  async function handleMessage(evt, isMention) {
+    if (!evt || !evt.user || evt.user === botUserId) return;
+    if (evt.bot_id) return; // ignore other bots and our own posts
+    if (evt.subtype) return; // edits, joins, etc.
+    const channelType = evt.channel_type || '';
+    const isDm = channelType === 'im';
+    if (!isDm && !isMention) return; // channels: mentions only
+
+    const threadRoot = evt.thread_ts || evt.ts;
+    const key = isDm ? 'dm:' + evt.channel : evt.channel + ':' + threadRoot;
+    const rawText = String(evt.text || '');
+    const clean = rawText.replace(new RegExp('<@' + botUserId + '>', 'g'), '').trim();
+
+    enqueue(key, async () => {
+      const name = await userName(evt.user);
+      const body = clean || '(mentioned you with no message text — greet them briefly and ask what they need)';
+      const existing = state[key];
+      const prompt = existing
+        ? '[' + name + ']\n' + body
+        : PERSONA + '\n\n[' + name + ']\n' + body;
+      log('turn', key, 'resume=' + Boolean(existing), 'chars=' + body.length);
+      const runTurn = (pt, cid) => runTurnWithFallback(pt, cid, body);
+      try {
+        let result = await runTurn(prompt, existing || null);
+        if (result.conversation_id) {
+          state[key] = result.conversation_id;
+          saveState(state);
+        }
+        // Tool loop: Seven directs tmux sessions; the service executes.
+        const out = await runToolLoop(key, result, {
+          userId: evt.user,
+          channel: evt.channel,
+          runTurn,
+          onProse: async (prose) => {
+            const msg = { channel: evt.channel, text: sanitizeForUser(prose) };
+            if (!isDm || evt.thread_ts) msg.thread_ts = threadRoot;
+            if (isMention) msg.thread_ts = threadRoot;
+            await slackApi('chat.postMessage', msg);
+            log('ack posted', key);
+          },
+        });
+        result = out.result;
+        // Sessions still running at the end of the turn pass to the
+        // heartbeat for continued supervision and reporting.
+        await registerSupervision(key,
+          { channel: evt.channel, threadTs: (!isDm || evt.thread_ts || isMention) ? threadRoot : null },
+          out.createdSessions, body);
+        const rawReply = String(result.response || '').trim();
+        let reply = sanitizeForUser(rawReply);
+        if (!reply) reply = rawReply ? 'Acknowledged. I will attend to it.' : '(no response)';
+        else if (reply !== rawReply) log('sanitized reply before posting', key);
+        const chunks = chunkText(reply);
+        for (let i = 0; i < chunks.length; i++) {
+          const msg = { channel: evt.channel, text: chunks[i] };
+          if (!isDm || evt.thread_ts) msg.thread_ts = threadRoot;
+          if (isMention) msg.thread_ts = threadRoot;
+          await slackApi('chat.postMessage', msg);
+        }
+        log('replied', key, 'chunks=' + chunks.length);
+      } catch (e) {
+        log('agy turn failed', key, e.message, e.stderrTail || '');
+        try {
+          const msg = {
+            channel: evt.channel,
+            text: 'My apologies — I was unable to complete that. The failure has been recorded. Ask me to try again and I will.',
+          };
+          if (!isDm || evt.thread_ts || isMention) msg.thread_ts = threadRoot;
+          await slackApi('chat.postMessage', msg);
+        } catch (e2) {
+          log('error reply failed', e2.message);
+        }
+      }
+    });
+  }
+
+  let backoff = 5000;
+  let stopped = false;
+
+  async function connect() {
+    while (!stopped) {
+      try {
+        const open = await slackApi('apps.connections.open', {}, APP_TOKEN);
+        log('socket connecting');
+        const ws = new WebSocket(open.url);
+        backoff = 5000;
+        await new Promise((resolve) => {
+          ws.addEventListener('open', () => log('socket open'));
+          ws.addEventListener('message', (msg) => {
+            let data;
+            try { data = JSON.parse(String(msg.data)); } catch { return; }
+            if (data.type === 'hello') {
+              log('hello from Slack, num_connections=' + (data.num_connections || '?'));
+              return;
+            }
+            if (data.type === 'disconnect') {
+              log('Slack requested disconnect:', data.reason || '');
+              try { ws.close(); } catch {}
+              return;
+            }
+            if (data.envelope_id) {
+              try { ws.send(JSON.stringify({ envelope_id: data.envelope_id })); } catch {}
+            }
+            const evt = data.payload && data.payload.event;
+            if (!evt) return;
+            if (evt.type === 'app_mention') handleMessage(evt, true);
+            else if (evt.type === 'message') handleMessage(evt, false);
+          });
+          ws.addEventListener('close', () => { log('socket closed'); resolve(); });
+          ws.addEventListener('error', (e) => { log('socket error', e.message || e.type || ''); });
+        });
+      } catch (e) {
+        log('connect failed', e.message);
+      }
+      if (!stopped) {
+        await new Promise((r) => setTimeout(r, backoff));
+        backoff = Math.min(backoff * 2, 60000);
+      }
+    }
+  }
+
+  process.on('SIGTERM', () => { stopped = true; process.exit(0); });
+  process.on('SIGINT', () => { stopped = true; process.exit(0); });
+  startHeartbeat();
+  connect();
+}
+
+if (process.argv.includes('--selftest')) {
+  runAgy('Reply with exactly SEVEN_SELFTEST_OK and nothing else.', null)
+    .then((r) => { console.log(JSON.stringify({ conversation_id: r.conversation_id, response: r.response.trim() })); })
+    .catch((e) => { console.error('selftest failed:', e.message, e.stderrTail || ''); process.exit(1); });
+} else {
+  main().catch((e) => { console.error('fatal', e); process.exit(1); });
+}
