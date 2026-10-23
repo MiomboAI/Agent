@@ -58,3 +58,6 @@ Optional environment: `AGY_BIN`, `AGY_MODEL`, `AGY_TIMEOUT_MS`,
 - Long work: an immediate acknowledgment in the agent's own words, then
   5-minute heartbeat check-ins that steer child sessions and post
   updates only when there is something worth saying.
+- While it works, the thread shows a live status indicator
+  ("is thinking..." rotating through contextual loading messages, then
+  "is working on it...") via Slack's assistant thread status API.

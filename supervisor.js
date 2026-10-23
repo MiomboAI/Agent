@@ -532,6 +532,37 @@ async function main() {
     }
   }
 
+  // Assistant thread status (assistant.threads.setStatus): Slack's
+  // typing-indicator analogue for agent apps. Pure presentation -
+  // best effort, fire-and-forget, never fails a turn. Slack clears the
+  // indicator automatically when the app posts a reply, so paths that
+  // post mid-work re-apply it while supervision continues.
+  const STATUS_LOADING = {
+    thinking: ['is thinking...', 'is reviewing the data...', 'is considering the variables...', 'is formulating a response...'],
+    working: ['is working on it...', 'is gathering the relevant data...', 'is verifying the details...', 'is assembling the results...'],
+  };
+  const threadStatus = new Map();
+  function applyThreadStatus(key) {
+    const s = threadStatus.get(key);
+    if (!s) return;
+    slackApi('assistant.threads.setStatus', {
+      channel_id: s.channel, thread_ts: s.threadTs,
+      status: s.status, loading_messages: s.loading,
+    }).catch((e) => log('setStatus failed', key, e.message));
+  }
+  function setThreadStatus(key, channel, threadTs, phase) {
+    if (!channel || !threadTs) return;
+    const loading = STATUS_LOADING[phase] || STATUS_LOADING.thinking;
+    threadStatus.set(key, { channel, threadTs, status: loading[0], loading });
+    applyThreadStatus(key);
+  }
+  function clearThreadStatus(key) {
+    const s = threadStatus.get(key);
+    threadStatus.delete(key);
+    if (!s) return;
+    slackApi('assistant.threads.setStatus', { channel_id: s.channel, thread_ts: s.threadTs, status: '' }).catch(() => {});
+  }
+
   async function liveAmong(names) {
     const live = [];
     for (const s of names || []) { if (await tmuxExists(s)) live.push(s); }
@@ -577,6 +608,7 @@ async function main() {
       }
       if (call.tool === 'tmux_create' && toolResult && toolResult.session) createdSessions.push(toolResult.session);
       log('tool result', key, call.tool, JSON.stringify(toolResult).slice(0, 200));
+      if (opts.onTool) { try { await opts.onTool(call.tool); } catch (e) { /* status is decoration */ } }
       let wrapUp = false;
       if (Date.now() - loopStart > 150000 && createdSessions.length) {
         if ((await liveAmong(createdSessions)).length) wrapUp = true;
@@ -607,6 +639,7 @@ async function main() {
     reg[key] = {
       channel: target.channel,
       threadTs: target.threadTs || null,
+      statusThreadTs: target.statusThreadTs || target.threadTs || null,
       sessions: live,
       taskSummary: taskSummary || (reg[key] || {}).taskSummary || '',
       lastCheck: Date.now(),
@@ -625,6 +658,7 @@ async function main() {
       'If the work is simply still in progress with nothing new worth reporting, reply with exactly NO_UPDATE and nothing else.';
     const prompt = existing ? hb : PERSONA + '\n\n' + hb;
     log('heartbeat turn', key, 'live=' + live.length);
+    if (live.length) setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working');
     try {
       let result = await runTurnWithFallback(prompt, existing || null, entry.taskSummary || '');
       if (result.conversation_id) {
@@ -644,6 +678,7 @@ async function main() {
       if (reply && reply !== 'NO_UPDATE') {
         await postText(entry.channel, entry.threadTs, reply);
         log('heartbeat update posted', key);
+        applyThreadStatus(key);
       } else {
         log('heartbeat no update', key);
       }
@@ -657,6 +692,7 @@ async function main() {
         delete reg[key];
         saveSupervision(reg);
         log('supervision complete', key);
+        clearThreadStatus(key);
       }
     } catch (e) {
       log('heartbeat turn failed', key, e.message);
@@ -700,6 +736,7 @@ async function main() {
         ? '[' + name + ']\n' + body
         : PERSONA + '\n\n[' + name + ']\n' + body;
       log('turn', key, 'resume=' + Boolean(existing), 'chars=' + body.length);
+      setThreadStatus(key, evt.channel, threadRoot, 'thinking');
       const runTurn = (pt, cid) => runTurnWithFallback(pt, cid, body);
       try {
         let result = await runTurn(prompt, existing || null);
@@ -718,14 +755,19 @@ async function main() {
             if (isMention) msg.thread_ts = threadRoot;
             await slackApi('chat.postMessage', msg);
             log('ack posted', key);
+            setThreadStatus(key, evt.channel, threadRoot, 'working');
+          },
+          onTool: async (tool) => {
+            if (tool === 'tmux_create') setThreadStatus(key, evt.channel, threadRoot, 'working');
           },
         });
         result = out.result;
         // Sessions still running at the end of the turn pass to the
         // heartbeat for continued supervision and reporting.
         await registerSupervision(key,
-          { channel: evt.channel, threadTs: (!isDm || evt.thread_ts || isMention) ? threadRoot : null },
+          { channel: evt.channel, threadTs: (!isDm || evt.thread_ts || isMention) ? threadRoot : null, statusThreadTs: threadRoot },
           out.createdSessions, body);
+        const supervised = (await liveAmong(out.createdSessions)).length > 0;
         const rawReply = String(result.response || '').trim();
         let reply = sanitizeForUser(rawReply);
         if (!reply) reply = rawReply ? 'Acknowledged. I will attend to it.' : '(no response)';
@@ -738,7 +780,10 @@ async function main() {
           await slackApi('chat.postMessage', msg);
         }
         log('replied', key, 'chunks=' + chunks.length);
+        if (supervised) setThreadStatus(key, evt.channel, threadRoot, 'working');
+        else clearThreadStatus(key);
       } catch (e) {
+        clearThreadStatus(key);
         log('agy turn failed', key, e.message, e.stderrTail || '');
         try {
           const msg = {

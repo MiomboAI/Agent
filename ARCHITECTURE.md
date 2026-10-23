@@ -17,6 +17,7 @@ is the substance.
 | Piece | What it does |
 |---|---|
 | Transport | Slack Socket Mode (outbound WebSocket; no public URL, no web server). Answers DMs; in channels, answers only when @mentioned; replies in thread. |
+| Thread status | `assistant.threads.setStatus` — Slack's typing-indicator analogue for agent apps. Shows a live status with rotating loading messages while the agent thinks and works. Needs only the `chat:write` scope the app already has. Slack clears it automatically when the app posts a reply, so mid-work posts re-apply it; it clears for good when supervision completes. Pure decoration: best-effort, never fails a turn. |
 | Identity bootstrap | At startup the service reads `identity.md`. Its text — who the agent is, its voice, its context — is prepended, ahead of the built-in operating rules, to the first turn of every new conversation. |
 | Conversation engine | One `agy --print` call per turn, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. |
 | Operating rules | Built into the service: the tool protocol, supervision duties, the acknowledgment and heartbeat discipline, and the presentation rules (never expose the machinery; actually converse). Identity-independent. |
