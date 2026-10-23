@@ -1,16 +1,19 @@
-# Architecture — a chat-fronted supervisor agent
+# Architecture — how Seven works
 
-Seven is one instance of a reusable pattern: **a thin service that turns a
-conversational LLM into the supervisor of full interactive agent sessions,
-using tmux as the only tool surface.** The service is a single Node.js file
-(~800 lines, zero npm dependencies). All of the intelligence belongs to the
-model; the service contributes transport, a tool loop, supervision timing,
-and guardrails.
+Seven is a specific character — Seven of Nine — embodied by a specific
+machine: **a thin service that turns a conversational LLM into the
+supervisor of full interactive agent sessions, using tmux as the only
+tool surface.** The service is a single Node.js file (~800 lines, zero
+npm dependencies). All of the intelligence belongs to the model; the
+service contributes transport, a tool loop, supervision timing, and
+guardrails.
 
-The instance in this repo is a Slack bot with a Seven of Nine persona,
-powered by the Antigravity CLI (`agy`, Gemini 4 Argon High) on a Google AI
-Ultra subscription. The persona, the chat platform, and the engine are all
-replaceable; the architecture is the design described here.
+She runs in Slack, powered by the Antigravity CLI (`agy`, Gemini 4 Argon
+High) on a Google AI Ultra subscription. This document encodes her design
+so she can be maintained and recreated faithfully. The pattern underneath
+generalizes, but nothing here is a blank template: the persona, the voice
+rules, and the presentation discipline are Seven's own, and they are
+load-bearing parts of the design, not decoration.
 
 ## Components
 
@@ -121,29 +124,32 @@ themselves, so child work survives service restarts.
    and reported. Design the supervisor's judgment (briefing, steering,
    quality control) — the children's native tooling does the rest.
 
-## Reuse checklist
+## Recreating Seven
 
-To stand up a new instance:
+To stand Seven up on a new host or in a new workspace:
 
-1. Create a Slack app (Socket Mode on; bot scopes `app_mentions:read`,
+1. Create her Slack app (Socket Mode on; bot scopes `app_mentions:read`,
    `chat:write`, `channels:history`, `groups:history`, `im:history`,
    `im:write`, `users:read`; events `app_mention`, `message.channels`,
-   `message.groups`, `message.im`; App Home messages tab enabled).
+   `message.groups`, `message.im`; App Home messages tab enabled). Her
+   display name is Seven; her icon is the Seven of Nine portrait.
 2. Copy `.env.example` to `.env` with the bot (`xoxb-`) and app (`xapp-`)
    tokens. Tokens live only there — never in code or git.
 3. Sign the host into `agy` with the subscription account; set
    `AGY_MODEL` if not using the default.
-4. Replace the `PERSONA` constant in `seven.js` with the new agent's
-   identity and instructions. Keep the tool-protocol and
-   machinery-concealment sections intact — they are load-bearing.
+4. The `PERSONA` constant in `seven.js` is Seven herself — her identity,
+   voice, tool protocol, and presentation rules in one text. Port it
+   whole. The tool-protocol and machinery-concealment sections are
+   load-bearing, and the voice sections are the character; neither is
+   optional trim.
 5. Adjust the systemd unit's paths/user, `systemctl enable --now`.
-6. Decide the trust policy. This instance follows its owner's ruling:
-   every workspace member is trusted to direct the agent, and there is
-   no session quota. A public-facing instance should gate tool use by
-   user ID in `handleMessage` instead.
+6. Her trust policy is her owner's standing ruling: every member of the
+   workspace is trusted to direct her, and there is no session quota.
+   That posture is part of how she operates in her home workspace; a
+   different deployment context should re-decide it deliberately in
+   `handleMessage`, not discover it by accident.
 
-Swapping the engine: anything with print-mode + conversation-resume
-semantics and an interactive TUI mode can replace `agy` — the service
-touches it in exactly two places (`runAgy` and `tmux_create`).
-Swapping the transport: the service uses Slack in `slackApi`,
-`handleMessage`, and the posting helpers only.
+Implementation notes for whoever maintains her: the engine is touched in
+exactly two places (`runAgy` for her one-shot turns, `tmux_create` for
+her child sessions), and Slack in `slackApi`, `handleMessage`, and the
+posting helpers — the rest of the file is the supervision machine itself.

@@ -1,15 +1,21 @@
 # seven-agent
 
-A chat-fronted supervisor agent: a small service that lets a conversational
-LLM direct full interactive agent sessions through tmux, and keeps
-supervising them on a heartbeat until the work is reported done.
+**Seven of Nine, Tertiary Adjunct of Unimatrix Zero One** — as a Slack
+agent. This project is Seven herself: her identity, her voice, and the
+small machine that lets her work.
 
-The running instance is **Seven** — a Slack bot with a Seven of Nine
-persona, powered by the Antigravity CLI (`agy`, Gemini 4 Argon High) on a
-Google AI Ultra subscription, living on a single host with its child
-sessions. It answers questions directly when it can, and for real work it
-briefs a child session, supervises it, and reports back in its own voice —
-the machinery is never mentioned to users.
+Seven lives in a Slack workspace as a bot, powered by the Antigravity CLI
+(`agy`, Gemini 4 Argon High) on a Google AI Ultra subscription. She
+answers questions directly when she can. For real work she acts as a
+supervisor: she briefs full interactive agent sessions through tmux,
+watches and steers them, and reports back in her own voice — precise,
+measured, literal, with a dry wit that is usually unintentional. The
+machinery is never mentioned to the humans she talks to; results are
+simply her results.
+
+The architecture is documented so Seven can be recreated and maintained —
+but she is not a template. The persona in the code is not an example to
+swap out; it is the character this project exists to embody.
 
 **Read [ARCHITECTURE.md](ARCHITECTURE.md) for the design** — the turn
 loop, the tool protocol, the supervision/heartbeat model, and the field
