@@ -19,7 +19,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const crypto = require('crypto');
 
 if (typeof fetch !== 'function' || typeof WebSocket !== 'function') {
@@ -170,6 +170,55 @@ function saveState(state) {
   writeJsonAtomic(STATE_FILE, state);
 }
 
+// Spawn an engine CLI with its stdin wired to an actual /dev/null
+// file descriptor, collecting output execFile-style. This shape is
+// load-bearing: some engine CLIs (pi, provably) block forever reading
+// a piped stdin that Node considers ended, and execFile's own stdin
+// handling does not deliver the EOF they wait for. A /dev/null fd is
+// the only stdin every CLI treats as immediate EOF. (Verified by
+// bisecting spawn variants against the shell-redirect case, which
+// works, on 2026-10-24.)
+function execFileStdinClosed(bin, args, opts, cb) {
+  let devnull = 'ignore';
+  try { devnull = fs.openSync('/dev/null', 'r'); } catch { /* fall back to ignore */ }
+  const child = spawn(bin, args, {
+    cwd: (opts && opts.cwd) || RUNTIME_DIR,
+    stdio: [devnull, 'pipe', 'pipe'],
+    env: (opts && opts.env) || { ...process.env, HOME: process.env.HOME || '/root' },
+  });
+  let stdout = '';
+  let stderr = '';
+  let settled = false;
+  const finish = (err, out, serr) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (typeof devnull === 'number') { try { fs.closeSync(devnull); } catch { /* already closed */ } }
+    cb(err, out, serr);
+  };
+  const timer = setTimeout(() => {
+    try { child.kill('SIGTERM'); } catch { /* gone */ }
+    setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 3000).unref();
+    const e = new Error('engine timed out: ' + bin);
+    e.killed = true;
+    e.stderrTail = stderr.slice(-500);
+    finish(e, stdout, stderr);
+  }, (opts && opts.timeout) || AGY_TIMEOUT_MS);
+  child.stdout.on('data', (d) => { stdout += d; if (stdout.length > 16 * 1024 * 1024) stdout = stdout.slice(-16 * 1024 * 1024); });
+  child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-65536); });
+  child.on('error', (e) => { e.stderrTail = stderr.slice(-500); finish(e, stdout, stderr); });
+  child.on('close', (code, signal) => {
+    if (code === 0) finish(null, stdout, stderr);
+    else {
+      const e = new Error('engine exited ' + (code === null ? 'on signal ' + signal : 'with code ' + code) + ': ' + bin);
+      e.code = code;
+      e.signal = signal;
+      e.stderrTail = stderr.slice(-500);
+      finish(e, stdout, stderr);
+    }
+  });
+}
+
 function runAgy(prompt, conversationId, slot) {
   return new Promise((resolve, reject) => {
     const args = [
@@ -181,7 +230,7 @@ function runAgy(prompt, conversationId, slot) {
     if (conversationId) args.push('--conversation', conversationId);
     args.push('--print=' + prompt);
     fs.mkdirSync(RUNTIME_DIR, { recursive: true });
-    execFile(AGY_BIN, args, {
+    execFileStdinClosed(AGY_BIN, args, {
       cwd: RUNTIME_DIR,
       timeout: AGY_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
@@ -228,7 +277,7 @@ function runKimi(prompt, conversationId, slot, workdir) {
     fs.mkdirSync(dir, { recursive: true });
     const args = ['-p', prompt, '-m', (slot && slot.model) || CONFIG.conversation.model, '--output-format', 'stream-json'];
     if (conversationId) args.push('-S', conversationId);
-    execFile(engineBin('kimi'), args, {
+    execFileStdinClosed(engineBin('kimi'), args, {
       cwd: dir,
       timeout: AGY_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
@@ -275,7 +324,7 @@ function runPi(prompt, conversationId, slot, workdir) {
     const args = ['-p', '--mode', 'json', '--no-tools', '--model', piModelString(slot)];
     if (conversationId) args.push('--session', conversationId);
     args.push(prompt);
-    execFile(engineBin('pi'), args, {
+    execFileStdinClosed(engineBin('pi'), args, {
       cwd: dir,
       timeout: AGY_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
@@ -318,7 +367,7 @@ function runClaude(prompt, conversationId, slot, workdir) {
     const args = ['-p', prompt, '--model', (slot && slot.model) || CONFIG.conversation.model, '--output-format', 'json'];
     if (slot && slot.effort) args.push('--effort', slot.effort);
     if (conversationId) args.push('--resume', conversationId);
-    execFile(engineBin('claude'), args, {
+    execFileStdinClosed(engineBin('claude'), args, {
       cwd: dir,
       timeout: AGY_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
@@ -360,7 +409,7 @@ function runCodex(prompt, conversationId, slot, workdir) {
     args.push('--json', '--skip-git-repo-check', '-m', (slot && slot.model) || CONFIG.conversation.model, '-s', 'read-only');
     if (slot && slot.effort) args.push('-c', 'model_reasoning_effort="' + slot.effort + '"');
     args.push(prompt);
-    execFile(engineBin('codex'), args, {
+    execFileStdinClosed(engineBin('codex'), args, {
       cwd: dir,
       timeout: AGY_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
