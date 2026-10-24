@@ -500,6 +500,186 @@ async function runSlotTurn(slotName, prompt, conversationId, key) {
   return r;
 }
 
+/* ---------------- engine detection and setup ----------------
+ * Setup is a conversation, not a config file ritual - in Slack at
+ * first boot, or here on the command line (--setup) for the installing
+ * agent. Both routes start from detection: which of the supported
+ * CLIs are actually installed on this machine, and (heuristically)
+ * which look signed in. Detection never guesses a model the machine
+ * cannot run: the picker offers only what is here. */
+const HOME_DIR = process.env.HOME || '/root';
+function fileExists(f) { try { fs.accessSync(f); return true; } catch { return false; } }
+const ENGINE_INFO = {
+  agy: {
+    label: 'agy (Google Antigravity)',
+    signedIn: () => fileExists(path.join(HOME_DIR, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')),
+    install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash  - then run `agy` once and sign in with a Google account that has a Gemini subscription.',
+  },
+  kimi: {
+    label: 'Kimi Code',
+    signedIn: () => fileExists(path.join(HOME_DIR, '.kimi-code', 'config.toml')),
+    install: 'Install the Kimi Code CLI from kimi.com (code plan), then run `kimi` once and sign in.',
+  },
+  pi: {
+    label: 'Pi',
+    signedIn: () => {
+      try {
+        const auth = JSON.parse(fs.readFileSync(path.join(HOME_DIR, '.pi', 'agent', 'auth.json'), 'utf8'));
+        return Object.keys(auth || {}).length > 0;
+      } catch { return false; }
+    },
+    install: 'npm install -g @earendil-works/pi-coding-agent  - then run `pi` once and sign in (/login) with a provider such as z.ai (GLM).',
+  },
+  claude: {
+    label: 'Claude Code',
+    signedIn: () => fileExists(path.join(HOME_DIR, '.claude', '.credentials.json')) || fileExists(path.join(HOME_DIR, '.claude.json')),
+    install: 'Install Claude Code from claude.com/product/claude-code, then run `claude` once and sign in with a Claude subscription.',
+  },
+  codex: {
+    label: 'Codex',
+    signedIn: () => fileExists(path.join(HOME_DIR, '.codex', 'auth.json')),
+    install: 'npm install -g @openai/codex  - then run `codex` once and sign in with a ChatGPT subscription.',
+  },
+};
+function resolveEngineBin(name) {
+  const override = process.env[name.toUpperCase() + '_BIN'];
+  if (override) return fileExists(override) ? override : null;
+  const dirs = (process.env.PATH || '').split(':').concat([path.join(HOME_DIR, '.local', 'bin'), path.join(HOME_DIR, '.npm-global', 'bin'), '/usr/local/bin', '/usr/bin']);
+  for (const d of dirs) {
+    if (!d) continue;
+    const f = path.join(d, name);
+    try { fs.accessSync(f, fs.constants.X_OK); return f; } catch { /* keep looking */ }
+  }
+  return null;
+}
+function cliVersion(bin) {
+  return new Promise((resolve) => {
+    execFileStdinClosed(bin, ['--version'], { timeout: 8000 }, (err, stdout) => {
+      if (err) return resolve(null);
+      const line = String(stdout || '').split('\n').map((x) => x.trim()).filter(Boolean)[0];
+      resolve(line ? line.slice(0, 60) : null);
+    });
+  });
+}
+async function detectEngines() {
+  const out = [];
+  for (const name of Object.keys(ENGINES)) {
+    const bin = resolveEngineBin(name);
+    const info = ENGINE_INFO[name] || { label: name, signedIn: () => false, install: '' };
+    out.push({
+      name,
+      label: info.label,
+      bin,
+      installed: !!bin,
+      likelySignedIn: bin ? !!info.signedIn() : false,
+      version: bin ? await cliVersion(bin) : null,
+      defaultFrontEnd: ENGINE_FRONTEND_MODELS[name] || null,
+      defaultBackEnd: ENGINE_WORKER_MODELS[name] || null,
+      defaultBackEndEffort: ENGINE_WORKER_EFFORTS[name] || null,
+    });
+  }
+  return out;
+}
+// Persist configuration into .env: rewrite the managed keys in place
+// (a null value deletes the key), preserving everything else. This is
+// the single write path - the setup flows and the agent's config_set
+// tool both go through it, so what the file says and what the running
+// service believes can never drift apart silently.
+function persistEnv(updates) {
+  let lines = [];
+  try { lines = fs.readFileSync(ENV_FILE, 'utf8').split('\n'); } catch { /* fresh file */ }
+  const seen = new Set();
+  const out = [];
+  for (const line of lines) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=/);
+    if (m && Object.prototype.hasOwnProperty.call(updates, m[1])) {
+      seen.add(m[1]);
+      if (updates[m[1]] !== null) out.push(m[1] + '=' + updates[m[1]]);
+    } else {
+      out.push(line);
+    }
+  }
+  for (const [k, v] of Object.entries(updates)) {
+    if (!seen.has(k) && v !== null) out.push(k + '=' + v);
+  }
+  fs.mkdirSync(path.dirname(ENV_FILE), { recursive: true });
+  fs.writeFileSync(ENV_FILE + '.tmp', out.join('\n').replace(/\n+$/, '') + '\n');
+  fs.renameSync(ENV_FILE + '.tmp', ENV_FILE);
+}
+
+async function runSetupCli() {
+  const readline = require('readline');
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  // Questions go through an explicit line queue, not rl.question:
+  // piped input arrives in one chunk, and lines that land while no
+  // rl.question is pending are dropped - the flow then dies silently
+  // at the second question. The queue loses nothing, and EOF answers
+  // any pending question with a blank (the defaults).
+  const lineQueue = [];
+  const lineWaiters = [];
+  let inputClosed = false;
+  rl.on('line', (l) => { if (lineWaiters.length) lineWaiters.shift()(l); else lineQueue.push(l); });
+  rl.on('close', () => { inputClosed = true; while (lineWaiters.length) lineWaiters.shift()(''); });
+  const ask = (q) => new Promise((r) => {
+    process.stdout.write(q);
+    if (lineQueue.length) r(String(lineQueue.shift() || '').trim());
+    else if (inputClosed) r('');
+    else lineWaiters.push((l) => r(String(l || '').trim()));
+  });
+  console.log('tmux-supervisor setup\n');
+  const detected = await detectEngines();
+  const usable = detected.filter((d) => d.installed);
+  if (!usable.length) {
+    console.log('No supported engine CLI is installed on this machine yet. Any one of these will do - install it, sign in, then run setup again:\n');
+    for (const d of detected) console.log('  ' + d.label + ': ' + (ENGINE_INFO[d.name] || {}).install);
+    console.log('\nNothing was written. (You can also start the service and set up by talking to the agent in Slack once an engine exists.)');
+    rl.close();
+    return;
+  }
+  console.log('Engines found on this machine:');
+  usable.forEach((d, i) => console.log('  ' + (i + 1) + '. ' + d.label + (d.version ? ' (' + d.version + ')' : '') + (d.likelySignedIn ? ' - signed in' : ' - installed, sign-in not confirmed') + '  |  front end: ' + d.defaultFrontEnd + '  |  sub agents: ' + d.defaultBackEnd + (d.defaultBackEndEffort ? ' @ ' + d.defaultBackEndEffort : '')));
+  const defaultPick = Math.max(0, usable.findIndex((d) => d.likelySignedIn));
+  const pickRaw = await ask('\nWhich engine should the agent run on? [' + (defaultPick + 1) + '] ');
+  const pickIdx = pickRaw ? (parseInt(pickRaw, 10) - 1) : defaultPick;
+  const engine = usable[Math.min(Math.max(isNaN(pickIdx) ? defaultPick : pickIdx, 0), usable.length - 1)];
+  console.log('Engine: ' + engine.label + '.');
+  console.log('Default models - front end (conversation + heartbeat): ' + engine.defaultFrontEnd + '; sub agents: ' + engine.defaultBackEnd + (engine.defaultBackEndEffort ? ' @ ' + engine.defaultBackEndEffort : '') + '.');
+  const override = await ask('Press Enter to accept, or type changes like  front=zai/glm-5.3:max back=opus  : ');
+  const updates = { AGENT_ENGINE: engine.name };
+  if (override) {
+    const fm = override.match(/front=(\S+)/);
+    const bm = override.match(/back=(\S+)/);
+    if (fm) updates.AGENT_MODEL = fm[1];
+    if (bm) updates.SUBAGENT_MODEL = bm[1];
+  }
+  const identityPath = path.join(ROOT_DIR, 'identity.md');
+  if (!fileExists(identityPath) || !fs.readFileSync(identityPath, 'utf8').trim()) {
+    const brief = await ask('\nIn a sentence or two, who should this agent be? (name, character, voice) ');
+    if (brief) {
+      fs.writeFileSync(identityPath, '# Identity\n\n' + brief + '\n');
+      console.log('identity.md written from your brief. Edit it any time - it is read fresh at each conversation start.');
+    } else if (fileExists(path.join(ROOT_DIR, 'identity.example.md'))) {
+      fs.copyFileSync(path.join(ROOT_DIR, 'identity.example.md'), identityPath);
+      console.log('identity.md created from the example - edit it to make the agent yours.');
+    }
+  }
+  const envNow = {};
+  try { for (const line of fs.readFileSync(ENV_FILE, 'utf8').split('\n')) { const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)$/); if (m) envNow[m[1]] = m[2]; } } catch { /* none yet */ }
+  if (!envNow.SLACK_BOT_TOKEN && !process.env.SLACK_BOT_TOKEN) {
+    const t = await ask('\nSlack bot token (xoxb-...; blank to skip and add later): ');
+    if (t) updates.SLACK_BOT_TOKEN = t;
+  }
+  if (!envNow.SLACK_APP_TOKEN && !process.env.SLACK_APP_TOKEN) {
+    const t = await ask('Slack app-level token (xapp-...; blank to skip): ');
+    if (t) updates.SLACK_APP_TOKEN = t;
+  }
+  persistEnv(updates);
+  console.log('\nConfiguration written to ' + ENV_FILE + ' (engine: ' + engine.name + ').');
+  console.log('Next:  node supervisor.js --selftest   (verifies the engine end to end)');
+  console.log('Then start the service (see INSTALL.md) and say hello in Slack.');
+  rl.close();
+}
+
 /* ---------------- tmux tool layer ----------------
  * The agent directs interactive engine sessions running in tmux on this machine.
  * The agent invokes tools with an AGENT_TOOL_CALL marker line; the service
@@ -1323,7 +1503,14 @@ async function main() {
   connect();
 }
 
-if (process.argv.includes('--selftest')) {
+if (process.argv.includes('--detect')) {
+  (async () => {
+    const engines = await detectEngines();
+    console.log(JSON.stringify({ configuration: slotSummary(), engines }, null, 2));
+  })().catch((e) => { console.error('detect failed:', e.message); process.exit(1); });
+} else if (process.argv.includes('--setup')) {
+  runSetupCli().catch((e) => { console.error('setup failed:', e.message); process.exit(1); });
+} else if (process.argv.includes('--selftest')) {
   (async () => {
     // Offline regression checks for the tool-call protocol — the pure
     // functions where production incidents have actually happened.
