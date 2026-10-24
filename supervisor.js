@@ -1443,6 +1443,111 @@ async function main() {
     log('heartbeat armed (5m cycle)');
   }
 
+  /* ---- first-boot setup conversation ----
+   * Until the agent has an identity and a working engine, DMs run a
+   * short deterministic conversation instead of a model turn: pick an
+   * engine from what detection finds on this machine, accept or
+   * adjust its default model pair, give the persona brief. Choices
+   * persist through persistEnv (the one write path) and apply live;
+   * the next message after setup bootstraps a normal conversation -
+   * getPersona reads identity.md fresh every time, so no restart or
+   * cache handling is needed. Setup belongs to DMs; a channel mention
+   * during setup gets a pointer, not a half-finished flow. */
+  const SETUP_FILE = path.join(STATE_DIR, 'setup.json');
+  function loadSetup() { try { return JSON.parse(fs.readFileSync(SETUP_FILE, 'utf8')); } catch { return null; } }
+  function saveSetup(x) { try { writeJsonAtomic(SETUP_FILE, x); } catch (e) { log('setup state save failed:', e.message); } }
+  let setupChecked = false;
+  let setupState = null;
+  async function setupActive() {
+    if (setupChecked) return !!setupState;
+    setupChecked = true;
+    const prior = loadSetup();
+    if (prior && prior.done) return false;
+    if (prior && prior.step) { setupState = prior; return true; }
+    let identityMissing = true;
+    try { identityMissing = !fs.readFileSync(IDENTITY_FILE, 'utf8').trim(); } catch { /* missing */ }
+    const engineMissing = !resolveEngineBin(CONFIG.engine);
+    if (identityMissing || engineMissing) {
+      setupState = { step: 'engine' };
+      saveSetup(setupState);
+      return true;
+    }
+    saveSetup({ done: true });
+    return false;
+  }
+  function parseEnginePick(body, usable) {
+    const n = parseInt(body, 10);
+    if (!isNaN(n) && usable[n - 1]) return usable[n - 1];
+    const low = String(body || '').toLowerCase();
+    if (!low) return null;
+    return usable.find((d) => d.name === low || d.label.toLowerCase().includes(low)) || null;
+  }
+  function modelsPrompt(d) {
+    return 'Engine: ' + d.label + '.\n\nSecond, the models. My defaults for this engine:\n- Front end (conversation + heartbeat): ' + d.defaultFrontEnd + '\n- Sub agents (the heavy lifting): ' + d.defaultBackEnd + (d.defaultBackEndEffort ? ' @ ' + d.defaultBackEndEffort : '') + '\n\nReply OK to accept - you can change either later just by asking me - or tell me changes like "front <model>" / "back <model>".';
+  }
+  async function setupTurn(channel, threadTs, rawBody) {
+    const body = String(rawBody || '').trim();
+    const post = (t) => postText(channel, threadTs, t);
+    if (!setupState) setupState = { step: 'engine' };
+    if (setupState.step === 'engine') {
+      const detected = await detectEngines();
+      const usable = detected.filter((d) => d.installed);
+      if (!usable.length) {
+        await post('Welcome. Before I can be anyone, I need an engine - one of the agent CLIs - and this machine has none installed yet. Any of these will do:\n' + detected.map((d) => '- ' + d.label + ': ' + (ENGINE_INFO[d.name] || {}).install).join('\n') + '\n\nInstall one, sign in, and message me again.');
+        return;
+      }
+      const pick = parseEnginePick(body, usable);
+      if (pick) {
+        setupState.engine = pick.name;
+        setupState.step = 'models';
+        saveSetup(setupState);
+        await post(modelsPrompt(pick));
+        return;
+      }
+      await post('Welcome - let\'s set me up; three short steps.\n\nFirst, my engine. I found these on this machine:\n' + usable.map((d, i) => (i + 1) + '. ' + d.label + (d.likelySignedIn ? ' (signed in)' : ' (installed; sign-in not confirmed)') + ' - front end ' + d.defaultFrontEnd + ', sub agents ' + d.defaultBackEnd + (d.defaultBackEndEffort ? ' @ ' + d.defaultBackEndEffort : '')).join('\n') + '\n\nReply with a number.');
+      return;
+    }
+    if (setupState.step === 'models') {
+      const detected = await detectEngines();
+      const d = detected.find((x) => x.name === setupState.engine) || { label: setupState.engine, defaultFrontEnd: ENGINE_FRONTEND_MODELS[setupState.engine], defaultBackEnd: ENGINE_WORKER_MODELS[setupState.engine], defaultBackEndEffort: ENGINE_WORKER_EFFORTS[setupState.engine] };
+      const low = body.toLowerCase();
+      if (low === 'ok' || low === 'okay' || low === 'yes' || low === '') {
+        setupState.front = d.defaultFrontEnd;
+        setupState.back = d.defaultBackEnd;
+        setupState.backEffort = d.defaultBackEndEffort || '';
+      } else {
+        const fm = body.match(/front[=:\s]+(\S+)/i);
+        const bm = body.match(/back[=:\s]+(\S+)/i);
+        if (!fm && !bm) { await post('Reply OK to accept the defaults, or tell me changes like "front <model>" / "back <model>".'); return; }
+        setupState.front = fm ? fm[1] : d.defaultFrontEnd;
+        setupState.back = bm ? bm[1] : d.defaultBackEnd;
+        setupState.backEffort = d.defaultBackEndEffort || '';
+      }
+      setupState.step = 'persona';
+      saveSetup(setupState);
+      await post('Engine: ' + d.label + '. Front end: ' + setupState.front + '. Sub agents: ' + setupState.back + (setupState.backEffort ? ' @ ' + setupState.backEffort : '') + '.\n\nLast step: in a sentence or two, who should I be? A name, a character, a voice - this becomes my identity, and you can refine it any time.');
+      return;
+    }
+    if (setupState.step === 'persona') {
+      if (body.length < 3) { await post('Give me at least a short brief - a name and a sentence about how I should come across.'); return; }
+      fs.writeFileSync(IDENTITY_FILE, '# Identity\n\n' + body + '\n');
+      const updates = { AGENT_ENGINE: setupState.engine };
+      if (setupState.front && setupState.front !== ENGINE_FRONTEND_MODELS[setupState.engine]) updates.AGENT_MODEL = setupState.front;
+      if (setupState.back && setupState.back !== ENGINE_WORKER_MODELS[setupState.engine]) updates.SUBAGENT_MODEL = setupState.back;
+      if (Object.keys(updates).length) persistEnv(updates);
+      CONFIG.engine = setupState.engine;
+      CONFIG.conversation.model = setupState.front || CONFIG.conversation.model;
+      CONFIG.subagents.model = setupState.back || CONFIG.subagents.model;
+      if (setupState.backEffort) CONFIG.subagents.effort = setupState.backEffort;
+      setupState = null;
+      saveSetup({ done: true });
+      detectCache = { at: 0, engines: null };
+      log('setup conversation completed:', slotSummary());
+      await post('Setup complete - I\'m yours. Engine: ' + CONFIG.engine + '; front end: ' + CONFIG.conversation.model + '; sub agents: ' + CONFIG.subagents.model + '.\n\nSay hello and I\'ll introduce myself properly.');
+      return;
+    }
+  }
+
   async function handleMessage(evt, isMention) {
     if (!evt || !evt.user || evt.user === botUserId) return;
     if (evt.bot_id) return; // ignore other bots and our own posts
@@ -1462,6 +1567,14 @@ async function main() {
     const key = isDm ? 'dm:' + evt.channel : evt.channel + ':' + threadRoot;
     const rawText = String(evt.text || '');
     const clean = rawText.replace(new RegExp('<@' + botUserId + '>', 'g'), '').trim();
+    if (await setupActive()) {
+      if (isDm) {
+        enqueue(key, async () => { await setupTurn(evt.channel, replyThreadTs, clean); });
+      } else {
+        enqueue(key, async () => { await postText(evt.channel, replyThreadTs, 'I am still being set up - send me a direct message and we will finish it there.'); });
+      }
+      return;
+    }
 
     enqueue(key, async () => {
       const name = await userName(evt.user);
