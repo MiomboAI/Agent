@@ -112,7 +112,7 @@ const OPERATING_RULES = [
   '',
   'TMUX TOOLS — how you act on this host:',
   'To use a tool, your reply is one line of the form AGENT_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.',
-  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running a full interactive agent session in tmux (normally the same engine and model family as you), writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done.',
+  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running a full interactive agent session in tmux on your configured sub-agent engine and model, writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done. The session keeps that engine and model for its whole life, whatever you change later.',
   '- tmux_send {"session":"<session name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"<session name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).',
   '- tmux_read {"session":"<session name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
   '- tmux_list {} — lists your tmux sessions.',
@@ -121,6 +121,7 @@ const OPERATING_RULES = [
   '- config_set {"slot":"front|subagents|heartbeat","model":"...","effort":"...","engine":"..."} — changes your configuration. All fields except slot are optional; engine is valid for the front and subagents slots. Changes persist and take effect from the next turn (sub-agent changes apply to sessions created afterwards).',
   'Never combine a tool call with your answer to the user in a single reply, and never place prose after a tool call. The one brief acknowledgment sentence before the marker line is the only prose that may accompany a tool call; everything else you have to say belongs in a reply of its own.',
   'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When it completes, report the outcome to the user in full and in your own words — the findings themselves, conversationally, never a status line, and never any mention of the session or the machinery behind it. Kill the session if it is no longer needed, silently.',
+  'Sessions keep the engine and model they were created with, for their whole lives. Changing your configuration — yours or your sub agents\' — never changes a session already running; it only affects sessions created afterwards, and tmux_list shows the engine each session was created on. So keep two limits distinct in your mind and in your reports: your own engine\'s usage limit, and a session\'s engine\'s usage limit. If a session is stuck on a usage limit, that is the session\'s situation, never yours — say so plainly ("that work is waiting on the other engine\'s limit"), and do not keep re-trying the session hoping it clears. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.',
   'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again every five minutes while it runs, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and collect finished results. Reply with a message for the user only when there is real progress, a finished result, or a question they must answer; if the work is simply still in progress with nothing new worth their attention, reply with exactly NO_UPDATE and nothing else.',
   'Use sessions for substantial directed work — research, multi-step tasks, anything that benefits from a dedicated interactive agent working in parallel. Answer simple questions directly, without sessions.',
   '',
@@ -772,7 +773,13 @@ const TOOL_IMPLS = {
     if (!task) throw new Error('tmux_create requires a non-empty task');
     fs.writeFileSync(path.join(dir, 'TASK.md'), task + '\n');
     const meta = loadTmuxMeta();
-    meta[name] = { createdBy: ctx.userId || null, channel: ctx.channel || null, createdAt: new Date().toISOString(), task: task.slice(0, 400) };
+    // Birth provenance: a session keeps the engine and model it is
+    // created with for its whole life — later configuration changes
+    // never migrate a running session. Recorded here so supervision
+    // (and the agent) can always tell which engine a session answers
+    // to; without it, an agent whose own engine changed mid-flight
+    // cannot distinguish a session's exhausted engine from its own.
+    meta[name] = { createdBy: ctx.userId || null, channel: ctx.channel || null, createdAt: new Date().toISOString(), task: task.slice(0, 400), engine: CONFIG.subagentEngine || null, model: (CONFIG.subagents && CONFIG.subagents.model) || null, effort: (CONFIG.subagents && CONFIG.subagents.effort) || null };
     saveTmuxMeta(meta);
     // The child runs the subagent slot's engine and model. Each engine's
     // adapter supplies its launch arguments, its first-run trust handling
@@ -814,7 +821,7 @@ const TOOL_IMPLS = {
       await sleep(2500);
     }
     const pane = await capturePane(name, 80).catch(() => '');
-    return { session: name, workdir: dir, trust_prompt_accepted: trustAccepted, tui_ready: ready, enter_nudged: nudged, status: 'task sent to the session', pane_tail: paneTail(pane, 40, 3000) };
+    return { session: name, workdir: dir, engine: CONFIG.subagentEngine, model: (CONFIG.subagents && CONFIG.subagents.model) || null, trust_prompt_accepted: trustAccepted, tui_ready: ready, enter_nudged: nudged, status: 'task sent to the session', pane_tail: paneTail(pane, 40, 3000) };
   },
 
   async tmux_send(args) {
@@ -874,7 +881,7 @@ const TOOL_IMPLS = {
     const sessions = out.split('\n').filter(Boolean)
       .map((l) => { const [n, c, w] = l.split('|'); return { name: n, created: c, windows: Number(w) }; })
       .filter((s) => s.name.startsWith(SESSION_PREFIX + '-'))
-      .map((s) => ({ ...s, task: (meta[s.name] || {}).task || null, createdBy: (meta[s.name] || {}).createdBy || null }));
+      .map((s) => ({ ...s, task: (meta[s.name] || {}).task || null, createdBy: (meta[s.name] || {}).createdBy || null, engine: (meta[s.name] || {}).engine || null, model: (meta[s.name] || {}).model || null }));
     return { sessions };
   },
 
@@ -1367,8 +1374,23 @@ async function main() {
   async function heartbeatTurn(key, entry) {
     const live = await liveAmong(entry.sessions);
     const existing = state[key];
-    const listText = live.length ? live.join(', ') : 'none — all sessions for this task have ended';
-    const hb = '[Heartbeat]\nSessions still running for this task: ' + listText + '.\n' +
+    // Annotate each session with the engine it was BORN with (from the
+    // tmux metadata written at creation). After a configuration change
+    // the agent's own engine and a session's engine can differ, and a
+    // session stalled on its engine's usage limit reads exactly like
+    // the agent itself being limited — the conflation this prevents
+    // (observed in production 2026-10-24).
+    const meta = loadTmuxMeta();
+    const describe = (s) => {
+      const m = meta[s] || {};
+      return m.engine ? s + ' (created on ' + m.engine + (m.model ? ' / ' + m.model : '') + ')' : s;
+    };
+    const listText = live.length ? live.map(describe).join(', ') : 'none — all sessions for this task have ended';
+    const foreign = live.filter((s) => (meta[s] || {}).engine && meta[s].engine !== CONFIG.subagentEngine);
+    const foreignNote = foreign.length
+      ? '\nNote: ' + foreign.map(describe).join(', ') + ' — sessions keep the engine they were created with; your current sub-agent engine is ' + CONFIG.subagentEngine + '. If one of those sessions is stuck on a usage limit, that is its own engine\'s limit, not yours: do not keep re-trying it. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.'
+      : '';
+    const hb = '[Heartbeat]\nSessions still running for this task: ' + listText + '.' + foreignNote + '\n' +
       'Check on the work now: read each running session, steer any that are stuck or asking something (a numbered permission menu takes Enter alone), and collect any finished results. ' +
       'If there is meaningful progress, a completed result, or a question the user must answer, reply with that message for the user, in your own words and with no mention of the machinery. ' +
       'If the work is simply still in progress with nothing new worth reporting, reply with exactly NO_UPDATE and nothing else.';
