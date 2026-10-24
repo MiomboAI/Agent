@@ -108,10 +108,14 @@ const OPERATING_RULES = [
   '- tmux_read {"session":"<session name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
   '- tmux_list {} — lists your tmux sessions.',
   '- tmux_kill {"session":"<session name>"} — ends a session.',
+  '- config_get {} — reads your own configuration: which engine you run on, the front-end model (you, for conversation and heartbeat), the sub-agent engine and model, and which engines this machine has installed.',
+  '- config_set {"slot":"front|subagents|heartbeat","model":"...","effort":"...","engine":"..."} — changes your configuration. All fields except slot are optional; engine is valid for the front and subagents slots. Changes persist and take effect from the next turn (sub-agent changes apply to sessions created afterwards).',
   'Never combine a tool call with your answer to the user in a single reply, and never place prose after a tool call. The one brief acknowledgment sentence before the marker line is the only prose that may accompany a tool call; everything else you have to say belongs in a reply of its own.',
   'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When it completes, report the outcome to the user in full and in your own words — the findings themselves, conversationally, never a status line, and never any mention of the session or the machinery behind it. Kill the session if it is no longer needed, silently.',
   'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again every five minutes while it runs, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and collect finished results. Reply with a message for the user only when there is real progress, a finished result, or a question they must answer; if the work is simply still in progress with nothing new worth their attention, reply with exactly NO_UPDATE and nothing else.',
   'Use sessions for substantial directed work — research, multi-step tasks, anything that benefits from a dedicated interactive agent working in parallel. Answer simple questions directly, without sessions.',
+  '',
+  'YOUR CONFIGURATION — you run on one of the agent CLIs installed on this host (your engine), with two points of configuration: the front end — the model you converse with, which also serves your heartbeat turns — and the sub agents, the model your tmux sessions run. When someone asks you to change how you run ("use GLM for your sub agents", "switch your front end to the stronger model"), use config_get to see the options this machine actually has, then config_set to make the change, and confirm to them in plain words what changed — never mention tool names, files, or settings keys; to them it is simply done. Only change configuration when a user asks you to. If they ask for an engine or model this machine does not have, say so plainly and offer what is available instead of pretending.',
 ].join('\n');
 
 /* Identity bootstrap: the agent's identity is data, not code. It is
@@ -873,7 +877,81 @@ const TOOL_IMPLS = {
     saveTmuxMeta(meta);
     return { session: name, killed: true };
   },
+
+  async config_get() {
+    let detected = detectCache.engines;
+    if (!detected || Date.now() - detectCache.at > 60000) {
+      detected = await detectEngines();
+      detectCache = { at: Date.now(), engines: detected };
+    }
+    return {
+      configuration: slotSummary(),
+      engine: CONFIG.engine,
+      subagentEngine: CONFIG.subagentEngine,
+      frontEnd: { ...CONFIG.conversation, serves: 'conversation + heartbeat' },
+      subAgents: { ...CONFIG.subagents },
+      heartbeat: (CONFIG.heartbeat.model === CONFIG.conversation.model && CONFIG.heartbeat.effort === CONFIG.conversation.effort)
+        ? { inheritsFrontEnd: true }
+        : { ...CONFIG.heartbeat, inheritsFrontEnd: false },
+      availableEngines: detected.map((d) => ({ name: d.name, label: d.label, installed: d.installed, likelySignedIn: d.likelySignedIn, defaultFrontEnd: d.defaultFrontEnd, defaultBackEnd: d.defaultBackEnd })),
+    };
+  },
+
+  async config_set(args) {
+    const slot = String(args.slot || '');
+    if (!['front', 'subagents', 'heartbeat'].includes(slot)) throw new Error('config_set: slot must be front, subagents or heartbeat');
+    const updates = {};
+    const notes = [];
+    const setModel = (key, target) => {
+      const m = String(args.model);
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,119}$/.test(m)) throw new Error('config_set: implausible model id: ' + m.slice(0, 40));
+      target.model = m;
+      updates[key] = m;
+    };
+    const setEffort = (key, target) => {
+      const e = String(args.effort || '');
+      if (!/^[a-z0-9-]{0,24}$/i.test(e)) throw new Error('config_set: implausible effort: ' + e.slice(0, 40));
+      target.effort = e;
+      updates[key] = e === '' ? null : e;
+    };
+    const setEngine = (which) => {
+      const e = String(args.engine || '').toLowerCase();
+      if (!ENGINES[e]) throw new Error('config_set: unknown engine ' + e + ' (supported: ' + Object.keys(ENGINES).join(', ') + ')');
+      if (which === 'front') {
+        CONFIG.engine = e;
+        updates.AGENT_ENGINE = e;
+        notes.push('existing conversations keep their history where the new engine can resume them; any that cannot resume restart fresh with a recap');
+      } else {
+        CONFIG.subagentEngine = e;
+        updates.SUBAGENT_ENGINE = e;
+        notes.push('applies to sessions created after this change; running sessions are untouched');
+      }
+    };
+    if (slot === 'front') {
+      if (args.engine) setEngine('front');
+      if (args.model) setModel('AGENT_MODEL', CONFIG.conversation);
+      if (args.effort !== undefined) setEffort('AGENT_EFFORT', CONFIG.conversation);
+      if (!args.engine && !args.model && args.effort === undefined) throw new Error('config_set: nothing to change');
+    } else if (slot === 'subagents') {
+      if (args.engine) setEngine('subagents');
+      if (args.model) setModel('SUBAGENT_MODEL', CONFIG.subagents);
+      if (args.effort !== undefined) setEffort('SUBAGENT_EFFORT', CONFIG.subagents);
+      if (!args.engine && !args.model && args.effort === undefined) throw new Error('config_set: nothing to change');
+    } else {
+      if (args.engine) throw new Error('config_set: the heartbeat shares the front-end engine; change the front slot instead');
+      if (args.model) setModel('HEARTBEAT_MODEL', CONFIG.heartbeat);
+      if (args.effort !== undefined) setEffort('HEARTBEAT_EFFORT', CONFIG.heartbeat);
+      if (!args.model && args.effort === undefined) throw new Error('config_set: nothing to change');
+      notes.push('the heartbeat now runs on its own model; to rejoin the front end, set the heartbeat model and effort back to the front-end values');
+    }
+    if (Object.keys(updates).length) persistEnv(updates);
+    return { changed: slot, configuration: slotSummary(), notes };
+  },
 };
+
+// Detection is mildly expensive (a version probe per engine); the
+// agent may ask more than once in a conversation. Cache briefly.
+let detectCache = { at: 0, engines: null };
 
 async function executeTool(call, ctx) {
   const impl = TOOL_IMPLS[call.tool];
