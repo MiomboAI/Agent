@@ -78,8 +78,11 @@ There are exactly **two points of configuration**:
 
 Each engine ships a default pair (agy: Gemini 3.8 Flash High / Gemini
 4 Argon High; Claude: Sonnet 5.5 / Opus 5.5; Codex: GPT 6.1 Sol /
-GPT 6 Astra; Pi: GLM 5.3 Flash / GLM 5.3 at max effort; Kimi: K3.1 Pro
-Highspeed for both). A heartbeat override exists but is not a
+GPT 6 Astra; Pi: GLM 5.3 Flash / GLM 5.3 at max effort; Kimi: K3 / K3.1 Pro
+Highspeed). The front end also engages the engine's fast mode where
+one exists: Codex runs its priority service tier (the tier its
+interactive /fast toggles), and Claude - which has no fast switch in
+print mode - runs its front end at low effort. A heartbeat override exists but is not a
 presented setting. Configuration is set three ways, all through one
 write path (`persistEnv`): the installing agent's setup (`--setup`),
 the agent's own first-boot setup conversation in Slack, and the

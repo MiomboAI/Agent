@@ -54,18 +54,26 @@ const AGY_TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || process.env.AGY_TI
  * back end); configuration is data - environment / .env at boot, and
  * the agent's own configuration tools at runtime, which rewrite the
  * same keys. */
-const ENGINE_FRONTEND_MODELS = { agy: 'gemini-3.8-flash-high', kimi: 'kimi-code/k3.1-pro-highspeed', pi: 'zai/glm-5.3-flash', claude: 'claude-sonnet-5-5', codex: 'gpt-6.1-sol' };
+const ENGINE_FRONTEND_MODELS = { agy: 'gemini-3.8-flash-high', kimi: 'kimi-code/k3', pi: 'zai/glm-5.3-flash', claude: 'claude-sonnet-5-5', codex: 'gpt-6.1-sol' };
+// The front end's fast mode, per engine, where the CLI has one:
+// claude has no fast switch in print mode (its interactive /fast does
+// not exist there), so low effort on the fast model is its fast mode;
+// codex's fast mode is its priority service tier, which the TUI's
+// /fast command toggles and exec accepts as a config override.
+const ENGINE_FRONTEND_EFFORTS = { claude: 'low' };
+const ENGINE_FRONTEND_TIERS = { codex: 'fast' };
 const ENGINE_WORKER_MODELS = { agy: 'gemini-4-argon-high', kimi: 'kimi-code/k3.1-pro-highspeed', pi: 'zai/glm-5.3:max', claude: 'claude-opus-5-5', codex: 'gpt-6-astra' };
 const ENGINE_WORKER_EFFORTS = { claude: 'max', codex: 'ultra' };
 const CONFIG = (() => {
   const engine = (process.env.AGENT_ENGINE || 'agy').toLowerCase();
   const subagentEngine = (process.env.SUBAGENT_ENGINE || engine).toLowerCase();
   const frontendModel = process.env.AGENT_MODEL || process.env.AGY_MODEL || ENGINE_FRONTEND_MODELS[engine] || '';
-  const frontendEffort = process.env.AGENT_EFFORT || '';
+  const frontendEffort = process.env.AGENT_EFFORT || ENGINE_FRONTEND_EFFORTS[engine] || '';
+  const frontendTier = process.env.AGENT_SERVICE_TIER || ENGINE_FRONTEND_TIERS[engine] || '';
   return {
     engine,
     subagentEngine,
-    conversation: { model: frontendModel, effort: frontendEffort },
+    conversation: { model: frontendModel, effort: frontendEffort, serviceTier: frontendTier },
     subagents: {
       model: process.env.SUBAGENT_MODEL || ENGINE_WORKER_MODELS[subagentEngine] || frontendModel,
       effort: process.env.SUBAGENT_EFFORT || ENGINE_WORKER_EFFORTS[subagentEngine] || '',
@@ -73,6 +81,7 @@ const CONFIG = (() => {
     heartbeat: {
       model: process.env.HEARTBEAT_MODEL || frontendModel,
       effort: process.env.HEARTBEAT_EFFORT || frontendEffort,
+      serviceTier: process.env.HEARTBEAT_SERVICE_TIER || frontendTier,
     },
   };
 })();
@@ -412,6 +421,7 @@ function runCodex(prompt, conversationId, slot, workdir) {
     if (conversationId) args.push('resume', conversationId);
     args.push('--json', '--skip-git-repo-check', '-m', (slot && slot.model) || CONFIG.conversation.model, '-s', 'read-only');
     if (slot && slot.effort) args.push('-c', 'model_reasoning_effort="' + slot.effort + '"');
+    if (slot && slot.serviceTier) args.push('-c', 'service_tier="' + slot.serviceTier + '"');
     args.push(prompt);
     execFileStdinClosed(engineBin('codex'), args, {
       cwd: dir,
