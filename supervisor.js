@@ -7,26 +7,46 @@
  * Engine: the Antigravity CLI (`agy`) in print mode; one conversation
  * per Slack thread (per DM channel for DMs), persisted in
  * state/conversations.json.
- * Identity: bootstrapped from identity.md at startup (see
- * identity.example.md) — the identity is data, not code.
+ * Identity: bootstrapped from identity.md (see identity.example.md)
+ * — the identity is data, not code. Read when each new conversation
+ * starts; conversations underway keep the identity they began with.
  *
  * Zero npm dependencies: Node 24 global fetch + WebSocket.
+ *
+ * Contents: config & identity → engine → tmux tools → tool-call
+ * protocol → Slack transport & turn loop → supervision & heartbeat →
+ * socket & entry point. One file, in that order.
  */
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const APP_DIR = __dirname;
-const ROOT_DIR = APP_DIR; // this edition keeps the service file at the project root
+if (typeof fetch !== 'function' || typeof WebSocket !== 'function') {
+  console.error('tmux-supervisor requires Node 24 or newer (global fetch and WebSocket). Current: ' + process.version);
+  process.exit(1);
+}
+
+const ROOT_DIR = __dirname;
 const ENV_FILE = process.env.AGENT_ENV_FILE || path.join(ROOT_DIR, '.env');
+// Configuration comes from the environment and from .env (loaded here,
+// before any constant is read — a documented setting that silently does
+// nothing is worse than no setting). Real environment variables win:
+// process.loadEnvFile never overrides a variable that is already set.
+try { if (fs.existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE); } catch (e) { console.error('WARNING: could not load ' + ENV_FILE + ': ' + e.message); }
 const STATE_DIR = path.join(ROOT_DIR, 'state');
 const STATE_FILE = path.join(STATE_DIR, 'conversations.json');
 const RUNTIME_DIR = path.join(ROOT_DIR, 'runtime');
-const AGY_BIN = process.env.AGY_BIN || '/root/.local/bin/agy';
+const AGY_BIN = process.env.AGY_BIN || 'agy';
 const AGY_MODEL = process.env.AGY_MODEL || 'gemini-4-argon-high';
 const AGY_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS || 300000);
 const SESSION_PREFIX = ((process.env.AGENT_SESSION_PREFIX || 'agent').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')) || 'agent';
 const MAX_SLACK_TEXT = 3900;
+// The operational envelope, named once (ARCHITECTURE.md quotes these):
+const MAX_TOOL_CALLS_PER_TURN = 25;
+const TURN_SOFT_LIMIT_MS = 150000; // with live sessions, wrap up + hand to the heartbeat
+const TOOL_RESULT_CAP = 14000;
+const HEARTBEAT_MS = 5 * 60 * 1000;
+const HEARTBEAT_TICK_MS = 60000;
 
 /* Operating rules: how the agent works, independent of who it is. The
  * identity (who it is, its voice, its context) is bootstrapped from
@@ -51,47 +71,60 @@ const OPERATING_RULES = [
   'Use sessions for substantial directed work — research, multi-step tasks, anything that benefits from a dedicated interactive agent working in parallel. Answer simple questions directly, without sessions.',
 ].join('\n');
 
-/* Identity bootstrap: the agent's identity is data, not code. It is read
- * once at startup from identity.md and prepended, ahead of the operating
- * rules, to the first turn of every new conversation. Conversations
- * already underway keep the identity they were bootstrapped with; delete
- * a thread's entry in state/conversations.json to re-bootstrap it. */
+/* Identity bootstrap: the agent's identity is data, not code. It is
+ * read from identity.md when each NEW conversation starts and prepended,
+ * ahead of the operating rules, to that conversation's first turn.
+ * Conversations already underway keep the identity they were
+ * bootstrapped with (it lives in the engine's history, not in a
+ * variable here) — so editing identity.md takes effect on new
+ * conversations with no restart, and deleting a thread's entry in
+ * state/conversations.json re-bootstraps that thread on its next
+ * message. */
 const IDENTITY_FILE = process.env.AGENT_IDENTITY_FILE || path.join(ROOT_DIR, 'identity.md');
-let IDENTITY_TEXT = '';
-try { IDENTITY_TEXT = fs.readFileSync(IDENTITY_FILE, 'utf8').trim(); } catch {}
-if (!IDENTITY_TEXT) {
-  console.error('WARNING: no identity text loaded from ' + IDENTITY_FILE + ' — conversations will start with operating rules only. See identity.example.md.');
+function loadIdentity() {
+  let text = '';
+  try { text = fs.readFileSync(IDENTITY_FILE, 'utf8').trim(); } catch {}
+  if (!text) {
+    console.error('WARNING: no identity text loaded from ' + IDENTITY_FILE + ' — conversations will start with operating rules only. See identity.example.md.');
+  }
+  return text;
 }
-const PERSONA = (IDENTITY_TEXT ? IDENTITY_TEXT + '\n\n' : '') + OPERATING_RULES;
+function getPersona() {
+  const text = loadIdentity();
+  return (text ? text + '\n\n' : '') + OPERATING_RULES;
+}
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
 }
 
-function loadEnv(file) {
-  const env = {};
-  if (fs.existsSync(file)) {
-    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-      if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, '');
-    }
+
+// Every small JSON store in this file goes through these two helpers:
+// a missing file reads as the fallback; a malformed one is reported
+// (silently resetting state would lose conversations and supervision
+// without a trace). Writes are atomic: tmp file + rename.
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    if (e.code !== 'ENOENT') log('warning: unreadable state file', file, e.message);
+    return fallback;
   }
-  return env;
+}
+
+function writeJsonAtomic(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
 }
 
 function loadState() {
-  try {
-    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
+  return readJson(STATE_FILE, {});
 }
 
 function saveState(state) {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  const tmp = STATE_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
-  fs.renameSync(tmp, STATE_FILE);
+  writeJsonAtomic(STATE_FILE, state);
 }
 
 function runAgy(prompt, conversationId) {
@@ -143,8 +176,8 @@ async function runAgyRetry(prompt, conversationId) {
 }
 
 /* ---------------- tmux tool layer ----------------
- * The agent directs interactive agy sessions running in tmux on this machine.
- * She invokes tools by replying with exactly one JSON object; the service
+ * The agent directs interactive engine sessions running in tmux on this machine.
+ * The agent invokes tools with an AGENT_TOOL_CALL marker line; the service
  * executes it and returns the result as the next conversation turn.
  * Sessions are namespaced <SESSION_PREFIX>-* under RUNTIME_DIR/sessions/<name>.
  */
@@ -185,14 +218,11 @@ function assertOwnSession(session) {
 }
 
 function loadTmuxMeta() {
-  try { return JSON.parse(fs.readFileSync(TMUX_META_FILE, 'utf8')); } catch { return {}; }
+  return readJson(TMUX_META_FILE, {});
 }
 
 function saveTmuxMeta(meta) {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  const tmp = TMUX_META_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(meta, null, 2));
-  fs.renameSync(tmp, TMUX_META_FILE);
+  writeJsonAtomic(TMUX_META_FILE, meta);
 }
 
 /* Supervision registry: threads with live agent-owned sessions that must
@@ -201,14 +231,11 @@ function saveTmuxMeta(meta) {
 const SUPERVISION_FILE = path.join(STATE_DIR, 'supervision.json');
 
 function loadSupervision() {
-  try { return JSON.parse(fs.readFileSync(SUPERVISION_FILE, 'utf8')); } catch { return {}; }
+  return readJson(SUPERVISION_FILE, {});
 }
 
 function saveSupervision(reg) {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  const tmp = SUPERVISION_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2));
-  fs.renameSync(tmp, SUPERVISION_FILE);
+  writeJsonAtomic(SUPERVISION_FILE, reg);
 }
 
 function paneTail(text, lines, chars) {
@@ -369,15 +396,19 @@ function extractJsonObject(t, from) {
   return null;
 }
 
+// Three outcomes: a tool call, plain prose (null), or { error } — the
+// marker was present but the directive could not be extracted or
+// parsed. The third outcome matters: treating a malformed directive as
+// prose is how raw tool markup reaches users.
 function parseToolCall(text) {
   let t = String(text || '').trim();
   t = t.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
   // Current wire format: AGENT_TOOL_CALL {json}. The marker keeps the tool
   // calls distinct from agy's native function-call machinery, which
   // otherwise mangles them in conversation history (observed 2026-10-23).
-  // She may precede the marker line with one brief sentence for the user
-  // (posted immediately as her acknowledgment) — and she sometimes appends
-  // her report AFTER the JSON in the same reply. Both prose parts are
+  // The agent may precede the marker line with one brief sentence for the user
+  // (posted immediately as its acknowledgment) — and it sometimes appends
+  // its report AFTER the JSON in the same reply. Both prose parts are
   // captured separately; a mixed reply must never be posted raw (that is
   // exactly how a raw tool call leaked to a user on 2026-10-23: the old
   // parser JSON.parse'd the whole remainder, failed on the trailing prose,
@@ -391,7 +422,7 @@ function parseToolCall(text) {
   } else if (t.startsWith('{')) {
     obj = extractJsonObject(t, 0);
   }
-  if (!obj) return null;
+  if (!obj) return idx >= 0 ? { error: 'malformed tool directive' } : null;
   try {
     const parsed = JSON.parse(obj.json);
     if (parsed && typeof parsed.tool === 'string' && TOOL_IMPLS[parsed.tool]) {
@@ -405,7 +436,7 @@ function parseToolCall(text) {
       };
     }
   } catch {}
-  return null;
+  return idx >= 0 ? { error: 'malformed tool directive' } : null;
 }
 
 // Last line of defense: strip any tool markup from text bound for a user.
@@ -425,6 +456,11 @@ function sanitizeForUser(text) {
           const p = JSON.parse(obj.json);
           if (p && typeof p.tool === 'string') { i = obj.end; continue; }
         } catch {}
+      } else if (t.slice(i).includes('"tool"')) {
+        // An unbalanced fragment of a tool directive (e.g. a truncated
+        // AGENT_TOOL_CALL payload): drop it and everything after it
+        // rather than leak raw markup into a user-facing reply.
+        break;
       }
     }
     out += t[i];
@@ -448,11 +484,10 @@ function chunkText(text) {
 }
 
 async function main() {
-  const env = loadEnv(ENV_FILE);
-  const BOT_TOKEN = env.SLACK_BOT_TOKEN;
-  const APP_TOKEN = env.SLACK_APP_TOKEN;
+  const BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
+  const APP_TOKEN = process.env.SLACK_APP_TOKEN;
   if (!BOT_TOKEN || !APP_TOKEN) {
-    console.error('Missing SLACK_BOT_TOKEN or SLACK_APP_TOKEN in ' + ENV_FILE);
+    console.error('Missing SLACK_BOT_TOKEN or SLACK_APP_TOKEN (environment or ' + ENV_FILE + ')');
     process.exit(1);
   }
 
@@ -476,7 +511,14 @@ async function main() {
       body: JSON.stringify(body || {}),
     });
     const data = await res.json();
-    if (!data.ok) throw new Error(method + ' failed: ' + data.error);
+    if (!data.ok) {
+      if (data.error === 'ratelimited' && !body.__retried) {
+        const waitS = Math.min(Number(res.headers.get('retry-after') || 1), 10);
+        await new Promise((r) => setTimeout(r, waitS * 1000));
+        return slackApi(method, { ...body, __retried: true }, token);
+      }
+      throw new Error(method + ' failed: ' + data.error);
+    }
     return data;
   }
 
@@ -514,7 +556,7 @@ async function main() {
     } catch (e) {
       if (!convId) throw e;
       log('resumed conversation failed; restarting fresh:', e.message);
-      const rebuilt = PERSONA +
+      const rebuilt = getPersona() +
         '\n\n[System note: the earlier conversation history was lost; this is a fresh start. The user message you are answering is: "' + (recapBody || '') + '"]\n' +
         promptText;
       return runAgy(rebuilt, null);
@@ -581,17 +623,31 @@ async function main() {
     let ackPosted = false;
     let trailingPosted = false;
     let pendingNote = '';
-    for (let i = 0; i < 25; i++) {
+    let protocolErrors = 0;
+    for (let i = 0; i < MAX_TOOL_CALLS_PER_TURN; i++) {
       const call = parseToolCall(result.response);
       if (!call) break;
+      if (call.error) {
+        // A malformed directive is never posted and never executed:
+        // correct the agent in-band and let it re-issue, bounded.
+        protocolErrors++;
+        log('protocol error', key, 'attempt', protocolErrors);
+        if (protocolErrors >= 3) break;
+        result = await opts.runTurn('[System: your previous reply contained a malformed AGENT_TOOL_CALL directive that could not be executed. Reply again: either exactly one well-formed AGENT_TOOL_CALL line, or your final answer in plain prose with no marker.]', state[key] || null);
+        if (result.conversation_id) {
+          state[key] = result.conversation_id;
+          saveState(state);
+        }
+        continue;
+      }
       log('tool', key, call.tool, JSON.stringify(call.args).slice(0, 200));
       if (!ackPosted && call.prose && opts.onProse) {
         ackPosted = true;
         try { await opts.onProse(call.prose); } catch (e) { log('ack post failed', e.message); }
       }
       if (call.trailingProse) {
-        // She combined a tool call with a message to the user. Post the
-        // message, execute the call, and correct her in-band — never let
+        // The agent combined a tool call with a message to the user. Post the
+        // message, execute the call, and correct it in-band — never let
         // the combined raw reply reach the user.
         userProse.push(call.trailingProse);
         if (!trailingPosted && opts.onProse) {
@@ -610,10 +666,11 @@ async function main() {
       log('tool result', key, call.tool, JSON.stringify(toolResult).slice(0, 200));
       if (opts.onTool) { try { await opts.onTool(call.tool); } catch (e) { /* status is decoration */ } }
       let wrapUp = false;
-      if (Date.now() - loopStart > 150000 && createdSessions.length) {
-        if ((await liveAmong(createdSessions)).length) wrapUp = true;
+      const watched = [...createdSessions, ...((opts.knownSessions) || [])];
+      if (Date.now() - loopStart > TURN_SOFT_LIMIT_MS && watched.length) {
+        if ((await liveAmong(watched)).length) wrapUp = true;
       }
-      const followup = '[Tool result: ' + call.tool + ']\n' + JSON.stringify(toolResult).slice(0, 14000) +
+      const followup = '[Tool result: ' + call.tool + ']\n' + JSON.stringify(toolResult).slice(0, TOOL_RESULT_CAP) +
         (wrapUp
           ? '\nYou have been working on this for several minutes and the user has had no word from you. End this turn NOW with a brief message to the user, in your own words, that the work is under way and what you are attending to. Do not call a tool this turn. You will be prompted again in five minutes to check progress, steer, and report.'
           : '\nIf another tmux action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user.') +
@@ -630,11 +687,16 @@ async function main() {
   }
 
   async function registerSupervision(key, target, sessionNames, taskSummary) {
-    const live = await liveAmong(sessionNames);
+    // Merge with whatever the registry already holds for this thread: a
+    // follow-up turn that creates no session must not strand the work
+    // already running under supervision (found in review, 2026-10-23).
+    const existingReg = loadSupervision();
+    const prevSessions = (existingReg[key] && existingReg[key].sessions) || [];
+    const live = await liveAmong([...new Set([...prevSessions, ...(sessionNames || [])])]);
     const reg = loadSupervision();
     if (!live.length) {
       if (reg[key]) { delete reg[key]; saveSupervision(reg); }
-      return;
+      return live;
     }
     reg[key] = {
       channel: target.channel,
@@ -646,6 +708,7 @@ async function main() {
     };
     saveSupervision(reg);
     log('supervision registered', key, live.join(','));
+    return live;
   }
 
   async function heartbeatTurn(key, entry) {
@@ -656,7 +719,7 @@ async function main() {
       'Check on the work now: read each running session, steer any that are stuck or asking something (a numbered permission menu takes Enter alone), and collect any finished results. ' +
       'If there is meaningful progress, a completed result, or a question the user must answer, reply with that message for the user, in your own words and with no mention of the machinery. ' +
       'If the work is simply still in progress with nothing new worth reporting, reply with exactly NO_UPDATE and nothing else.';
-    const prompt = existing ? hb : PERSONA + '\n\n' + hb;
+    const prompt = existing ? hb : getPersona() + '\n\n' + hb;
     log('heartbeat turn', key, 'live=' + live.length);
     if (live.length) setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working');
     try {
@@ -668,6 +731,7 @@ async function main() {
       const out = await runToolLoop(key, result, {
         userId: null,
         channel: entry.channel,
+        knownSessions: entry.sessions || [],
         runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || ''),
       });
       result = out.result;
@@ -700,7 +764,6 @@ async function main() {
   }
 
   function startHeartbeat() {
-    const HEARTBEAT_MS = 5 * 60 * 1000;
     setInterval(() => {
       const reg = loadSupervision();
       const now = Date.now();
@@ -711,7 +774,7 @@ async function main() {
         saveSupervision(reg);
         enqueue(key, () => heartbeatTurn(key, entry));
       }
-    }, 60000);
+    }, HEARTBEAT_TICK_MS);
     log('heartbeat armed (5m cycle)');
   }
 
@@ -720,10 +783,17 @@ async function main() {
     if (evt.bot_id) return; // ignore other bots and our own posts
     if (evt.subtype) return; // edits, joins, etc.
     const channelType = evt.channel_type || '';
-    const isDm = channelType === 'im';
+    const isDm = channelType === 'im' || String(evt.channel || '').startsWith('D');
+    // A mention inside a DM arrives twice — as message.im and as
+    // app_mention, under two different conversation keys. The message
+    // event owns DMs; drop the mention copy.
+    if (isMention && isDm) return;
     if (!isDm && !isMention) return; // channels: mentions only
 
     const threadRoot = evt.thread_ts || evt.ts;
+    // The single reply-target rule for this turn: thread the reply,
+    // except a top-level DM, which Slack shows as a plain message.
+    const replyThreadTs = (!isDm || evt.thread_ts || isMention) ? threadRoot : null;
     const key = isDm ? 'dm:' + evt.channel : evt.channel + ':' + threadRoot;
     const rawText = String(evt.text || '');
     const clean = rawText.replace(new RegExp('<@' + botUserId + '>', 'g'), '').trim();
@@ -734,7 +804,7 @@ async function main() {
       const existing = state[key];
       const prompt = existing
         ? '[' + name + ']\n' + body
-        : PERSONA + '\n\n[' + name + ']\n' + body;
+        : getPersona() + '\n\n[' + name + ']\n' + body;
       log('turn', key, 'resume=' + Boolean(existing), 'chars=' + body.length);
       setThreadStatus(key, evt.channel, threadRoot, 'thinking');
       const runTurn = (pt, cid) => runTurnWithFallback(pt, cid, body);
@@ -750,10 +820,7 @@ async function main() {
           channel: evt.channel,
           runTurn,
           onProse: async (prose) => {
-            const msg = { channel: evt.channel, text: sanitizeForUser(prose) };
-            if (!isDm || evt.thread_ts) msg.thread_ts = threadRoot;
-            if (isMention) msg.thread_ts = threadRoot;
-            await slackApi('chat.postMessage', msg);
+            await postText(evt.channel, replyThreadTs, prose);
             log('ack posted', key);
             setThreadStatus(key, evt.channel, threadRoot, 'working');
           },
@@ -764,34 +831,23 @@ async function main() {
         result = out.result;
         // Sessions still running at the end of the turn pass to the
         // heartbeat for continued supervision and reporting.
-        await registerSupervision(key,
-          { channel: evt.channel, threadTs: (!isDm || evt.thread_ts || isMention) ? threadRoot : null, statusThreadTs: threadRoot },
+        const liveSupervised = await registerSupervision(key,
+          { channel: evt.channel, threadTs: replyThreadTs, statusThreadTs: threadRoot },
           out.createdSessions, body);
-        const supervised = (await liveAmong(out.createdSessions)).length > 0;
+        const supervised = liveSupervised.length > 0;
         const rawReply = String(result.response || '').trim();
         let reply = sanitizeForUser(rawReply);
         if (!reply) reply = rawReply ? 'Acknowledged. I will attend to it.' : '(no response)';
         else if (reply !== rawReply) log('sanitized reply before posting', key);
-        const chunks = chunkText(reply);
-        for (let i = 0; i < chunks.length; i++) {
-          const msg = { channel: evt.channel, text: chunks[i] };
-          if (!isDm || evt.thread_ts) msg.thread_ts = threadRoot;
-          if (isMention) msg.thread_ts = threadRoot;
-          await slackApi('chat.postMessage', msg);
-        }
-        log('replied', key, 'chunks=' + chunks.length);
+        await postText(evt.channel, replyThreadTs, reply);
+        log('replied', key);
         if (supervised) setThreadStatus(key, evt.channel, threadRoot, 'working');
         else clearThreadStatus(key);
       } catch (e) {
         clearThreadStatus(key);
-        log('agy turn failed', key, e.message, e.stderrTail || '');
+        log('engine turn failed', key, e.message, e.stderrTail || '');
         try {
-          const msg = {
-            channel: evt.channel,
-            text: 'My apologies — I was unable to complete that. The failure has been recorded. Ask me to try again and I will.',
-          };
-          if (!isDm || evt.thread_ts || isMention) msg.thread_ts = threadRoot;
-          await slackApi('chat.postMessage', msg);
+          await postText(evt.channel, replyThreadTs, 'My apologies — I was unable to complete that. The failure has been recorded. Ask me to try again and I will.');
         } catch (e2) {
           log('error reply failed', e2.message);
         }
@@ -801,6 +857,7 @@ async function main() {
 
   let backoff = 5000;
   let stopped = false;
+  let activeWs = null;
 
   async function connect() {
     while (!stopped) {
@@ -808,6 +865,7 @@ async function main() {
         const open = await slackApi('apps.connections.open', {}, APP_TOKEN);
         log('socket connecting');
         const ws = new WebSocket(open.url);
+        activeWs = ws;
         backoff = 5000;
         await new Promise((resolve) => {
           ws.addEventListener('open', () => log('socket open'));
@@ -844,16 +902,46 @@ async function main() {
     }
   }
 
-  process.on('SIGTERM', () => { stopped = true; process.exit(0); });
-  process.on('SIGINT', () => { stopped = true; process.exit(0); });
+  const shutdown = () => {
+    stopped = true;
+    try { if (activeWs) activeWs.close(); } catch {}
+    process.exit(0);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
   startHeartbeat();
   connect();
 }
 
 if (process.argv.includes('--selftest')) {
-  runAgy('Reply with exactly AGENT_SELFTEST_OK and nothing else.', null)
-    .then((r) => { console.log(JSON.stringify({ conversation_id: r.conversation_id, response: r.response.trim() })); })
-    .catch((e) => { console.error('selftest failed:', e.message, e.stderrTail || ''); process.exit(1); });
+  (async () => {
+    // Offline regression checks for the tool-call protocol — the pure
+    // functions where production incidents have actually happened.
+    const assert = (cond, msg) => { if (!cond) throw new Error('parser check failed: ' + msg); };
+    let c = parseToolCall('AGENT_TOOL_CALL {"tool":"tmux_list","args":{}}');
+    assert(c && c.tool === 'tmux_list', 'bare marker parses');
+    c = parseToolCall('On it.\nAGENT_TOOL_CALL {"tool":"tmux_list","args":{}}');
+    assert(c && c.tool === 'tmux_list' && c.prose === 'On it.', 'prose-before captured');
+    c = parseToolCall('AGENT_TOOL_CALL {"tool":"tmux_list","args":{}}\nHere is the report.');
+    assert(c && c.trailingProse.includes('report'), 'trailing prose captured');
+    c = parseToolCall('AGENT_TOOL_CALL {"tool":"tmux_create","args":');
+    assert(c && c.error, 'truncated directive is a protocol error, not prose');
+    assert(parseToolCall('Just a normal answer.') === null, 'plain prose is not a call');
+    assert(!sanitizeForUser('AGENT_TOOL_CALL {"tool":"tmux_create","args":').includes('"tool"'), 'sanitizer drops a dangling directive');
+    assert(!sanitizeForUser('Answer {"tool":"tmux_list","args":{}} done').includes('"tool"'), 'sanitizer strips an embedded directive');
+    log('selftest: parser checks passed');
+    // Preflight: tmux present, identity present (warning is enough).
+    const tmuxVersion = await new Promise((resolve, reject) => {
+      execFile('tmux', ['-V'], (err, stdout) => (err ? reject(new Error('tmux not found on PATH')) : resolve(String(stdout).trim())));
+    });
+    loadIdentity();
+    log('selftest: preflight passed (' + tmuxVersion + ')');
+    const r = await runAgy('Reply with exactly AGENT_SELFTEST_OK and nothing else.', null);
+    if (r.response.trim() !== 'AGENT_SELFTEST_OK') {
+      throw new Error('unexpected selftest response: ' + r.response.trim().slice(0, 80));
+    }
+    console.log(JSON.stringify({ conversation_id: r.conversation_id, response: 'AGENT_SELFTEST_OK' }));
+  })().catch((e) => { console.error('selftest failed:', e.message, e.stderrTail || ''); process.exit(1); });
 } else {
   main().catch((e) => { console.error('fatal', e); process.exit(1); });
 }

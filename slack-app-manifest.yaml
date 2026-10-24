@@ -2,6 +2,11 @@
 # Create the app at https://api.slack.com/apps -> Create New App ->
 # From a manifest -> paste this file -> then set your agent's name and
 # icon under Basic Information / Display Information.
+# The scopes and events below are the complete set the service uses:
+# DMs (message.im + im scopes), mentions in channels (app_mention),
+# posting (chat:write) and sender names (users:read). The service
+# answers channel mentions from the app_mention event alone and never
+# reads channel history, so no history scopes are requested.
 display_information:
   name: Supervisor
   description: A supervisor agent that directs interactive sessions and reports back.
@@ -18,8 +23,6 @@ oauth_config:
     bot:
       - app_mentions:read
       - chat:write
-      - channels:history
-      - groups:history
       - im:history
       - im:write
       - users:read
@@ -27,9 +30,5 @@ settings:
   event_subscriptions:
     bot_events:
       - app_mention
-      - message.channels
-      - message.groups
       - message.im
-  interactivity:
-    is_enabled: true
   socket_mode_enabled: true

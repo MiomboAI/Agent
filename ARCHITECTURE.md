@@ -2,8 +2,8 @@
 
 The pattern: **a thin service that turns a conversational LLM into the
 supervisor of full interactive agent sessions, using tmux as the only
-tool surface.** The service is a single Node.js file (~800 lines, zero
-npm dependencies). All of the intelligence belongs to the model; the
+tool surface.** The service is a single Node.js file with zero npm
+dependencies. All of the intelligence belongs to the model; the
 service contributes transport, a tool loop, supervision timing, identity
 bootstrapping, and guardrails.
 
@@ -18,7 +18,7 @@ is the substance.
 |---|---|
 | Transport | Slack Socket Mode (outbound WebSocket; no public URL, no web server). Answers DMs; in channels, answers only when @mentioned; replies in thread. |
 | Thread status | `assistant.threads.setStatus` — Slack's typing-indicator analogue for agent apps. Shows a live status with rotating loading messages while the agent thinks and works. Needs only the `chat:write` scope the app already has. Slack clears it automatically when the app posts a reply, so mid-work posts re-apply it; it clears for good when supervision completes. Pure decoration: best-effort, never fails a turn. |
-| Identity bootstrap | At startup the service reads `identity.md`. Its text — who the agent is, its voice, its context — is prepended, ahead of the built-in operating rules, to the first turn of every new conversation. |
+| Identity bootstrap | When a new conversation starts, the service reads `identity.md`. Its text — who the agent is, its voice, its context — is prepended, ahead of the built-in operating rules, to that conversation's first turn. |
 | Conversation engine | One `agy --print` call per turn, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. |
 | Operating rules | Built into the service: the tool protocol, supervision duties, the acknowledgment and heartbeat discipline, and the presentation rules (never expose the machinery; actually converse). Identity-independent. |
 | Tool layer | Five verbs, all tmux: `tmux_create`, `tmux_send`, `tmux_read`, `tmux_list`, `tmux_kill`. Scoped to sessions the agent owns (a configurable prefix, default `agent-*`). |
@@ -38,18 +38,20 @@ How it works:
    its voice and manner, its context (workspace, people, operator), and
    its honesty rules. `identity.example.md` is a complete working
    example with guidance comments.
-2. At startup the service reads it once and composes the bootstrap text:
-   **identity first, operating rules second.** The identity frames who is
-   speaking; the rules then tell it how it may act.
+2. When a new conversation starts, the service reads it and composes
+   the bootstrap text: **identity first, operating rules second.** The
+   identity frames who is speaking; the rules then tell it how it may
+   act. Because the read happens per conversation, identity edits take
+   effect on new conversations with no restart.
 3. The bootstrap text is prepended to the first turn of each *new*
    conversation. A conversation keeps the identity it was bootstrapped
    with for its whole life — identity changes roll out per thread, not
    mid-conversation.
-4. To re-bootstrap a thread (after an identity edit, or to recover a
-   thread), delete its entry in `state/conversations.json` and restart;
-   its next message starts a fresh conversation under the current
-   identity. Restarting the service alone does not re-read identity into
-   existing conversations.
+4. To re-bootstrap a thread (to force the current identity onto it, or
+   to recover it), stop the service, delete its entry in
+   `state/conversations.json`, and start again; its next message starts
+   a fresh conversation under the current identity. Restarting alone
+   never re-reads identity into an existing conversation.
 5. If `identity.md` is missing, the service logs a warning and runs with
    operating rules only — functional, but nobody in particular.
 
@@ -75,7 +77,9 @@ conversation history (see Lessons). The marker keeps the agent's tool
 calls unmistakably separate. The parser brace-matches the JSON object, so
 prose before the marker (an acknowledgment) and after it (a report the
 model mistakenly combined with a call) are both captured and handled —
-never posted raw.
+never posted raw. A directive that cannot be parsed at all is a third
+outcome — a protocol error: the model is corrected in-band and re-issues
+it, and the malformed text never reaches the user.
 
 ## Supervision model
 
@@ -108,7 +112,9 @@ All state is small JSON files under `state/` — no database:
 - `tmux-sessions.json` — session metadata (creator, channel, brief).
 - `supervision.json` — heartbeat registry (thread, posting target,
   sessions, task summary, last check).
-- `user-names.json` — display-name cache/overrides.
+- `user-names.json` — optional display-name overrides, for accounts
+  Slack's `users.info` cannot resolve (resolved names are also cached
+  in memory for the life of the process).
 
 Runtime working data lives under `runtime/` (engine cwd and per-session
 workdirs, including `TASK.md` briefs). tmux holds the sessions
@@ -155,29 +161,23 @@ themselves, so child work survives service restarts.
    and reported. Design the supervisor's judgment (briefing, steering,
    quality control) — the children's native tooling does the rest.
 
-## Deployment checklist
+## Deployment
 
-1. Create a Slack app (Socket Mode on; bot scopes `app_mentions:read`,
-   `chat:write`, `channels:history`, `groups:history`, `im:history`,
-   `im:write`, `users:read`; events `app_mention`, `message.channels`,
-   `message.groups`, `message.im`; App Home messages tab enabled). Set
-   the app name and icon to your agent's.
-2. Copy `.env.example` to `.env` with the bot (`xoxb-`) and app (`xapp-`)
-   tokens. Tokens live only there — never in code or git.
-3. Sign the host into `agy` with the subscription account; set
-   `AGY_MODEL` if not using the default.
-4. Write `identity.md` from `identity.example.md`. This is the moment
-   the agent becomes someone; the service supplies the operating rules.
-5. Adjust the systemd unit's paths/user, `systemctl enable --now`.
-6. Decide the trust policy deliberately. The built-in operating rules
-   assume a trusted workspace: every member may direct the agent,
-   including creating sessions, with no session quota. That is the
-   right posture for a private team workspace and the wrong one for a
-   public-facing bot — gate tool use by user ID in `handleMessage` if
-   your context differs.
+The procedure lives in [INSTALL.md](INSTALL.md) — app creation from the
+manifest, configuration, the service, verification, troubleshooting.
+Two design-level decisions belong here rather than there:
 
-Swapping the engine: anything with print-mode + conversation-resume
-semantics and an interactive TUI mode can replace `agy` — the service
-touches it in exactly two places (`runAgy` and `tmux_create`).
-Swapping the transport: the service uses Slack in `slackApi`,
-`handleMessage`, and the posting helpers only.
+## Trust policy
+
+Decide it deliberately. The built-in operating rules assume a trusted
+workspace: every member may direct the agent, including creating
+sessions, with no session quota. That is the right posture for a
+private team workspace and the wrong one for a public-facing bot —
+gate tool use by user ID in `handleMessage` if your context differs.
+
+## Swapping the engine or the transport
+
+Anything with print-mode + conversation-resume semantics and an
+interactive TUI mode can replace `agy` — the service touches it in
+exactly two places (`runAgy` and `tmux_create`). The service uses
+Slack in `slackApi`, `handleMessage`, and the posting helpers only.
