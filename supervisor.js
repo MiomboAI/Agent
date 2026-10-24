@@ -483,6 +483,13 @@ function chunkText(text) {
   return chunks;
 }
 
+// A usage-limit failure is not a transient error: asking again changes
+// nothing until the window resets, so the user is told exactly that
+// instead of being invited to retry into the same wall.
+function isQuotaError(e) {
+  return /usage limit|quota exceeded|\b429\b/i.test(String((e && e.message) || '') + ' ' + String((e && e.stderrTail) || ''));
+}
+
 async function main() {
   const BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
   const APP_TOKEN = process.env.SLACK_APP_TOKEN;
@@ -866,7 +873,9 @@ async function main() {
         clearThreadStatus(key);
         log('engine turn failed', key, e.message, e.stderrTail || '');
         try {
-          await postText(evt.channel, replyThreadTs, 'My apologies — I was unable to complete that. The failure has been recorded. Ask me to try again and I will.');
+          await postText(evt.channel, replyThreadTs, isQuotaError(e)
+            ? 'I have reached the usage limit on the service that powers me, so I cannot complete that right now — and asking again will not change that until the limit resets. My operator can see the exact reset time and the options.'
+            : 'My apologies — I was unable to complete that. The failure has been recorded. Ask me to try again and I will.');
         } catch (e2) {
           log('error reply failed', e2.message);
         }
