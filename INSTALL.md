@@ -1,186 +1,141 @@
-# Install — from zero to a running agent
+# Installing tmux-supervisor — a playbook for the installing agent
 
-Everything needed to stand this agent up on a fresh host, without any
-other documentation. Design rationale lives in
-[ARCHITECTURE.md](ARCHITECTURE.md); this file is the procedure.
+**You are the agent performing this installation for your user.** The
+human should never have to edit a file or run a command: you do
+everything, asking only the questions this playbook marks as theirs to
+decide, and guiding them through the one step only they can do —
+creating the Slack app on Slack's website. Work through the phases in
+order and verify each before moving on.
 
-## 0. Host prerequisites
+## Phase 0 — What you are installing
 
-- A Linux host that can stay on (the agent is a long-lived service).
-- Node.js 24 and `tmux`:
+A small Node service (one file, zero dependencies) that puts a personal
+agent in the user's Slack. The agent answers questions directly; for
+real work it briefs sub agents — full interactive agent sessions in
+tmux — and supervises them to completion, reporting back in its own
+voice. Its brain is one of the supported agent CLIs ("engines") running
+on the user's own subscription: **agy, Kimi Code, Pi, Claude Code, or
+Codex**. Who the agent *is* lives in an `identity.md` file; everything
+else is configuration the agent itself can later change in
+conversation.
 
-  ```sh
-  node --version   # v24.x
-  tmux -V
-  ```
+## Phase 1 — Host prerequisites
 
-- The Antigravity CLI (`agy`) installed on the host. Sign it in with the
-  subscription account the agent will ride on, then verify a one-shot
-  call works before going further:
+- A Linux host the user controls, with a way to keep a process alive
+  (systemd is the documented route).
+- Node 24+ and `tmux` on PATH.
+- This repository, cloned: `git clone https://github.com/derekblair/tmux-supervisor`
 
-  ```sh
-  agy --print="Say OK" --output-format json
-  ```
+## Phase 2 — Detect the engines
 
-  Note the binary's path (`which agy`); if it is not on the service
-  user's PATH, set `AGY_BIN` to the full path in §2.
-
-## 1. Create the Slack app
-
-1. Go to https://api.slack.com/apps → **Create New App** → **From a
-   manifest** → pick the workspace → paste
-   [`slack-app-manifest.yaml`](slack-app-manifest.yaml) → Create.
-2. Under **Basic Information**, set the app name and upload the icon —
-   this is your agent's face in Slack; do it before installing so the
-   first install is the only install.
-3. Under **Basic Information → App-Level Tokens**, generate a token
-   with the `connections:write` scope. This is the `xapp-` token.
-4. **Install App → Install to Workspace** and authorize. Copy the bot
-   token (`xoxb-`) from **OAuth & Permissions**.
-
-The manifest already enables Socket Mode, the five bot scopes, the
-two bot events, and the App Home messages tab (DMs) with the home tab
-off. Changing scopes or events later forces a reinstall; the manifest
-is the complete set the service uses.
-
-## 2. Configure this project
+Run:
 
 ```sh
-git clone https://github.com/derekblair/tmux-supervisor.git
-cd tmux-supervisor
-cp .env.example .env
+node supervisor.js --detect
 ```
 
-Fill in `.env` (keep `#` comments on their own lines — a trailing
-comment becomes part of the value):
+It prints JSON: for each supported engine, whether it is installed,
+its version, whether it looks signed in, and its default model pair
+(a fast **front end** for conversation + heartbeat, and the strongest
+**back end** for the sub agents).
 
-```
-# from step 1.4
-SLACK_BOT_TOKEN=xoxb-...
-# from step 1.3
-SLACK_APP_TOKEN=xapp-...
-```
+- **None installed:** stop. Present the options to the user — each
+  engine needs its CLI installed and a subscription sign-in (agy:
+  Antigravity CLI + Google account; Kimi Code: kimi.com code plan;
+  Pi: `npm i -g @earendil-works/pi-coding-agent` + a provider such as
+  z.ai; Claude Code: claude.com/product/claude-code; Codex:
+  `npm i -g @openai/codex` + ChatGPT). Let them choose and help them
+  install it. Do not improvise another path.
+- **Installed but none signed in:** tell the user exactly which
+  sign-in is missing and how to complete it (run the CLI once and log
+  in), then wait for them.
+- Detection is the menu. Never offer an engine the machine does not
+  have.
 
-Then write the agent's identity:
+## Phase 3 — The choices (ask the user, one at a time)
+
+1. **Engine.** Present the installed engines with their default
+   pairs; recommend a signed-in one. One question.
+2. **Models.** Propose the chosen engine's default pair as-is — fast
+   front end, strongest back end — and mention it can be changed any
+   time later by simply asking the agent. Accept the default unless
+   the user asks otherwise; do not interrogate them slot by slot.
+3. **Persona.** Ask who the agent should be — a name, a character, a
+   voice — in the user's own words. A sentence or two is enough. If
+   they are stuck, show them `identity.example.md` as inspiration.
+
+## Phase 4 — The Slack app (the human clicks; you guide)
+
+Walk the user through this; it is the only phase that happens on a
+website:
+
+1. Go to api.slack.com/apps → **Create New App** → **From an app
+   manifest** → pick the workspace → paste in this repo's
+   `slack-app-manifest.yaml` → create.
+2. **Install App** → install to the workspace; copy the **Bot User
+   OAuth Token** (`xoxb-…`).
+3. **Basic Information → App-Level Tokens** → create one with the
+   `connections:write` scope; copy it (`xapp-…`).
+4. The user pastes both tokens to you in chat. Never print them back,
+   never put them in any committed file, issue, or log — they go only
+   into `.env` (Phase 5).
+
+## Phase 5 — Write the configuration and verify
+
+Preferred: run the built-in setup, which asks the same questions and
+writes the files for you:
 
 ```sh
-cp identity.example.md identity.md
+node supervisor.js --setup
 ```
 
-Edit `identity.md` until it describes *your* agent — the example file's
-comments explain what to cover. This file is the agent's character; the
-service supplies the operating rules. `identity.md` and `.env` are
-git-ignored: identities and tokens are deployment data, not code.
+Drive it with the user's Phase 3 answers and the Phase 4 tokens.
 
-### Configuration reference
+Or write the files yourself: `.env` with `SLACK_BOT_TOKEN`,
+`SLACK_APP_TOKEN`, `AGENT_ENGINE`, plus only the non-default overrides
+(`AGENT_MODEL`, `SUBAGENT_MODEL`, `SUBAGENT_EFFORT`, and `<ENGINE>_BIN`
+when a CLI is not on PATH); `identity.md` from the user's brief. See
+`.env.example` for the full key list.
 
-Every setting, with its default. Values come from the real environment
-or from `.env` — the environment wins — and `.env` is loaded before
-anything reads it, `--selftest` included.
-
-| Variable | Default | Notes |
-|---|---|---|
-| `SLACK_BOT_TOKEN` | — (required) | The `xoxb-` bot token. |
-| `SLACK_APP_TOKEN` | — (required) | The `xapp-` app-level token (Socket Mode). |
-| `AGY_BIN` | `agy` | The engine binary, found on PATH; a full path works too. |
-| `AGY_MODEL` | `gemini-4-argon-high` | The model the supervisor and its children run. |
-| `AGY_TIMEOUT_MS` | `300000` | Per-turn engine timeout. |
-| `AGENT_SESSION_PREFIX` | `agent` | Namespace prefix for the agent's tmux sessions. |
-| `AGENT_ENV_FILE` | `.env` beside `supervisor.js` | Selects the env file; set it in the real environment (it chooses what gets loaded). |
-| `AGENT_IDENTITY_FILE` | `identity.md` beside `supervisor.js` | The identity file read at each new conversation. |
-
-## 3. Smoke test the engine path
+Then verify:
 
 ```sh
 node supervisor.js --selftest
 ```
 
-Expected: log lines confirming the offline parser checks and the
-preflight (tmux found, identity read), then a JSON line whose response
-is `AGENT_SELFTEST_OK`. This proves the protocol code, the host, the
-`agy` sign-in, and the model all work before Slack is involved. If it
-fails, fix the layer it names first — nothing above it can compensate.
+It must print `AGENT_SELFTEST_OK` through the chosen engine. If it
+fails, read the error before changing anything: a quota/429 error
+means the subscription window is exhausted (wait for its reset — do
+not switch engines to dodge it without the user's word); `spawn …
+ENOENT` means the binary is not on PATH (set `<ENGINE>_BIN`).
 
-## 4. Run it as a service
+## Phase 6 — Install the service and say hello
 
-One decision before you activate: **the trust policy.** This agent's
-operating rules treat every workspace member as trusted — anyone can
-direct it, including having it run sessions, with no quota. That is
-the right posture for a private team workspace and the wrong one for a
-public-facing bot (see ARCHITECTURE.md, "Trust policy"). Know which
-workspace you are installing into.
-
-```sh
-sudo cp tmux-supervisor.service /etc/systemd/system/
-```
-
-Edit the unit first if your clone path or service user differs from
-`/root/projects/tmux-supervisor` / root. (For a non-root install, a
-systemd *user* unit works too: set `User=` away, point the paths at
-your clone, place the unit in `~/.config/systemd/user/`, and enable
-lingering so it runs unattended.) Then:
-
-```sh
-sudo systemctl daemon-reload
-sudo systemctl enable --now tmux-supervisor
-journalctl -u tmux-supervisor -f
-```
-
-A healthy start logs, in order: `Authenticated as ...`, `heartbeat
-armed (5m cycle)`, `socket connecting`, `socket open`, and a hello
-from Slack. Identity loads later, when each new conversation starts —
-a warning appears then, and only if `identity.md` is missing.
-
-(Without systemd, `node supervisor.js` runs fine in the foreground —
-the service is one file with no build step.)
-
-## 5. Verify in Slack
-
-1. DM the app from the App Home messages tab: ask something simple. The
-   thread shows the status indicator while it thinks, then the answer.
-2. `/invite` it into a channel and @mention it: it answers in thread.
-   Untagged channel chatter is ignored by design.
-3. Give it a substantial task and watch the pattern: an acknowledgment
-   in its own words, a working status indicator, then the full report
-   when the work completes — possibly several minutes later, via the
-   heartbeat, if the task outlives the first turn.
-
-## 6. Operating it
-
-- **Logs:** `journalctl -u tmux-supervisor`. Every turn, tool call,
-  status failure, and heartbeat decision is logged; user-facing
-  messages are not the log.
-- **Change the identity:** edit `identity.md`. New conversations pick
-  the new identity up automatically — no restart needed. Existing
-  conversations keep the identity they started with; to re-bootstrap
-  one, stop the service, delete its entry in
-  `state/conversations.json`, and start the service again.
-- **State:** `state/` holds conversations, session metadata, and the
-  supervision registry; `runtime/` holds per-session workdirs. Deleting
-  `state/conversations.json` resets all conversational memory.
-- **Restart safety:** tmux sessions survive service restarts — the
-  unit sets `KillMode=process`, so stopping the service does not kill
-  the tmux server or the sessions it holds — and the supervision
-  registry is on disk, so in-flight supervision resumes.
+- Adjust paths and user in `tmux-supervisor.service`, install it to
+  `/etc/systemd/system/`, `daemon-reload`, `enable --now`.
+- Check the journal: it logs the configuration line and starts
+  listening without errors.
+- Have the user DM the bot in Slack. If anything was unconfigured it
+  runs the setup conversation there — complete it with the same
+  choices. Otherwise the agent greets them in character.
+- Finish with a real delegation test: ask the agent something that
+  needs a sub agent and confirm a tmux session runs and the result
+  comes back in the agent's voice. Then report to the user: engine,
+  models, and that their agent is live.
 
 ## Troubleshooting
 
-- **Bot online but silent in DMs:** the App Home messages tab is off, or
-  the app was never installed to the workspace. Check the manifest
-  settings and reinstall.
-- **Answers DMs but ignores channel tags:** it is not a member of the
-  channel. `/invite` it.
-- **`missing_scope` in logs:** the installed app predates a scope in the
-  manifest. Reinstall the app to the workspace.
-- **Status indicator never appears:** statuses ride the
-  `assistant.threads.setStatus` method and fail silently by design —
-  check the log for `setStatus failed`. The usual cause is a thread the
-  app cannot post to.
-- **Selftest passes but turns fail with function-call errors:** the
-  engine's conversation history for that thread is corrupt. Delete the
-  thread's entry in `state/conversations.json`; the service also fails
-  over to a fresh conversation automatically after one retry.
-- **The agent greets you by your user ID:** Slack's `users.info`
-  returns `user_not_found` for some accounts (workspace owners among
-  them). Add a display-name override in `state/user-names.json`, e.g.
-  `{ "U0123ABC": "Alice" }`, and restart.
+- **Selftest hangs with no output** — an engine CLI is waiting on
+  stdin. The service already spawns engines with stdin wired to
+  /dev/null; if you see this from a hand-rolled test command, that is
+  why.
+- **The agent answers but mentions machinery** — that is an identity
+  problem, not a code problem: strengthen `identity.md`. It is read
+  fresh at every new conversation; no restart is needed.
+- **Quota errors mid-conversation** — the agent replies with a
+  quota-aware message naming the limit. The fix is time (the window
+  reset) or the user buying extra usage on that subscription — their
+  call, never yours to route around silently.
+- **Configuration changes later** — nobody edits `.env` by hand. The
+  user tells the agent ("use the stronger model for your sub agents")
+  and the agent applies it itself.

@@ -7,10 +7,10 @@ dependencies. All of the intelligence belongs to the model; the
 service contributes transport, a tool loop, supervision timing, identity
 bootstrapping, and guardrails.
 
-This edition runs the agent in Slack, powered by the Antigravity CLI
-(`agy`, Gemini 4 Argon High) on a subscription account. The transport and
-the engine are replaceable in a handful of places; the supervision design
-is the substance.
+This edition runs the agent in Slack, powered by one of five agent CLIs
+("engines" — agy, Kimi Code, Pi, Claude Code, Codex) on the user's own
+subscription account. The transport and the engine are replaceable in a
+handful of places; the supervision design is the substance.
 
 ## Components
 
@@ -19,10 +19,10 @@ is the substance.
 | Transport | Slack Socket Mode (outbound WebSocket; no public URL, no web server). Answers DMs; in channels, answers only when @mentioned; replies in thread. |
 | Thread status | `assistant.threads.setStatus` — Slack's typing-indicator analogue for agent apps. Shows a live status with rotating loading messages while the agent thinks and works. While sub agents are running, the status line carries their count (`· 2 sub agents`) and is re-applied on the heartbeat tick, so a thread whose agent is idle-waiting on its sub agents still shows the work is alive. Needs only the `chat:write` scope the app already has. Slack clears it automatically when the app posts a reply, so mid-work posts re-apply it; it clears for good when supervision completes. Pure decoration: best-effort, never fails a turn. |
 | Identity bootstrap | When a new conversation starts, the service reads `identity.md`. Its text — who the agent is, its voice, its context — is prepended, ahead of the built-in operating rules, to that conversation's first turn. |
-| Conversation engine | One `agy --print` call per turn, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. |
+| Conversation engine | One one-shot engine call per turn behind a single adapter interface, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. Every engine's resume accepts a different model than the session was created with (verified on all five), so the heartbeat may run a cheaper model inside the same conversation. |
 | Operating rules | Built into the service: the tool protocol, supervision duties, the acknowledgment and heartbeat discipline, and the presentation rules (never expose the machinery; actually converse). Identity-independent. |
-| Tool layer | Five verbs, all tmux: `tmux_create`, `tmux_send`, `tmux_read`, `tmux_list`, `tmux_kill`. Scoped to sessions the agent owns (a configurable prefix, default `agent-*`). |
-| Child sessions | Each created session is a full interactive `agy` agent in its own work directory, launched with `--dangerously-skip-permissions` (yolo). Briefs are delivered as a `TASK.md` file in the workdir plus a short typed instruction. |
+| Tool layer | Five tmux verbs — `tmux_create`, `tmux_send`, `tmux_read`, `tmux_list`, `tmux_kill` — scoped to sessions the agent owns (a configurable prefix, default `agent-*`), plus `config_get` / `config_set`, how the agent reads and changes its own configuration when its user asks. |
+| Child sessions | Each created session is a full interactive agent (the sub-agent slot's engine and model) in its own work directory, launched with permissions pre-approved in whatever way that engine allows. Briefs are delivered as a `TASK.md` file in the workdir plus a short typed instruction. Each engine adapter supplies its child's launch arguments, first-run trust handling, and ready signal — the TUIs differ in all three. |
 | Supervision | Immediate acknowledgment for long work; a soft limit that wraps up long turns; a 5-minute heartbeat that keeps supervising live sessions after the turn ends. Registry in `state/supervision.json`. |
 | Guardrails | One retry per failed engine turn; fresh-conversation failover when a resumed conversation is corrupt; an output sanitizer on every message posted to a user. |
 
@@ -58,6 +58,34 @@ How it works:
 Keep identity and operating rules separate. Identity text that tries to
 restate the tool protocol rots quickly; protocol changes belong in the
 service, where they are tested.
+
+## Engines and configuration
+
+One interface, five adapters. A conversation adapter knows how to run
+a one-shot turn (spawn the CLI with stdin wired to a /dev/null file
+descriptor — see the lessons), parse its machine-readable output into
+`{response, conversation_id, served?}`, and report the model that
+actually served the turn when the CLI discloses it. A child adapter
+knows its TUI's launch arguments, trust prompt, and ready signal.
+
+There are exactly **two points of configuration**:
+
+- **The front end** — one fast model serving both the conversation
+  and the heartbeat (the same conversation, so one model).
+- **The back end** — the most powerful model available, running the
+  tmux sub agents. Sub agents may use a different engine entirely;
+  child sessions are independent.
+
+Each engine ships a default pair (agy: Gemini 3.8 Flash High / Gemini
+4 Argon High; Claude: Sonnet 5.5 / Opus 5.5; Codex: GPT 6.1 Sol /
+GPT 6 Astra; Pi: GLM 5.3 Flash / GLM 5.3 at max effort; Kimi: K3.1 Pro
+Highspeed for both). A heartbeat override exists but is not a
+presented setting. Configuration is set three ways, all through one
+write path (`persistEnv`): the installing agent's setup (`--setup`),
+the agent's own first-boot setup conversation in Slack, and the
+agent's `config_set` tool when its user asks in conversation.
+Detection (`--detect`) establishes what a machine can actually run —
+setup offers only engines that are installed.
 
 ## The turn loop
 
@@ -160,6 +188,26 @@ themselves, so child work survives service restarts.
    Linear, and produced the data; the supervisor edited for readability
    and reported. Design the supervisor's judgment (briefing, steering,
    quality control) — the children's native tooling does the rest.
+8. **An engine CLI's stdin must be a real /dev/null file descriptor.**
+   One engine (Pi) blocks forever reading a piped stdin that Node
+   considers ended — and `execFile`'s stdin handling (default pipe,
+   `input: ''`, even an explicit stdio `ignore`) does not deliver the
+   EOF it waits for; the same command from a shell with `</dev/null`
+   finishes in seconds. The bisection cost an afternoon. Every engine
+   spawn therefore goes through a helper that wires stdin to an
+   opened /dev/null fd. Assume every CLI has an equivalent quirk
+   until its adapter is probe-verified.
+9. **Trust dialogs are per-engine, and one of them defaults to "No".**
+   Claude Code's first-run dialog preselects "No, exit" — the Enter
+   reflex that accepts every other engine's dialog kills the child.
+   Adapters carry their own trust handling and ready signals;
+   generic TUI logic is a trap.
+10. **A requested model is not necessarily the served model.** One
+    engine remaps requested effort per model (ask for minimal, get
+    low; ask one model for low, get high). Wherever a CLI discloses
+    what actually served a turn, the adapter reports it and the
+    service logs it — configuration you cannot verify is a hope, not
+    a setting.
 
 ## Deployment
 
@@ -177,7 +225,13 @@ gate tool use by user ID in `handleMessage` if your context differs.
 
 ## Swapping the engine or the transport
 
-Anything with print-mode + conversation-resume semantics and an
-interactive TUI mode can replace `agy` — the service touches it in
-exactly two places (`runAgy` and `tmux_create`). The service uses
-Slack in `slackApi`, `handleMessage`, and the posting helpers only.
+A new engine is one adapter in the `ENGINES` registry: a `runTurn`
+(one-shot semantics + output parsing + the served-model receipt), a
+`childArgv`, a `trustKeys`, a `readyDetect`, a default model pair,
+and a detection entry (binary locations, a sign-in heuristic, install
+advice). Probe the CLI first — print mode, JSON shape, resume
+semantics, model switching, TUI prompts — and write the adapter from
+the measurements, not the docs; every engine in the registry has at
+least one behavior its documentation does not mention. The service
+uses Slack in `slackApi`, `handleMessage`, and the posting helpers
+only.
