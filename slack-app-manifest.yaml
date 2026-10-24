@@ -1,0 +1,35 @@
+# Slack app manifest for the supervisor agent.
+# Create the app at https://api.slack.com/apps -> Create New App ->
+# From a manifest -> paste this file -> then set your agent's name and
+# icon under Basic Information / Display Information.
+display_information:
+  name: Supervisor
+  description: A supervisor agent that directs interactive sessions and reports back.
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: Supervisor
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - channels:history
+      - groups:history
+      - im:history
+      - im:write
+      - users:read
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.channels
+      - message.groups
+      - message.im
+  interactivity:
+    is_enabled: true
+  socket_mode_enabled: true

@@ -32,9 +32,14 @@ model, and the field lessons the design encodes.
 
 ## Quickstart
 
+**For a complete from-zero walkthrough, follow [INSTALL.md](INSTALL.md)**
+— host setup, creating the Slack app from the included manifest,
+tokens, the identity file, the systemd service, verification, and
+troubleshooting. The short version:
+
 Prerequisites: Node 24, `tmux`, the `agy` CLI installed and signed in to
-a subscription account, and a Slack app with Socket Mode enabled (scopes
-and events are listed in ARCHITECTURE.md's deployment checklist).
+a subscription account, and a Slack app with Socket Mode enabled (see
+`slack-app-manifest.yaml`).
 
 ```sh
 cp .env.example .env                 # fill in SLACK_BOT_TOKEN, SLACK_APP_TOKEN
