@@ -1045,6 +1045,26 @@ function parseToolCall(text) {
   return idx >= 0 ? { error: 'malformed tool directive' } : null;
 }
 
+/* The prose before a tool-call marker is posted to the user immediately
+ * as the agent's acknowledgment — but only when it actually reads as
+ * one: a single finished sentence or two, in one line, ending in
+ * terminal punctuation. Strong models write exactly that. Weaker ones
+ * put their working notes there — drafting that runs into the marker
+ * mid-sentence ("Let me check both sessions and see where ") or raw
+ * reasoning ("Draft: ...") — and posting that verbatim puts the
+ * model's scratchpad in front of the user (observed in production on
+ * the pi/GLM engine, 2026-10-24). Withheld prose is not an error: the
+ * agent is corrected in-band and the tool still executes. */
+function isPostableAck(prose) {
+  const p = String(prose || '').trim();
+  if (!p || p.length > 220) return false;
+  if (p.includes('\n')) return false;
+  if (!/[.!?…]["'”’)\]]*$/.test(p)) return false;
+  if (((p.match(/[.!?…]+/g)) || []).length > 2) return false;
+  if (/^(draft|thinking|reasoning|analysis|note to self|let me think)\b/i.test(p)) return false;
+  return true;
+}
+
 // Last line of defense: strip any tool markup from text bound for a user.
 // Removes marker tokens and any balanced {...} span that parses as a tool
 // call, keeping the surrounding prose. Applied to every posted reply.
@@ -1292,6 +1312,7 @@ async function main() {
     const userProse = [];
     const loopStart = Date.now();
     let ackPosted = false;
+    let ackNoteGiven = false;
     let trailingPosted = false;
     let pendingNote = '';
     let protocolErrors = 0;
@@ -1313,8 +1334,14 @@ async function main() {
       }
       log('tool', key, call.tool, JSON.stringify(call.args).slice(0, 200));
       if (!ackPosted && call.prose && opts.onProse) {
-        ackPosted = true;
-        try { await opts.onProse(call.prose); } catch (e) { log('ack post failed', e.message); }
+        if (isPostableAck(call.prose)) {
+          ackPosted = true;
+          try { await opts.onProse(call.prose); } catch (e) { log('ack post failed', e.message); }
+        } else if (!ackNoteGiven) {
+          ackNoteGiven = true;
+          log('ack prose withheld', key, JSON.stringify(call.prose).slice(0, 120));
+          pendingNote += '\n[Note: the text before your tool call was not shown to the user — it did not read as a finished acknowledgment. Before a tool call, write either nothing at all or one brief finished sentence.]';
+        }
       }
       if (call.trailingProse) {
         // The agent combined a tool call with a message to the user. Post the
@@ -1325,7 +1352,7 @@ async function main() {
           trailingPosted = true;
           try { await opts.onProse(call.trailingProse); } catch (e) { log('prose post failed', e.message); }
         }
-        pendingNote = '\n[Note: your previous reply combined a tool call with a message to the user. That message has been posted. Do not repeat it, and never combine the two again.]';
+        pendingNote += '\n[Note: your previous reply combined a tool call with a message to the user. That message has been posted. Do not repeat it, and never combine the two again.]';
       }
       let toolResult;
       try {
@@ -1797,6 +1824,11 @@ if (process.argv.includes('--detect')) {
     assert(parseToolCall('Just a normal answer.') === null, 'plain prose is not a call');
     assert(!sanitizeForUser('AGENT_TOOL_CALL {"tool":"tmux_create","args":').includes('"tool"'), 'sanitizer drops a dangling directive');
     assert(!sanitizeForUser('Answer {"tool":"tmux_list","args":{}} done').includes('"tool"'), 'sanitizer strips an embedded directive');
+    assert(isPostableAck('On it — checking both sessions now.'), 'clean one-sentence ack posts');
+    assert(isPostableAck('Acknowledged. I will attend to it.'), 'two-sentence ack posts');
+    assert(!isPostableAck('Let me check both sessions and see where '), 'dangling fragment is withheld');
+    assert(!isPostableAck('Draft: first list the sessions, then read each one and compare against the findings file before summarizing.'), 'drafting preamble is withheld');
+    assert(!isPostableAck('Checking now.\nFirst the sessions, then the files.'), 'multi-line preamble is withheld');
     log('selftest: parser checks passed');
     // Preflight: tmux present, identity present (warning is enough).
     const tmuxVersion = await new Promise((resolve, reject) => {
