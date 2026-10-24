@@ -1415,6 +1415,25 @@ async function main() {
       }
     } catch (e) {
       log('heartbeat turn failed', key, e.message);
+      if (isQuotaError(e)) {
+        // The engine's window is exhausted; the child is not at
+        // fault, and its screen was observed this cycle. Seed the
+        // pane hashes anyway, so the deterministic check can skip
+        // subsequent cycles silently instead of spending an attempt
+        // against a dead quota every five minutes. When the pane
+        // changes - or the every-third-cycle forced check arrives
+        // after the window resets - a turn runs again and real
+        // supervision resumes.
+        try {
+          const reg = loadSupervision();
+          const cur = reg[key];
+          if (cur && (cur.sessions || []).length) {
+            reg[key] = { ...cur, paneHashes: await paneHashesFor(cur.sessions), lastCheck: Date.now() };
+            saveSupervision(reg);
+            log('heartbeat hashes seeded despite quota (deterministic skips engaged)', key);
+          }
+        } catch { /* best effort */ }
+      }
     }
   }
 
