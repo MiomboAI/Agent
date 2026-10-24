@@ -38,8 +38,50 @@ const STATE_DIR = path.join(ROOT_DIR, 'state');
 const STATE_FILE = path.join(STATE_DIR, 'conversations.json');
 const RUNTIME_DIR = path.join(ROOT_DIR, 'runtime');
 const AGY_BIN = process.env.AGY_BIN || 'agy';
-const AGY_MODEL = process.env.AGY_MODEL || 'gemini-4-argon-high';
-const AGY_TIMEOUT_MS = Number(process.env.AGY_TIMEOUT_MS || 300000);
+const AGY_TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || process.env.AGY_TIMEOUT_MS || 300000);
+/* Engines and configuration. An engine is one of the supported agent
+ * CLIs (adapters below). There are exactly TWO points of
+ * configuration:
+ *   - the front end: one fast model that talks to users. It serves
+ *     both the conversation and the heartbeat - they are the same
+ *     conversation, and its session ids belong to that engine.
+ *   - the back end: the most powerful model available, running the
+ *     tmux sub agents that do the heavy lifting. Sub agents may run a
+ *     different engine entirely; child sessions are independent.
+ * A heartbeat override exists for those who want it split, but it is
+ * not a presented configuration point: unset, it is the front end.
+ * Each engine ships a sensible default pair (fast front end, strongest
+ * back end); configuration is data - environment / .env at boot, and
+ * the agent's own configuration tools at runtime, which rewrite the
+ * same keys. */
+const ENGINE_FRONTEND_MODELS = { agy: 'gemini-3.8-flash-high', kimi: 'kimi-code/k3.1-pro-highspeed', pi: 'zai/glm-5.3-flash', claude: 'claude-sonnet-5-5', codex: 'gpt-6.1-sol' };
+const ENGINE_WORKER_MODELS = { agy: 'gemini-4-argon-high', kimi: 'kimi-code/k3.1-pro-highspeed', pi: 'zai/glm-5.3:max', claude: 'claude-opus-5-5', codex: 'gpt-6-astra' };
+const ENGINE_WORKER_EFFORTS = { claude: 'max', codex: 'ultra' };
+const CONFIG = (() => {
+  const engine = (process.env.AGENT_ENGINE || 'agy').toLowerCase();
+  const subagentEngine = (process.env.SUBAGENT_ENGINE || engine).toLowerCase();
+  const frontendModel = process.env.AGENT_MODEL || process.env.AGY_MODEL || ENGINE_FRONTEND_MODELS[engine] || '';
+  const frontendEffort = process.env.AGENT_EFFORT || '';
+  return {
+    engine,
+    subagentEngine,
+    conversation: { model: frontendModel, effort: frontendEffort },
+    subagents: {
+      model: process.env.SUBAGENT_MODEL || ENGINE_WORKER_MODELS[subagentEngine] || frontendModel,
+      effort: process.env.SUBAGENT_EFFORT || ENGINE_WORKER_EFFORTS[subagentEngine] || '',
+    },
+    heartbeat: {
+      model: process.env.HEARTBEAT_MODEL || frontendModel,
+      effort: process.env.HEARTBEAT_EFFORT || frontendEffort,
+    },
+  };
+})();
+function engineBin(name) { return process.env[name.toUpperCase() + '_BIN'] || name; }
+function slotSummary() {
+  const f = (x) => x.model + (x.effort ? ' @ ' + x.effort : '');
+  const hbSplit = CONFIG.heartbeat.model !== CONFIG.conversation.model || CONFIG.heartbeat.effort !== CONFIG.conversation.effort;
+  return 'engine=' + CONFIG.engine + ' | front end=' + f(CONFIG.conversation) + (hbSplit ? ' | heartbeat=' + f(CONFIG.heartbeat) : '') + ' | sub agents(' + CONFIG.subagentEngine + ')=' + f(CONFIG.subagents);
+}
 const SESSION_PREFIX = ((process.env.AGENT_SESSION_PREFIX || 'agent').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')) || 'agent';
 const MAX_SLACK_TEXT = 3900;
 // The operational envelope, named once (ARCHITECTURE.md quotes these):
@@ -61,7 +103,7 @@ const OPERATING_RULES = [
   '',
   'TMUX TOOLS — how you act on this host:',
   'To use a tool, your reply is one line of the form AGENT_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.',
-  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running an interactive agy session (the same model as you), writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done.',
+  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running a full interactive agent session in tmux (normally the same engine and model family as you), writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done.',
   '- tmux_send {"session":"<session name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"<session name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).',
   '- tmux_read {"session":"<session name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
   '- tmux_list {} — lists your tmux sessions.',
@@ -128,10 +170,10 @@ function saveState(state) {
   writeJsonAtomic(STATE_FILE, state);
 }
 
-function runAgy(prompt, conversationId) {
+function runAgy(prompt, conversationId, slot) {
   return new Promise((resolve, reject) => {
     const args = [
-      '--model', AGY_MODEL,
+      '--model', (slot && slot.model) || CONFIG.conversation.model,
       '--sandbox',
       '--disable-slash-commands',
       '--output-format', 'json',
@@ -166,14 +208,247 @@ function runAgy(prompt, conversationId) {
 // One retry on transient agy failures (observed: a single status ERROR
 // mid-tool-loop on 2026-10-23). A failed turn does not append to the
 // conversation, so re-issuing the same prompt is safe.
-async function runAgyRetry(prompt, conversationId) {
-  try {
-    return await runAgy(prompt, conversationId);
-  } catch (e) {
-    log('agy turn failed, retrying once:', e.message);
-    await new Promise((r) => setTimeout(r, 4000));
-    return runAgy(prompt, conversationId);
-  }
+/* ---------------- engine adapters ----------------
+ * Every adapter exposes the same operations:
+ *   runTurn(prompt, conversationId, slot, workdir)
+ *     -> Promise<{ response, conversation_id, served? }>
+ *   childArgv(slot), trustKeys(pane), readyDetect(pane)
+ *     for the interactive tmux children (tmux_create below).
+ * slot = { model, effort }. Engines differ in how effort is expressed:
+ * agy bakes it into the model id; the kimi CLI takes it from its own
+ * config; pi appends :<level> to the model string; claude has an
+ * --effort flag; codex takes -c model_reasoning_effort. Adapters
+ * report the SERVED model/effort when the CLI discloses it - a
+ * requested effort is not always the served one (pi remaps per
+ * model), so ground truth wins wherever it exists. */
+
+function runKimi(prompt, conversationId, slot, workdir) {
+  return new Promise((resolve, reject) => {
+    const dir = workdir || RUNTIME_DIR;
+    fs.mkdirSync(dir, { recursive: true });
+    const args = ['-p', prompt, '-m', (slot && slot.model) || CONFIG.conversation.model, '--output-format', 'stream-json'];
+    if (conversationId) args.push('-S', conversationId);
+    execFile(engineBin('kimi'), args, {
+      cwd: dir,
+      timeout: AGY_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: process.env.HOME || '/root' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stderrTail = String(stderr || '').slice(-500);
+        return reject(err);
+      }
+      try {
+        let response = '';
+        let sid = conversationId || null;
+        for (const line of String(stdout).split('\n')) {
+          if (!line.trim()) continue;
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.role === 'assistant' && typeof ev.content === 'string') response += ev.content;
+          if (ev.type === 'session.resume_hint' && ev.session_id) sid = ev.session_id;
+        }
+        if (!response) throw new Error('no assistant content in kimi output');
+        resolve({ response, conversation_id: sid });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+function piModelString(slot) {
+  const m = (slot && slot.model) || '';
+  const e = (slot && slot.effort) || '';
+  if (!e || m.includes(':')) return m;
+  return m + ':' + e;
+}
+
+function runPi(prompt, conversationId, slot, workdir) {
+  return new Promise((resolve, reject) => {
+    const dir = workdir || RUNTIME_DIR;
+    fs.mkdirSync(dir, { recursive: true });
+    // --no-tools: the conversation thinks and speaks; all action goes
+    // through the service's own tool protocol. stdin must be closed:
+    // pi print mode hangs forever on an inherited open stdin.
+    const args = ['-p', '--mode', 'json', '--no-tools', '--model', piModelString(slot)];
+    if (conversationId) args.push('--session', conversationId);
+    args.push(prompt);
+    execFile(engineBin('pi'), args, {
+      cwd: dir,
+      timeout: AGY_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: process.env.HOME || '/root' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stderrTail = String(stderr || '').slice(-500);
+        return reject(err);
+      }
+      try {
+        let sid = conversationId || null;
+        let response = '';
+        let served = null;
+        for (const line of String(stdout).split('\n')) {
+          if (!line.trim()) continue;
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.type === 'session' && ev.id) sid = ev.id;
+          if (ev.type === 'message_end' && ev.message && ev.message.role === 'assistant') {
+            response = (ev.message.content || []).filter((b) => b.type === 'text').map((b) => b.text || '').join('');
+            served = { provider: ev.message.provider || null, model: ev.message.model || null, thinkingLevel: ev.message.thinkingLevel || null };
+          }
+        }
+        // An exit code proves nothing here: resuming from the wrong
+        // workdir exits 0 with no output at all. Require a real reply.
+        if (!response) throw new Error('no assistant reply in pi output (session/workdir mismatch?)');
+        resolve({ response, conversation_id: sid, served });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+function runClaude(prompt, conversationId, slot, workdir) {
+  return new Promise((resolve, reject) => {
+    const dir = workdir || RUNTIME_DIR;
+    fs.mkdirSync(dir, { recursive: true });
+    const args = ['-p', prompt, '--model', (slot && slot.model) || CONFIG.conversation.model, '--output-format', 'json'];
+    if (slot && slot.effort) args.push('--effort', slot.effort);
+    if (conversationId) args.push('--resume', conversationId);
+    execFile(engineBin('claude'), args, {
+      cwd: dir,
+      timeout: AGY_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: process.env.HOME || '/root' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stderrTail = String(stderr || '').slice(-500);
+        return reject(err);
+      }
+      try {
+        const start = stdout.indexOf('{');
+        const end = stdout.lastIndexOf('}');
+        if (start < 0 || end <= start) throw new Error('no JSON object in claude output');
+        const parsed = JSON.parse(stdout.slice(start, end + 1));
+        if (!parsed.result) throw new Error('no result in claude output' + (parsed.subtype ? ' (subtype ' + parsed.subtype + ')' : ''));
+        resolve({
+          response: parsed.result,
+          conversation_id: parsed.session_id || conversationId || null,
+          served: { model: Object.keys(parsed.modelUsage || {})[0] || null },
+        });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+function runCodex(prompt, conversationId, slot, workdir) {
+  return new Promise((resolve, reject) => {
+    const dir = workdir || RUNTIME_DIR;
+    fs.mkdirSync(dir, { recursive: true });
+    // --skip-git-repo-check is mandatory: exec refuses untrusted
+    // non-git directories outright. The conversation's turns are
+    // read-only by design (-s read-only): all action goes through the
+    // service's tool protocol, executed by the tmux children.
+    const args = ['exec'];
+    if (conversationId) args.push('resume', conversationId);
+    args.push('--json', '--skip-git-repo-check', '-m', (slot && slot.model) || CONFIG.conversation.model, '-s', 'read-only');
+    if (slot && slot.effort) args.push('-c', 'model_reasoning_effort="' + slot.effort + '"');
+    args.push(prompt);
+    execFile(engineBin('codex'), args, {
+      cwd: dir,
+      timeout: AGY_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: process.env.HOME || '/root' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stderrTail = String(stderr || '').slice(-500);
+        return reject(err);
+      }
+      try {
+        let tid = conversationId || null;
+        let response = '';
+        for (const line of String(stdout).split('\n')) {
+          if (!line.trim()) continue;
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.type === 'thread.started' && ev.thread_id) tid = ev.thread_id;
+          if (ev.type === 'item.completed' && ev.item && ev.item.type === 'agent_message' && typeof ev.item.text === 'string') response = ev.item.text;
+        }
+        if (!response) throw new Error('no agent_message in codex output');
+        resolve({ response, conversation_id: tid });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+const ENGINES = {
+  agy: {
+    runTurn: (p, cid, slot) => runAgy(p, cid, slot),
+    childArgv: (slot) => [engineBin('agy'), '--model', slot.model, '--dangerously-skip-permissions'],
+    trustKeys: (pane) => (pane.includes('Do you trust the contents of this project?') ? ['Enter'] : null),
+    readyDetect: (pane) => pane.includes('? for shortcuts'),
+  },
+  kimi: {
+    runTurn: (p, cid, slot, wd) => runKimi(p, cid, slot, wd),
+    childArgv: (slot) => [engineBin('kimi'), '--auto', '-m', slot.model],
+    trustKeys: (pane) => (pane.includes('Trust this folder?') ? ['Enter'] : null),
+    readyDetect: (pane) => pane.includes('thinking:'),
+  },
+  pi: {
+    runTurn: (p, cid, slot, wd) => runPi(p, cid, slot, wd),
+    childArgv: (slot) => [engineBin('pi'), '--model', piModelString(slot), '--approve'],
+    trustKeys: () => null,
+    readyDetect: (pane) => /\u2022\s*(off|minimal|low|medium|high|xhigh|max)\b/.test(pane),
+  },
+  claude: {
+    runTurn: (p, cid, slot, wd) => runClaude(p, cid, slot, wd),
+    childArgv: (slot) => {
+      const a = [engineBin('claude'), '--model', slot.model];
+      if (slot.effort) a.push('--effort', slot.effort);
+      return a;
+    },
+    // This engine's trust dialog preselects "No, exit": a bare Enter
+    // kills the child. Accept is Down, then Enter - the opposite
+    // reflex from every other engine's dialog.
+    trustKeys: (pane) => (pane.includes('Quick safety check') ? ['Down', 'Enter'] : null),
+    readyDetect: (pane) => pane.includes('\u276f'),
+  },
+  codex: {
+    runTurn: (p, cid, slot, wd) => runCodex(p, cid, slot, wd),
+    childArgv: (slot) => {
+      const a = [engineBin('codex'), '-m', slot.model];
+      if (slot.effort) a.push('-c', 'model_reasoning_effort="' + slot.effort + '"');
+      return a;
+    },
+    trustKeys: () => null,
+    readyDetect: (pane) => pane.includes('Ask Codex to do anything'),
+  },
+};
+
+function threadWorkdir(key) {
+  const dir = path.join(RUNTIME_DIR, 'threads', String(key || 'misc').replace(/[^a-zA-Z0-9_-]+/g, '_'));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// One engine turn in a role slot. No retry here: runTurnWithFallback
+// owns the retry and the fresh-conversation fallback.
+async function runSlotTurn(slotName, prompt, conversationId, key) {
+  const adapter = ENGINES[CONFIG.engine];
+  if (!adapter) throw new Error('unknown engine: ' + CONFIG.engine + ' (supported: ' + Object.keys(ENGINES).join(', ') + ')');
+  const slot = CONFIG[slotName] || CONFIG.conversation;
+  const r = await adapter.runTurn(prompt, conversationId, slot, threadWorkdir(key));
+  if (r && r.served) log('turn served by', JSON.stringify(r.served), '| slot=' + slotName);
+  return r;
 }
 
 /* ---------------- tmux tool layer ----------------
@@ -256,23 +531,29 @@ const TOOL_IMPLS = {
     const meta = loadTmuxMeta();
     meta[name] = { createdBy: ctx.userId || null, channel: ctx.channel || null, createdAt: new Date().toISOString(), task: task.slice(0, 400) };
     saveTmuxMeta(meta);
-    // Children run with permissions pre-approved: an interactive child that
-    // stops at a per-command permission menu stalls the whole supervision
-    // loop (observed 2026-10-23 in production).
-    await tmux(['new-session', '-d', '-s', name, '-c', dir, AGY_BIN, '--model', AGY_MODEL, '--dangerously-skip-permissions']);
-    // Bring the TUI up: accept the workspace trust prompt if shown, wait for the composer.
+    // The child runs the subagent slot's engine and model. Each engine's
+    // adapter supplies its launch arguments, its first-run trust handling
+    // and its ready signal: the TUIs differ in all three (one engine's
+    // trust dialog even defaults to "No, exit"). Children run
+    // unattended: an interactive child that stalls at a prompt stalls
+    // the whole supervision loop, so adapters pre-approve what they can.
+    const childEngine = ENGINES[CONFIG.subagentEngine];
+    if (!childEngine) throw new Error('unknown subagent engine: ' + CONFIG.subagentEngine);
+    await tmux(['new-session', '-d', '-s', name, '-c', dir, ...childEngine.childArgv(CONFIG.subagents)]);
+    // Bring the TUI up: accept the trust prompt if shown, wait for ready.
     let trustAccepted = false;
     let ready = false;
     for (let i = 0; i < 25 && !ready; i++) {
       await sleep(1000);
       const pane = await capturePane(name, 40).catch(() => '');
-      if (pane.includes('Do you trust the contents of this project?')) {
-        await tmux(['send-keys', '-t', name, 'Enter']);
+      const trustKeys = childEngine.trustKeys ? childEngine.trustKeys(pane) : null;
+      if (trustKeys) {
+        for (const k of trustKeys) { await tmux(['send-keys', '-t', name, k]); await sleep(250); }
         trustAccepted = true;
         await sleep(1500);
         continue;
       }
-      if (pane.includes('? for shortcuts')) ready = true;
+      if (childEngine.readyDetect(pane)) ready = true;
     }
     const instruction = 'Read TASK.md in this directory and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.';
     await tmux(['send-keys', '-t', name, '-l', '--', instruction]);
@@ -558,16 +839,25 @@ async function main() {
   // A resumed conversation can be poisoned (agy history validation rejects
   // a malformed entry and every resume then fails — observed 2026-10-23).
   // Fall back to a fresh conversation with a recap rather than dead-ending.
-  async function runTurnWithFallback(promptText, convId, recapBody) {
+  async function runTurnWithFallback(promptText, convId, recapBody, key, slotName) {
+    const slot = slotName || 'conversation';
     try {
-      return await runAgyRetry(promptText, convId);
+      return await runSlotTurn(slot, promptText, convId, key);
     } catch (e) {
-      if (!convId) throw e;
-      log('resumed conversation failed; restarting fresh:', e.message);
-      const rebuilt = getPersona() +
-        '\n\n[System note: the earlier conversation history was lost; this is a fresh start. The user message you are answering is: "' + (recapBody || '') + '"]\n' +
-        promptText;
-      return runAgy(rebuilt, null);
+      // One retry on transient engine failures. A failed turn does not
+      // append to the conversation, so re-issuing the prompt is safe.
+      log('engine turn failed, retrying once:', e.message);
+      await sleep(4000);
+      try {
+        return await runSlotTurn(slot, promptText, convId, key);
+      } catch (e2) {
+        if (!convId) throw e2;
+        log('resumed conversation failed; restarting fresh:', e2.message);
+        const rebuilt = getPersona() +
+          '\n\n[System note: the earlier conversation history was lost; this is a fresh start. The user message you are answering is: "' + (recapBody || '') + '"]\n' +
+          promptText;
+        return runSlotTurn(slot, rebuilt, null, key);
+      }
     }
   }
 
@@ -769,7 +1059,7 @@ async function main() {
     log('heartbeat turn', key, 'live=' + live.length);
     if (live.length) setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working');
     try {
-      let result = await runTurnWithFallback(prompt, existing || null, entry.taskSummary || '');
+      let result = await runTurnWithFallback(prompt, existing || null, entry.taskSummary || '', key, 'heartbeat');
       if (result.conversation_id) {
         state[key] = result.conversation_id;
         saveState(state);
@@ -779,7 +1069,7 @@ async function main() {
         channel: entry.channel,
         knownSessions: entry.sessions || [],
         onSubAgents: (n) => setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', n),
-        runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || ''),
+        runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || '', key, 'heartbeat'),
       });
       result = out.result;
       let reply = sanitizeForUser(String(result.response || '').trim());
@@ -875,7 +1165,7 @@ async function main() {
         : getPersona() + '\n\n[' + name + ']\n' + body;
       log('turn', key, 'resume=' + Boolean(existing), 'chars=' + body.length);
       setThreadStatus(key, evt.channel, threadRoot, 'thinking');
-      const runTurn = (pt, cid) => runTurnWithFallback(pt, cid, body);
+      const runTurn = (pt, cid) => runTurnWithFallback(pt, cid, body, key, 'conversation');
       try {
         let result = await runTurn(prompt, existing || null);
         if (result.conversation_id) {
@@ -1007,7 +1297,8 @@ if (process.argv.includes('--selftest')) {
     });
     loadIdentity();
     log('selftest: preflight passed (' + tmuxVersion + ')');
-    const r = await runAgy('Reply with exactly AGENT_SELFTEST_OK and nothing else.', null);
+    log('selftest configuration:', slotSummary());
+    const r = await runSlotTurn('conversation', 'Reply with exactly AGENT_SELFTEST_OK and nothing else.', null, 'selftest');
     if (r.response.trim() !== 'AGENT_SELFTEST_OK') {
       throw new Error('unexpected selftest response: ' + r.response.trim().slice(0, 80));
     }
