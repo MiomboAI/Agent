@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
+const crypto = require('crypto');
 
 if (typeof fetch !== 'function' || typeof WebSocket !== 'function') {
   console.error('tmux-supervisor requires Node 24 or newer (global fetch and WebSocket). Current: ' + process.version);
@@ -627,6 +628,29 @@ async function main() {
     return live;
   }
 
+  // Supervision efficiency: most heartbeat checks during long work find
+  // screens that have not changed since the last model check — spending
+  // a full engine turn to learn that burns the subscription for a
+  // NO_UPDATE. The service therefore hashes each supervised session's
+  // visible screen (footer excluded: it holds clocks and counters) and
+  // skips the model turn while nothing has changed, with a forced model
+  // check every third cycle as the backstop. A session ending always
+  // runs the turn: finished work must be collected and reported.
+  async function paneHash(name) {
+    try {
+      const out = await tmux(['capture-pane', '-t', name, '-p']);
+      const lines = String(out).split('\n');
+      const body = lines.slice(0, Math.max(0, lines.length - 3)).join('\n');
+      return crypto.createHash('sha1').update(body).digest('hex');
+    } catch { return null; }
+  }
+  async function paneHashesFor(names) {
+    const hashes = {};
+    for (const n of names || []) hashes[n] = await paneHash(n);
+    return hashes;
+  }
+
+
   // The shared tool loop for user turns and heartbeat turns. Handles the
   // prose acknowledgment (posted via opts.onProse on the first tool call),
   // tracks sessions created during the turn, and applies the soft limit:
@@ -725,6 +749,8 @@ async function main() {
       sessions: live,
       taskSummary: taskSummary || (reg[key] || {}).taskSummary || '',
       lastCheck: Date.now(),
+      paneHashes: await paneHashesFor(live),
+      skips: 0,
     };
     saveSupervision(reg);
     log('supervision registered', key, live.join(','));
@@ -771,7 +797,7 @@ async function main() {
       const current = reg[key] || entry;
       const stillLive = await liveAmong([...(current.sessions || []), ...out.createdSessions]);
       if (stillLive.length) {
-        reg[key] = { ...current, sessions: stillLive, lastCheck: Date.now() };
+        reg[key] = { ...current, sessions: stillLive, lastCheck: Date.now(), paneHashes: await paneHashesFor(stillLive), skips: 0 };
         saveSupervision(reg);
         setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', stillLive.length);
       } else if (reg[key]) {
@@ -797,7 +823,24 @@ async function main() {
         if (now - (entry.lastCheck || 0) < HEARTBEAT_MS) continue;
         entry.lastCheck = now;
         saveSupervision(reg);
-        enqueue(key, () => heartbeatTurn(key, entry));
+        enqueue(key, async () => {
+          const liveNow = await liveAmong(entry.sessions || []);
+          const sameSet = liveNow.length === (entry.sessions || []).length &&
+            liveNow.every((s) => (entry.sessions || []).includes(s));
+          if (sameSet && liveNow.length && entry.paneHashes && (entry.skips || 0) < 2) {
+            const nowHashes = await paneHashesFor(liveNow);
+            if (liveNow.every((s) => nowHashes[s] && entry.paneHashes[s] === nowHashes[s])) {
+              const reg2 = loadSupervision();
+              if (reg2[key]) {
+                reg2[key] = { ...reg2[key], skips: (reg2[key].skips || 0) + 1, lastCheck: Date.now() };
+                saveSupervision(reg2);
+              }
+              log('heartbeat skipped (no change)', key);
+              return;
+            }
+          }
+          await heartbeatTurn(key, entry);
+        });
       }
     }, HEARTBEAT_TICK_MS);
     log('heartbeat armed (5m cycle)');
