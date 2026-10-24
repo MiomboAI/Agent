@@ -1205,6 +1205,23 @@ async function main() {
     thinking: ['is thinking...', 'is reviewing the data...', 'is considering the variables...', 'is formulating a response...'],
     working: ['is working on it...', 'is gathering the relevant data...', 'is verifying the details...', 'is assembling the results...'],
   };
+  /* Instance flavor: the loading phrases are part of the agent's
+   * persona, so they are data, not code — an optional status-lines.json
+   * next to identity.md, shaped {thinking: [...], working: [...]}.
+   * Read fresh at each use (the file is tiny) and applied over the
+   * neutral built-ins above; absent or malformed means the defaults.
+   * (The generic build originally hardcoded the neutral lines and
+   * silently flattened two production agents' persona phrases when
+   * they were migrated onto it — 2026-10-24.) */
+  const STATUS_LINES_FILE = path.join(ROOT_DIR, 'status-lines.json');
+  function statusLines(phase) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(STATUS_LINES_FILE, 'utf8'));
+      const arr = parsed && parsed[phase];
+      if (Array.isArray(arr) && arr.length && arr.every((x) => typeof x === 'string' && x)) return arr;
+    } catch { /* fall through to the built-in defaults */ }
+    return STATUS_LOADING[phase] || STATUS_LOADING.thinking;
+  }
   const threadStatus = new Map();
   function applyThreadStatus(key) {
     const s = threadStatus.get(key);
@@ -1221,7 +1238,7 @@ async function main() {
   }
   function setThreadStatus(key, channel, threadTs, phase, count) {
     if (!channel || !threadTs) return;
-    const loading = STATUS_LOADING[phase] || STATUS_LOADING.thinking;
+    const loading = statusLines(phase);
     const prev = threadStatus.get(key);
     threadStatus.set(key, {
       channel, threadTs, status: loading[0], loading,

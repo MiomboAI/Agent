@@ -31,6 +31,9 @@ assumes no human ever reads it, though curious humans are welcome to.
 - `identity.example.md` — a complete example identity; your agent
   copies it to `identity.md` and makes it your agent's own during
   setup.
+- `status-lines.example.json` — the Slack "is thinking / is working"
+  loading phrases are persona too: copy to `status-lines.json` and
+  give them the agent's flavor, or omit the file for neutral defaults.
 - `slack-app-manifest.yaml` — the Slack app definition (scopes, events,
   Socket Mode); the app is created from it instead of clicking through
   settings screens.
