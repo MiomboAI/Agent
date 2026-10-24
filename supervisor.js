@@ -1593,7 +1593,7 @@ async function main() {
           saveState(state);
         }
         // Tool loop: the agent directs tmux sessions; the service executes.
-        const out = await runToolLoop(key, result, {
+        const loopOpts = {
           userId: evt.user,
           channel: evt.channel,
           runTurn,
@@ -1606,8 +1606,20 @@ async function main() {
             if (tool === 'tmux_create') setThreadStatus(key, evt.channel, threadRoot, 'working');
           },
           onSubAgents: (n) => setThreadStatus(key, evt.channel, threadRoot, 'working', n),
-        });
+        };
+        let out = await runToolLoop(key, result, loopOpts);
         result = out.result;
+        if (!String(result.response || '').trim()) {
+          // The engine returned an empty final reply (seen in
+          // production when a model reaches for a native tool
+          // instead of the text protocol and produces no text at
+          // all). One nudged retry beats posting a placeholder.
+          log('empty final reply; retrying with a nudge', key);
+          const retrySeed = await runTurn('[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]', state[key] || null);
+          if (retrySeed.conversation_id) { state[key] = retrySeed.conversation_id; saveState(state); }
+          out = await runToolLoop(key, retrySeed, loopOpts);
+          result = out.result;
+        }
         // Sessions still running at the end of the turn pass to the
         // heartbeat for continued supervision and reporting.
         const liveSupervised = await registerSupervision(key,
