@@ -76,4 +76,6 @@ sessions; default `agent`). INSTALL.md §2 is the full reference.
   updates only when there is something worth saying.
 - While it works, the thread shows a live status indicator
   ("is thinking..." rotating through contextual loading messages, then
-  "is working on it...") via Slack's assistant thread status API.
+  "is working on it...") via Slack's assistant thread status API —
+  including how many sub agents are currently running, which stays
+  visible while the agent is waiting on them.

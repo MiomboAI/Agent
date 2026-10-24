@@ -587,15 +587,24 @@ async function main() {
   function applyThreadStatus(key) {
     const s = threadStatus.get(key);
     if (!s) return;
+    // The status line is where a waiting user looks. While sub agents
+    // (the agent's tmux sessions) are running, say so — with the count —
+    // even when the agent itself is idle-waiting on them: a supervised
+    // thread must never look dead while work is alive.
+    const suffix = s.count > 0 ? ' · ' + s.count + ' sub agent' + (s.count === 1 ? '' : 's') : '';
     slackApi('assistant.threads.setStatus', {
       channel_id: s.channel, thread_ts: s.threadTs,
-      status: s.status, loading_messages: s.loading,
+      status: s.status + suffix, loading_messages: s.loading,
     }).catch((e) => log('setStatus failed', key, e.message));
   }
-  function setThreadStatus(key, channel, threadTs, phase) {
+  function setThreadStatus(key, channel, threadTs, phase, count) {
     if (!channel || !threadTs) return;
     const loading = STATUS_LOADING[phase] || STATUS_LOADING.thinking;
-    threadStatus.set(key, { channel, threadTs, status: loading[0], loading });
+    const prev = threadStatus.get(key);
+    threadStatus.set(key, {
+      channel, threadTs, status: loading[0], loading,
+      count: typeof count === 'number' ? count : (prev ? prev.count || 0 : 0),
+    });
     applyThreadStatus(key);
   }
   function clearThreadStatus(key) {
@@ -665,6 +674,10 @@ async function main() {
       if (call.tool === 'tmux_create' && toolResult && toolResult.session) createdSessions.push(toolResult.session);
       log('tool result', key, call.tool, JSON.stringify(toolResult).slice(0, 200));
       if (opts.onTool) { try { await opts.onTool(call.tool); } catch (e) { /* status is decoration */ } }
+      if ((call.tool === 'tmux_create' || call.tool === 'tmux_kill') && opts.onSubAgents) {
+        const watchedNow = [...createdSessions, ...((opts.knownSessions) || [])];
+        try { opts.onSubAgents((await liveAmong(watchedNow)).length); } catch (e) { /* status is decoration */ }
+      }
       let wrapUp = false;
       const watched = [...createdSessions, ...((opts.knownSessions) || [])];
       if (Date.now() - loopStart > TURN_SOFT_LIMIT_MS && watched.length) {
@@ -732,6 +745,7 @@ async function main() {
         userId: null,
         channel: entry.channel,
         knownSessions: entry.sessions || [],
+        onSubAgents: (n) => setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', n),
         runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || ''),
       });
       result = out.result;
@@ -752,6 +766,7 @@ async function main() {
       if (stillLive.length) {
         reg[key] = { ...current, sessions: stillLive, lastCheck: Date.now() };
         saveSupervision(reg);
+        setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', stillLive.length);
       } else if (reg[key]) {
         delete reg[key];
         saveSupervision(reg);
@@ -769,6 +784,9 @@ async function main() {
       const now = Date.now();
       for (const key of Object.keys(reg)) {
         const entry = reg[key];
+        // Waiting is not dead: re-apply the (count-bearing) status on
+        // supervised threads between turns so the indicator persists.
+        if (threadStatus.has(key)) applyThreadStatus(key);
         if (now - (entry.lastCheck || 0) < HEARTBEAT_MS) continue;
         entry.lastCheck = now;
         saveSupervision(reg);
@@ -827,6 +845,7 @@ async function main() {
           onTool: async (tool) => {
             if (tool === 'tmux_create') setThreadStatus(key, evt.channel, threadRoot, 'working');
           },
+          onSubAgents: (n) => setThreadStatus(key, evt.channel, threadRoot, 'working', n),
         });
         result = out.result;
         // Sessions still running at the end of the turn pass to the
@@ -841,7 +860,7 @@ async function main() {
         else if (reply !== rawReply) log('sanitized reply before posting', key);
         await postText(evt.channel, replyThreadTs, reply);
         log('replied', key);
-        if (supervised) setThreadStatus(key, evt.channel, threadRoot, 'working');
+        if (supervised) setThreadStatus(key, evt.channel, threadRoot, 'working', liveSupervised.length);
         else clearThreadStatus(key);
       } catch (e) {
         clearThreadStatus(key);
