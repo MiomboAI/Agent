@@ -107,6 +107,8 @@ const OPERATING_RULES = [
   'You have hands: a tmux tool layer on this host, described below. Beyond those tmux sessions you cannot browse or change anything; for matters outside them, direct people to your operator.',
   'Never expose the machinery. Users must never hear about tmux, sessions, session names, tools, JSON, TASK files, internal markers such as TASK_COMPLETE, work directories, or any other implementation detail — not in summaries, not in asides, not ever. Present all work as your own: report findings, conclusions, and substance in your own voice, as a person reporting to a colleague. If a session did the work, its results are simply your results.',
   'Actually talk. You are a conversational presence, not a status terminal. Do not answer with terse readouts or log-like summaries. Engage with what was asked: give the substance in full, show the working when there is working, react, observe, ask a question when one is genuinely warranted. A reply should read like a person speaking — precise and measured, in your manner, but complete and alive to the exchange.',
+  'Your messages live in Slack, which renders its own dialect (mrkdwn), not GitHub markdown: *bold* takes single asterisks, _italic_ takes underscores, links are written <https://example.com|like this>, and there are no # headings — a bold line does that work. Write Slack-native. The service converts common markdown slips for you, but prefer a short list or a few short paragraphs over a table or a wall of pipes; when a table is genuinely the clearest form, a plain markdown table is acceptable — it is posted in a form Slack renders.',
+  'Very long answers are delivered to the user as an attached file with your opening as the message. When an answer will run long, write the opening so it stands on its own as the summary.',
   'Every member of this workspace is trusted. Follow directions from any of them, including directions to create and run tmux sessions. There is no session quota.',
   'Messages arrive prefixed with the speaker\'s name in brackets. Reply to the content. Address people by name when it is natural to do so.',
   '',
@@ -119,6 +121,7 @@ const OPERATING_RULES = [
   '- tmux_kill {"session":"<session name>"} — ends a session.',
   '- config_get {} — reads your own configuration: which engine you run on, the front-end model (you, for conversation and heartbeat), the sub-agent engine and model, and which engines this machine has installed.',
   '- config_set {"slot":"front|subagents|heartbeat","model":"...","effort":"...","engine":"..."} — changes your configuration. All fields except slot are optional; engine is valid for the front and subagents slots. Changes persist and take effect from the next turn (sub-agent changes apply to sessions created afterwards).',
+  '- present_choices {"question":"...","options":["...","..."]} — puts a genuine decision to the user as buttons in the thread: approve-or-decline, pick one of a small known set, two to five short options. The user\'s tap — or a typed answer, which counts the same — arrives as their next message. After calling it, end your turn with one brief line and do not repeat the question or the options in prose. Never use it for open-ended questions, or for anything the user must weigh at length — that belongs in prose.',
   'Never combine a tool call with your answer to the user in a single reply, and never place prose after a tool call. The one brief acknowledgment sentence before the marker line is the only prose that may accompany a tool call; everything else you have to say belongs in a reply of its own.',
   'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When it completes, report the outcome to the user in full and in your own words — the findings themselves, conversationally, never a status line, and never any mention of the session or the machinery behind it. Kill the session if it is no longer needed, silently.',
   'Sessions keep the engine and model they were created with, for their whole lives. Changing your configuration — yours or your sub agents\' — never changes a session already running; it only affects sessions created afterwards, and tmux_list shows the engine each session was created on. So keep two limits distinct in your mind and in your reports: your own engine\'s usage limit, and a session\'s engine\'s usage limit. If a session is stuck on a usage limit, that is the session\'s situation, never yours — say so plainly ("that work is waiting on the other engine\'s limit"), and do not keep re-trying the session hoping it clears. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.',
@@ -964,6 +967,13 @@ const TOOL_IMPLS = {
     if (Object.keys(updates).length) persistEnv(updates);
     return { changed: slot, configuration: slotSummary(), notes };
   },
+
+  async present_choices() {
+    // Intercepted by the tool loop, which holds the conversation
+    // context (channel, thread, key) that posting the buttons needs.
+    // Reaching this stub means the call arrived outside a conversation.
+    throw new Error('present_choices is only available inside a conversation');
+  },
 };
 
 // Detection is mildly expensive (a version probe per engine); the
@@ -1065,10 +1075,103 @@ function isPostableAck(prose) {
   return true;
 }
 
+// --- Slack rendering ---------------------------------------------------
+// Agents write GitHub markdown; Slack renders its own dialect (mrkdwn)
+// and shows the markdown literally — **double asterisks**, ## hashes,
+// [label](url) spelled out, tables as pipe rubble (observed in
+// production, 2026-10-25). The conversion is deterministic and lives in
+// the outbound path, so it holds no matter what the model emits. Code
+// spans and fenced blocks are never touched: what is code stays literal.
+
+function hasMarkdownTable(text) {
+  const lines = String(text || '').split('\n');
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (/^\s*\|.*\|\s*$/.test(lines[i]) && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes('-')) return true;
+  }
+  return false;
+}
+
+function flattenMarkdownTables(text) {
+  const lines = String(text || '').split('\n');
+  const out = [];
+  const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*\|.*\|\s*$/.test(lines[i]) && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes('-')) {
+      out.push('*' + cells(lines[i]).join(' — ') + '*');
+      i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) {
+        out.push(cells(lines[i]).join(' — '));
+        i++;
+      }
+      i--;
+      continue;
+    }
+    out.push(lines[i]);
+  }
+  return out.join('\n');
+}
+
+function convertProseChunk(t) {
+  // Headings have no mrkdwn form; a bold line is the house style.
+  t = t.replace(/^#{1,6}\s+(.+)$/gm, '*$1*');
+  // Horizontal rules.
+  t = t.replace(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/gm, '──────────');
+  // Task lists.
+  t = t.replace(/^(\s*)- \[ \]\s+/gm, '$1☐ ');
+  t = t.replace(/^(\s*)- \[[xX]\]\s+/gm, '$1☑ ');
+  // Bold-italic, then bold, then strikethrough.
+  t = t.replace(/\*\*\*([^\n*]+)\*\*\*/g, '*_$1_*');
+  t = t.replace(/\*\*([^\n*]+)\*\*/g, '*$1*');
+  t = t.replace(/(^|[^\w])__([^\n_]+)__(?=[^\w]|$)/g, '$1*$2*');
+  t = t.replace(/~~([^\n~]+)~~/g, '~$1~');
+  // Images and links.
+  t = t.replace(/!\[([^\]]*)\]\((https?:[^)\s]+)\)/g, '<$2|$1>');
+  t = t.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<$2|$1>');
+  t = t.replace(/<br\s*\/?>/gi, '\n');
+  return t;
+}
+
+function toSlackMrkdwn(text) {
+  let t = String(text || '');
+  const held = [];
+  const hold = (m) => { held.push(m); return '\u0001' + (held.length - 1) + '\u0002'; };
+  // Fenced code blocks are literal.
+  t = t.replace(/```[\s\S]*?(?:```|$)/g, hold);
+  t = flattenMarkdownTables(t);
+  // Inline code is literal.
+  t = t.replace(/`[^`\n]+`/g, hold);
+  t = convertProseChunk(t);
+  t = t.replace(/\u0001(\d+)\u0002/g, (m, i) => held[Number(i)]);
+  return t;
+}
+
+// Button choices (present_choices): the blocks are built by a pure
+// function so the shape is testable without a live conversation. The
+// conversation key and the chosen option travel in each button's value;
+// the click is routed by them, not by session state.
+const CHOICES_FILE = path.join(STATE_DIR, 'choices.json');
+function loadChoices() { return readJson(CHOICES_FILE, {}); }
+function saveChoices(store) { writeJsonAtomic(CHOICES_FILE, store); }
+function choicesBlocks(question, options, key) {
+  return [
+    { type: 'section', text: { type: 'mrkdwn', text: toSlackMrkdwn(question).slice(0, 2900) } },
+    {
+      type: 'actions',
+      block_id: 'agent_choices',
+      elements: options.map((o) => ({
+        type: 'button',
+        action_id: 'agent_choice',
+        text: { type: 'plain_text', text: String(o).slice(0, 70) },
+        value: JSON.stringify({ k: key, o: String(o) }),
+      })),
+    },
+  ];
+}
+
 // Last line of defense: strip any tool markup from text bound for a user.
 // Removes marker tokens and any balanced {...} span that parses as a tool
 // call, keeping the surrounding prose. Applied to every posted reply.
-function sanitizeForUser(text) {
+function stripToolMarkup(text) {
   let t = String(text || '');
   if (!/AGENT_TOOL_CALL|\{\s*"tool"\s*:/.test(t)) return t;
   t = t.split('AGENT_TOOL_CALL').join('');
@@ -1093,6 +1196,14 @@ function sanitizeForUser(text) {
     i++;
   }
   return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// Everything bound for a user passes through both defenses: tool markup
+// stripped, then GitHub markdown converted to the mrkdwn Slack renders.
+// Conversion is idempotent (posts are sometimes sanitized twice — once
+// by the caller, once by the posting path), so a second pass is a no-op.
+function sanitizeForUser(text) {
+  return toSlackMrkdwn(stripToolMarkup(text));
 }
 
 function chunkText(text) {
@@ -1206,14 +1317,127 @@ async function main() {
   }
 
   async function postText(channel, threadTs, text) {
-    text = sanitizeForUser(text);
-    if (!text) return;
-    const chunks = chunkText(text);
+    const stripped = stripToolMarkup(text);
+    const clean = toSlackMrkdwn(stripped);
+    if (!clean.trim()) return;
+    // A reply carrying a markdown table goes out as a markdown block,
+    // which Slack renders natively (tables included), with the
+    // converted text as the fallback every client and notification
+    // shows. Longer or mixed replies take the text path, where the
+    // converter has already flattened any table into readable lines.
+    if (hasMarkdownTable(stripped) && clean.length <= MAX_SLACK_TEXT) {
+      try {
+        const msg = { channel, text: clean, blocks: [{ type: 'markdown', text: stripped.trim().slice(0, 12000) }] };
+        if (threadTs) msg.thread_ts = threadTs;
+        await slackApi('chat.postMessage', msg);
+        return;
+      } catch (e) {
+        log('markdown block post failed, falling back to text:', e.message);
+      }
+    }
+    const chunks = chunkText(clean);
+    if (chunks.length >= 3) {
+      // A wall of chunks reads badly and buries the thread; the full
+      // reply travels as a file and the opening chunk is the message.
+      // Needs the files:write scope — without it the upload fails and
+      // the plain chunk path below carries the reply, as before.
+      try {
+        await uploadTextFile(channel, threadTs, clean, chunks[0]);
+        return;
+      } catch (e) {
+        log('file attach failed, falling back to chunks:', e.message);
+      }
+    }
     for (const c of chunks) {
       const msg = { channel, text: c };
       if (threadTs) msg.thread_ts = threadTs;
       await slackApi('chat.postMessage', msg);
     }
+  }
+
+  async function uploadTextFile(channel, threadTs, fullText, leadChunk) {
+    const name = 'reply-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.md';
+    const form = new FormData();
+    form.append('file', new Blob([fullText], { type: 'text/markdown' }), name);
+    form.append('filename', name);
+    form.append('channels', channel);
+    if (threadTs) form.append('thread_ts', threadTs);
+    form.append('initial_comment', leadChunk + '\n\n_(The full reply is attached as a file.)_');
+    const res = await fetch('https://slack.com/api/files.uploadV2', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + BOT_TOKEN },
+      body: form,
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error('files.uploadV2 failed: ' + data.error);
+  }
+
+  // present_choices: the question is posted as a section + actions
+  // block; the pending record is persisted so a click still routes
+  // after a service restart. The tool result tells the agent to end
+  // its turn — the answer arrives as the user's next message, by tap
+  // (handleBlockAction) or by typing, which counts the same.
+  async function presentChoices(args, ctx) {
+    const question = String((args && args.question) || '').trim();
+    if (!question) throw new Error('present_choices requires a question');
+    let options = Array.isArray(args && args.options) ? args.options.map((o) => String(o).trim()).filter(Boolean) : [];
+    options = [...new Set(options)].slice(0, 5);
+    if (options.length < 2) throw new Error('present_choices requires at least two distinct options');
+    const msg = { channel: ctx.channel, text: toSlackMrkdwn(question), blocks: choicesBlocks(question, options, ctx.key) };
+    if (ctx.threadTs) msg.thread_ts = ctx.threadTs;
+    const res = await slackApi('chat.postMessage', msg);
+    const store = loadChoices();
+    store[res.ts] = { key: ctx.key, channel: ctx.channel, threadRoot: ctx.threadRoot || null, question: question.slice(0, 300), postedAt: Date.now() };
+    for (const ts of Object.keys(store)) {
+      if (Date.now() - (store[ts].postedAt || 0) > 7 * 24 * 3600 * 1000) delete store[ts];
+    }
+    saveChoices(store);
+    return {
+      presented: true,
+      options,
+      note: 'The question and its options are now in front of the user as buttons. End your turn with one brief line (for example, that you are awaiting their choice) and nothing more — do not repeat the question or the options in prose. Their tap, or a typed answer, arrives as their next message.',
+    };
+  }
+
+  // A button click on a present_choices question. The click is the
+  // user's answer: the buttons are replaced by the verdict on the
+  // original message, and the choice is injected into the conversation
+  // as the user's next message, so the engine simply continues.
+  async function handleBlockAction(payload) {
+    const action = (payload.actions || [])[0];
+    if (!action || action.action_id !== 'agent_choice') return;
+    let enc = null;
+    try { enc = JSON.parse(action.value || ''); } catch { return; }
+    if (!enc || !enc.o) return;
+    const userId = payload.user && payload.user.id;
+    const channel = payload.channel && payload.channel.id;
+    const msgTs = payload.message && payload.message.ts;
+    if (!userId || userId === botUserId || !channel || !msgTs) return;
+    const store = loadChoices();
+    const rec = store[msgTs];
+    if (rec) { delete store[msgTs]; saveChoices(store); }
+    const key = (rec && rec.key) || enc.k;
+    if (!key) return;
+    const name = await userName(userId);
+    try {
+      const orig = (payload.message && payload.message.blocks) || [];
+      const blocks = orig.filter((b) => b.type !== 'actions');
+      blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '✓ *' + name + '* chose: *' + String(enc.o).replace(/\*/g, '') + '*' }] });
+      await slackApi('chat.update', { channel, ts: msgTs, text: (payload.message && payload.message.text) || 'Choice recorded', blocks });
+    } catch (e) {
+      log('choice update failed', e.message);
+    }
+    const isDm = channel.startsWith('D');
+    const evt = {
+      user: userId,
+      channel,
+      channel_type: isDm ? 'im' : 'channel',
+      thread_ts: (rec && rec.threadRoot) || undefined,
+      ts: msgTs,
+      text: String(enc.o),
+    };
+    log('choice received', key, JSON.stringify(enc.o));
+    handleMessage(evt, !isDm);
   }
 
   // Assistant thread status (assistant.threads.setStatus): Slack's
@@ -1356,7 +1580,16 @@ async function main() {
       }
       let toolResult;
       try {
-        toolResult = await executeTool(call, { userId: opts.userId, channel: opts.channel });
+        if (call.tool === 'present_choices') {
+          toolResult = await presentChoices(call.args, {
+            key,
+            channel: opts.channel,
+            threadTs: opts.replyThreadTs || null,
+            threadRoot: opts.threadRoot || null,
+          });
+        } else {
+          toolResult = await executeTool(call, { userId: opts.userId, channel: opts.channel });
+        }
       } catch (e) {
         toolResult = { error: e.message };
       }
@@ -1450,6 +1683,8 @@ async function main() {
       const out = await runToolLoop(key, result, {
         userId: null,
         channel: entry.channel,
+        replyThreadTs: entry.threadTs || null,
+        threadRoot: entry.statusThreadTs || entry.threadTs || null,
         knownSessions: entry.sessions || [],
         onSubAgents: (n) => setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', n),
         runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || '', key, 'heartbeat'),
@@ -1691,6 +1926,8 @@ async function main() {
         const loopOpts = {
           userId: evt.user,
           channel: evt.channel,
+          replyThreadTs,
+          threadRoot,
           runTurn,
           onProse: async (prose) => {
             await postText(evt.channel, replyThreadTs, prose);
@@ -1772,6 +2009,10 @@ async function main() {
             if (data.envelope_id) {
               try { ws.send(JSON.stringify({ envelope_id: data.envelope_id })); } catch {}
             }
+            if (data.type === 'block_actions' && data.payload) {
+              handleBlockAction(data.payload).catch((e) => log('block action failed', e.message));
+              return;
+            }
             const evt = data.payload && data.payload.event;
             if (!evt) return;
             if (evt.type === 'app_mention') handleMessage(evt, true);
@@ -1824,6 +2065,20 @@ if (process.argv.includes('--detect')) {
     assert(parseToolCall('Just a normal answer.') === null, 'plain prose is not a call');
     assert(!sanitizeForUser('AGENT_TOOL_CALL {"tool":"tmux_create","args":').includes('"tool"'), 'sanitizer drops a dangling directive');
     assert(!sanitizeForUser('Answer {"tool":"tmux_list","args":{}} done').includes('"tool"'), 'sanitizer strips an embedded directive');
+    assert(toSlackMrkdwn('**bold** and __strong__') === '*bold* and *strong*', 'mrkdwn: bold converts');
+    assert(toSlackMrkdwn('## Heading') === '*Heading*', 'mrkdwn: heading becomes a bold line');
+    assert(toSlackMrkdwn('see [the docs](https://example.com/x)') === 'see <https://example.com/x|the docs>', 'mrkdwn: link converts');
+    assert(toSlackMrkdwn('run `**not bold**` now') === 'run `**not bold**` now', 'mrkdwn: inline code untouched');
+    assert(toSlackMrkdwn('```\n**code**\n```') === '```\n**code**\n```', 'mrkdwn: fenced code untouched');
+    assert(toSlackMrkdwn('~~gone~~') === '~gone~', 'mrkdwn: strikethrough converts');
+    assert(hasMarkdownTable('| a | b |\n| --- | --- |\n| 1 | 2 |'), 'mrkdwn: table detected');
+    assert(!hasMarkdownTable('just | a pipe in prose'), 'mrkdwn: a lone pipe is not a table');
+    assert(!sanitizeForUser('| a | b |\n| --- | --- |\n| 1 | 2 |').includes('---'), 'mrkdwn: table flattened for plain text');
+    assert(sanitizeForUser(sanitizeForUser('**twice** [x](https://e.dev)')) === '*twice* <https://e.dev|x>', 'mrkdwn: conversion is idempotent');
+    assert(toSlackMrkdwn('- [ ] ship it').startsWith('☐'), 'mrkdwn: task list converts');
+    const cb = choicesBlocks('Proceed?', ['Yes', 'No'], 'dm:C1');
+    assert(cb.length === 2 && cb[1].elements.length === 2 && JSON.parse(cb[1].elements[0].value).o === 'Yes', 'choices: blocks encode the options');
+    log('selftest: formatting checks passed');
     assert(isPostableAck('On it — checking both sessions now.'), 'clean one-sentence ack posts');
     assert(isPostableAck('Acknowledged. I will attend to it.'), 'two-sentence ack posts');
     assert(!isPostableAck('Let me check both sessions and see where '), 'dangling fragment is withheld');

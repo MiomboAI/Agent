@@ -80,6 +80,15 @@ website:
    never put them in any committed file, issue, or log — they go only
    into `.env` (Phase 5).
 
+*Upgrading an app created from an older manifest:* two settings
+arrived with the rich-message support and are worth the one-time
+click — under **Interactivity & Shortcuts**, turn Interactivity on
+(present_choices buttons report their clicks over Socket Mode; no
+request URL is needed), and under **OAuth & Permissions** add the
+`files:write` scope and reinstall (long replies can then arrive as
+files). Neither blocks the upgrade: without them, typed answers
+still answer a choices question and long replies post as chunks.
+
 ## Phase 5 — Write the configuration and verify
 
 Preferred: run the built-in setup, which asks the same questions and

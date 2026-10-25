@@ -222,6 +222,22 @@ themselves, so child work survives service restarts.
     setup as complete only when a cold session can name a skill it
     can see — the same presence-is-not-proof rule as the model
     lesson above, applied to skills.
+12. **Slack is not markdown — render at the boundary.** Agents emit
+    GitHub markdown; Slack renders mrkdwn and shows the markdown
+    literally, asterisks, hashes, pipes and all. Telling the model
+    to write differently is not a fix (it drifts back within a
+    conversation); the outbound path converts deterministically —
+    markdown to mrkdwn in `sanitizeForUser`, code spans untouched,
+    tables flattened for plain text and escalated to a native
+    markdown block when they fit one message. Structure gets blocks,
+    not dialect tricks: a genuine decision is a `present_choices`
+    tool call rendered as buttons whose click returns as the user's
+    next message, and a reply long enough to bury a thread travels
+    as a file with its opening as the summary. Both rich paths
+    degrade gracefully — an app without Interactivity enabled never
+    reports clicks (typed answers still work) and one without the
+    files scope falls back to chunked text — because capabilities
+    configured at app creation cannot be assumed of every install.
 
 ## Deployment
 

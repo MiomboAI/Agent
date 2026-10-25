@@ -54,7 +54,16 @@ assumes no human ever reads it, though curious humans are welcome to.
 - Tools: `tmux_create`, `tmux_send`, `tmux_read`, `tmux_list`,
   `tmux_kill` — only ever against the agent's own sessions — plus
   `config_get` / `config_set`, how the agent reads and changes its own
-  configuration when you ask it to in conversation.
+  configuration when you ask it to in conversation, and
+  `present_choices`, which puts a genuine decision to you as buttons.
+- Slack rendering: replies are converted from the markdown models
+  write to the mrkdwn Slack renders, in code, on every post — bold,
+  headings, links, strikethrough, task lists, with code spans left
+  literal. A reply carrying a table is posted as a native markdown
+  block; a very long reply arrives as an attached file with its
+  opening as the message; a decision offered through
+  `present_choices` is answered by tapping a button (or typing the
+  answer — both count the same).
 - Skills: the agent and its sub agents use the machine's shared
   skills directory (`~/.agents/skills`). Setup wires the chosen
   engine's discovery to it explicitly and proves the wiring with a
