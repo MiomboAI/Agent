@@ -55,6 +55,11 @@ assumes no human ever reads it, though curious humans are welcome to.
   `tmux_kill` — only ever against the agent's own sessions — plus
   `config_get` / `config_set`, how the agent reads and changes its own
   configuration when you ask it to in conversation.
+- Skills: the agent and its sub agents use the machine's shared
+  skills directory (`~/.agents/skills`). Setup wires the chosen
+  engine's discovery to it explicitly and proves the wiring with a
+  cold-session probe — an agent that cannot name a skill it can see
+  is not set up, whatever files the disk holds.
 - Long work: an immediate acknowledgment in the agent's own words, then
   supervision on a heartbeat: a deterministic check compares each sub
   agent's screen and wakes the agent only when something changed, a

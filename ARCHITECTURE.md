@@ -211,6 +211,17 @@ themselves, so child work survives service restarts.
     what actually served a turn, the adapter reports it and the
     service logs it — configuration you cannot verify is a hope, not
     a setting.
+11. **Skills on the machine are not skills the agent has.** The
+    fleet's skills sat in the shared directory on the same host the
+    whole time, and the agent still did not know what one of them
+    was: its engine's auto-discovery never reached that directory,
+    its workspace held no skills folder, and nothing in its setup
+    pointed anywhere. Presence plus a plausible discovery mechanism
+    added up to zero discovered skills. The standard therefore wires
+    discovery explicitly per engine (INSTALL.md Phase 5) and counts
+    setup as complete only when a cold session can name a skill it
+    can see — the same presence-is-not-proof rule as the model
+    lesson above, applied to skills.
 
 ## Deployment
 

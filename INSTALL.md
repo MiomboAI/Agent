@@ -97,6 +97,30 @@ Or write the files yourself: `.env` with `SLACK_BOT_TOKEN`,
 when a CLI is not on PATH); `identity.md` from the user's brief. See
 `.env.example` for the full key list.
 
+Then wire the skills. The machine's skills live in one shared
+directory — `~/.agents/skills`, one folder per skill — and an engine
+finds them only if its own discovery is pointed there explicitly.
+Files on disk are not discovery; never rely on an engine's
+auto-discovery happening to reach them. Per engine:
+
+- **Kimi Code:** set `extra_skill_dirs = ["<home>/.agents/skills"]`
+  in `~/.kimi-code/config.toml` (and in `~/.kimi/config.toml` when
+  that legacy file exists). The config is read at every launch, so
+  the front end and the sub agents both inherit it.
+- **agy (Antigravity CLI):** link its user skills directory to the
+  shared one: `ln -s ~/.agents/skills ~/.gemini/antigravity-cli/skills`
+  (create the link only if that path does not already exist).
+- **Claude Code:** link the shared skills into `~/.claude/skills`
+  (the directory itself, or each skill folder).
+- **Codex:** reads `~/.agents/skills` natively — no wiring, but the
+  probe below is still required.
+- **Pi:** point its skill configuration at `~/.agents/skills` (see
+  `~/.pi/agent/settings.json` / its skills docs).
+
+Never copy skill files into the agent's workspace: the shared
+directory is the single source, so a skill updated once is updated
+for every agent on the machine.
+
 Then verify:
 
 ```sh
@@ -108,6 +132,14 @@ fails, read the error before changing anything: a quota/429 error
 means the subscription window is exhausted (wait for its reset — do
 not switch engines to dodge it without the user's word); `spawn …
 ENOENT` means the binary is not on PATH (set `<ENGINE>_BIN`).
+
+Finally, prove the skills wiring with a cold session through the
+chosen engine, from the agent's working directory — ask it to list
+the skills it can see, and to quote the description of one by name
+(pick a skill you know is in the shared directory). Setup is not
+complete until that probe passes: an agent that cannot name a skill
+it can see does not have skills, whatever the disk says. A quota
+error defers the probe to the window's reset — it does not waive it.
 
 ## Phase 6 — Install the service and say hello
 
@@ -139,3 +171,7 @@ ENOENT` means the binary is not on PATH (set `<ENGINE>_BIN`).
 - **Configuration changes later** — nobody edits `.env` by hand. The
   user tells the agent ("use the stronger model for your sub agents")
   and the agent applies it itself.
+- **The agent doesn't know a skill that exists on the machine** —
+  its discovery was never wired, or the wiring rotted. Files on disk
+  are not discovery. Redo the Phase 5 wiring for its engine and
+  re-run the cold-session probe until the agent can name the skill.
