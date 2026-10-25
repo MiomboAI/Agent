@@ -114,8 +114,15 @@ auto-discovery happening to reach them. Per engine:
   (the directory itself, or each skill folder).
 - **Codex:** reads `~/.agents/skills` natively — no wiring, but the
   probe below is still required.
-- **Pi:** point its skill configuration at `~/.agents/skills` (see
-  `~/.pi/agent/settings.json` / its skills docs).
+- **Pi:** current Pi (≥ 1.4) discovers `~/.agents/skills` natively
+  and merges `~/.pi/agent/skills` (per-skill symlinks into the
+  shared directory work there). No wiring on a current Pi — but
+  the probe below is still required, and on a Pi that does not see
+  the shared directory, populate `~/.pi/agent/skills` with symlinks
+  to it. Note the engine an instance actually runs is its service
+  configuration, not its name or its history: an agent born on one
+  engine may have been switched to another since — check the
+  configuration before wiring (or blaming) the wrong engine.
 
 Never copy skill files into the agent's workspace: the shared
 directory is the single source, so a skill updated once is updated
