@@ -99,6 +99,29 @@ const TURN_SOFT_LIMIT_MS = 150000; // with live sessions, wrap up + hand to the 
 const TOOL_RESULT_CAP = 14000;
 const HEARTBEAT_MS = 5 * 60 * 1000;
 const HEARTBEAT_TICK_MS = 60000;
+// Idle escalation: an unchanged session set NEVER earns a recurring
+// model turn. After a long unchanged stretch the service spends ONE
+// escalation turn (a child can be hung with a static screen), then
+// backs off exponentially — 2h, 4h, 8h — and after the third
+// escalation it stays silent until something actually changes: a
+// pane edit, a session ending, a new session, or a user turn (each
+// resets the idle clock and the escalation count).
+const IDLE_ESCALATION_BASE_MS = 2 * 60 * 60 * 1000;
+const IDLE_ESCALATION_MAX = 3;
+function idleEscalationDelayMs(escalations) {
+  const n = escalations || 0;
+  if (n >= IDLE_ESCALATION_MAX) return Infinity;
+  return IDLE_ESCALATION_BASE_MS * Math.pow(2, n);
+}
+// The heartbeat tick's decision for one registry entry, pure and
+// unit-tested in --selftest. hashesMatch is only meaningful when
+// sameSet is true; callers pass false otherwise.
+function heartbeatDecision(entry, sameSet, hashesMatch, now) {
+  if (!entry || !sameSet) return 'turn'; // a session ended, or the set changed
+  if (!hashesMatch) return 'turn'; // a pane changed, or no hashes yet (first cycle / legacy entry)
+  if (!entry.idleSince) return 'skip'; // first unchanged observation stamps the idle clock
+  return now - entry.idleSince >= idleEscalationDelayMs(entry.idleEscalations) ? 'escalate' : 'skip';
+}
 
 /* Operating rules: how the agent works, independent of who it is. The
  * identity (who it is, its voice, its context) is bootstrapped from
@@ -125,7 +148,7 @@ const OPERATING_RULES = [
   'Never combine a tool call with your answer to the user in a single reply, and never place prose after a tool call. The one brief acknowledgment sentence before the marker line is the only prose that may accompany a tool call; everything else you have to say belongs in a reply of its own.',
   'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When it completes, report the outcome to the user in full and in your own words — the findings themselves, conversationally, never a status line, and never any mention of the session or the machinery behind it. Kill the session if it is no longer needed, silently.',
   'Sessions keep the engine and model they were created with, for their whole lives. Changing your configuration — yours or your sub agents\' — never changes a session already running; it only affects sessions created afterwards, and tmux_list shows the engine each session was created on. So keep two limits distinct in your mind and in your reports: your own engine\'s usage limit, and a session\'s engine\'s usage limit. If a session is stuck on a usage limit, that is the session\'s situation, never yours — say so plainly ("that work is waiting on the other engine\'s limit"), and do not keep re-trying the session hoping it clears. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.',
-  'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again every five minutes while it runs, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and collect finished results. Reply with a message for the user only when there is real progress, a finished result, or a question they must answer; if the work is simply still in progress with nothing new worth their attention, reply with exactly NO_UPDATE and nothing else.',
+  'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again while it runs when there is something to attend to, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and collect finished results. Reply with a message for the user only when there is real progress, a finished result, or a question they must answer; if the work is simply still in progress with nothing new worth their attention, reply with exactly NO_UPDATE and nothing else.',
   'Use sessions for substantial directed work — research, multi-step tasks, anything that benefits from a dedicated interactive agent working in parallel. Answer simple questions directly, without sessions.',
   '',
   'YOUR CONFIGURATION — you run on one of the agent CLIs installed on this host (your engine), with two points of configuration: the front end — the model you converse with, which also serves your heartbeat turns — and the sub agents, the model your tmux sessions run. When someone asks you to change how you run ("use GLM for your sub agents", "switch your front end to the stronger model"), use config_get to see the options this machine actually has, then config_set to make the change, and confirm to them in plain words what changed — never mention tool names, files, or settings keys; to them it is simply done. Only change configuration when a user asks you to. If they ask for an engine or model this machine does not have, say so plainly and offer what is available instead of pretending.',
@@ -1508,9 +1531,14 @@ async function main() {
   // a full engine turn to learn that burns the subscription for a
   // NO_UPDATE. The service therefore hashes each supervised session's
   // visible screen (footer excluded: it holds clocks and counters) and
-  // skips the model turn while nothing has changed, with a forced model
-  // check every third cycle as the backstop. A session ending always
-  // runs the turn: finished work must be collected and reported.
+  // skips the model turn while nothing has changed. There is no
+  // recurring forced check: an unchanged pane earns silence, not a
+  // periodic turn. The only idle exception is a single escalation turn
+  // after a long unchanged stretch (see idleEscalationDelayMs), with
+  // exponential backoff and a hard cap — a child hung with a static
+  // screen gets looked at, a merely quiet one is left alone. A session
+  // ending always runs the turn: finished work must be collected and
+  // reported.
   async function paneHash(name) {
     try {
       const out = await tmux(['capture-pane', '-t', name, '-p']);
@@ -1607,7 +1635,7 @@ async function main() {
       }
       const followup = '[Tool result: ' + call.tool + ']\n' + JSON.stringify(toolResult).slice(0, TOOL_RESULT_CAP) +
         (wrapUp
-          ? '\nYou have been working on this for several minutes and the user has had no word from you. End this turn NOW with a brief message to the user, in your own words, that the work is under way and what you are attending to. Do not call a tool this turn. You will be prompted again in five minutes to check progress, steer, and report.'
+          ? '\nYou have been working on this for several minutes and the user has had no word from you. End this turn NOW with a brief message to the user, in your own words, that the work is under way and what you are attending to. Do not call a tool this turn. You will be prompted again when there is progress to check, steer, or report.'
           : '\nIf another tmux action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user.') +
         pendingNote;
       pendingNote = '';
@@ -1642,13 +1670,17 @@ async function main() {
       lastCheck: Date.now(),
       paneHashes: await paneHashesFor(live),
       skips: 0,
+      // A real turn just looked at these sessions: the idle clock and
+      // the escalation count both restart from here.
+      idleSince: Date.now(),
+      idleEscalations: 0,
     };
     saveSupervision(reg);
     log('supervision registered', key, live.join(','));
     return live;
   }
 
-  async function heartbeatTurn(key, entry) {
+  async function heartbeatTurn(key, entry, opts = {}) {
     const live = await liveAmong(entry.sessions);
     const existing = state[key];
     // Annotate each session with the engine it was BORN with (from the
@@ -1667,12 +1699,15 @@ async function main() {
     const foreignNote = foreign.length
       ? '\nNote: ' + foreign.map(describe).join(', ') + ' — sessions keep the engine they were created with; your current sub-agent engine is ' + CONFIG.subagentEngine + '. If one of those sessions is stuck on a usage limit, that is its own engine\'s limit, not yours: do not keep re-trying it. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.'
       : '';
-    const hb = '[Heartbeat]\nSessions still running for this task: ' + listText + '.' + foreignNote + '\n' +
+    const idleNote = opts.idleEscalation
+      ? '\nNote: these sessions have been unchanged for a long stretch, and this check is a rare idle escalation, not a sign of new activity. Look carefully for a session that is hung, waiting on something, or finished without being collected.'
+      : '';
+    const hb = '[Heartbeat]\nSessions still running for this task: ' + listText + '.' + foreignNote + idleNote + '\n' +
       'Check on the work now: read each running session, steer any that are stuck or asking something (a numbered permission menu takes Enter alone), and collect any finished results. ' +
       'If there is meaningful progress, a completed result, or a question the user must answer, reply with that message for the user, in your own words and with no mention of the machinery. ' +
       'If the work is simply still in progress with nothing new worth reporting, reply with exactly NO_UPDATE and nothing else.';
     const prompt = existing ? hb : getPersona() + '\n\n' + hb;
-    log('heartbeat turn', key, 'live=' + live.length);
+    log('heartbeat turn', key, 'live=' + live.length, opts.idleEscalation ? 'idle-escalation' : '');
     if (live.length) setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working');
     try {
       let result = await runTurnWithFallback(prompt, existing || null, entry.taskSummary || '', key, 'heartbeat');
@@ -1705,7 +1740,19 @@ async function main() {
       const current = reg[key] || entry;
       const stillLive = await liveAmong([...(current.sessions || []), ...out.createdSessions]);
       if (stillLive.length) {
-        reg[key] = { ...current, sessions: stillLive, lastCheck: Date.now(), paneHashes: await paneHashesFor(stillLive), skips: 0 };
+        reg[key] = {
+          ...current,
+          sessions: stillLive,
+          lastCheck: Date.now(),
+          paneHashes: await paneHashesFor(stillLive),
+          skips: 0,
+          // This turn re-stamps the idle clock. An ordinary turn (pane
+          // change, session end, new session) also resets the
+          // escalation count; an idle-escalation turn consumes one
+          // escalation, so the next one waits twice as long.
+          idleSince: Date.now(),
+          idleEscalations: opts.idleEscalation ? (current.idleEscalations || 0) + 1 : 0,
+        };
         saveSupervision(reg);
         setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', stillLive.length);
       } else if (reg[key]) {
@@ -1722,14 +1769,14 @@ async function main() {
         // pane hashes anyway, so the deterministic check can skip
         // subsequent cycles silently instead of spending an attempt
         // against a dead quota every five minutes. When the pane
-        // changes - or the every-third-cycle forced check arrives
-        // after the window resets - a turn runs again and real
-        // supervision resumes.
+        // changes, or a session ends, a turn runs again and real
+        // supervision resumes; the idle clock restarts here too, so
+        // a dead quota is not retried on the escalation schedule.
         try {
           const reg = loadSupervision();
           const cur = reg[key];
           if (cur && (cur.sessions || []).length) {
-            reg[key] = { ...cur, paneHashes: await paneHashesFor(cur.sessions), lastCheck: Date.now() };
+            reg[key] = { ...cur, paneHashes: await paneHashesFor(cur.sessions), lastCheck: Date.now(), idleSince: Date.now() };
             saveSupervision(reg);
             log('heartbeat hashes seeded despite quota (deterministic skips engaged)', key);
           }
@@ -1754,19 +1801,26 @@ async function main() {
           const liveNow = await liveAmong(entry.sessions || []);
           const sameSet = liveNow.length === (entry.sessions || []).length &&
             liveNow.every((s) => (entry.sessions || []).includes(s));
-          if (sameSet && liveNow.length && entry.paneHashes && (entry.skips || 0) < 2) {
+          // Hashes are only meaningful for an unchanged, live set.
+          let hashesMatch = false;
+          if (sameSet && liveNow.length && entry.paneHashes) {
             const nowHashes = await paneHashesFor(liveNow);
-            if (liveNow.every((s) => nowHashes[s] && entry.paneHashes[s] === nowHashes[s])) {
-              const reg2 = loadSupervision();
-              if (reg2[key]) {
-                reg2[key] = { ...reg2[key], skips: (reg2[key].skips || 0) + 1, lastCheck: Date.now() };
-                saveSupervision(reg2);
-              }
-              log('heartbeat skipped (no change)', key);
-              return;
-            }
+            hashesMatch = liveNow.every((s) => nowHashes[s] && entry.paneHashes[s] === nowHashes[s]);
           }
-          await heartbeatTurn(key, entry);
+          const decision = heartbeatDecision(entry, sameSet, hashesMatch, Date.now());
+          if (decision === 'skip') {
+            const reg2 = loadSupervision();
+            if (reg2[key]) {
+              // Stamp the idle clock on the first unchanged observation
+              // (a legacy entry, or one seeded without it); after that
+              // it advances only on a real turn.
+              reg2[key] = { ...reg2[key], skips: (reg2[key].skips || 0) + 1, lastCheck: Date.now(), idleSince: reg2[key].idleSince || Date.now() };
+              saveSupervision(reg2);
+            }
+            log('heartbeat skipped (no change)', key);
+            return;
+          }
+          await heartbeatTurn(key, entry, decision === 'escalate' ? { idleEscalation: true } : {});
         });
       }
     }, HEARTBEAT_TICK_MS);
@@ -2085,6 +2139,19 @@ if (process.argv.includes('--detect')) {
     assert(!isPostableAck('Draft: first list the sessions, then read each one and compare against the findings file before summarizing.'), 'drafting preamble is withheld');
     assert(!isPostableAck('Checking now.\nFirst the sessions, then the files.'), 'multi-line preamble is withheld');
     log('selftest: parser checks passed');
+    // Heartbeat decision: no recurring forced turn for unchanged panes.
+    const H = 60 * 60 * 1000;
+    const t0 = 1000000000000;
+    const idleEntry = { idleSince: t0, idleEscalations: 0 };
+    assert(heartbeatDecision(idleEntry, false, false, t0) === 'turn', 'heartbeat: a changed session set runs a turn');
+    assert(heartbeatDecision(idleEntry, true, false, t0) === 'turn', 'heartbeat: a changed pane runs a turn');
+    assert(heartbeatDecision({}, true, true, t0) === 'skip', 'heartbeat: first unchanged observation skips and stamps the clock');
+    assert(heartbeatDecision(idleEntry, true, true, t0 + 5 * 60 * 1000) === 'skip', 'heartbeat: unchanged panes skip — no every-third-cycle forced turn');
+    assert(heartbeatDecision(idleEntry, true, true, t0 + 100 * H) === 'escalate', 'heartbeat: a long unchanged stretch earns one escalation turn');
+    assert(idleEscalationDelayMs(0) === 2 * H && idleEscalationDelayMs(1) === 4 * H && idleEscalationDelayMs(2) === 8 * H, 'heartbeat: escalation backoff doubles 2h, 4h, 8h');
+    assert(idleEscalationDelayMs(3) === Infinity, 'heartbeat: after the third escalation, silence until something changes');
+    assert(heartbeatDecision({ idleSince: t0, idleEscalations: 3 }, true, true, t0 + 10000 * H) === 'skip', 'heartbeat: a capped-out idle entry never earns another turn');
+    log('selftest: heartbeat decision checks passed');
     // Preflight: tmux present, identity present (warning is enough).
     const tmuxVersion = await new Promise((resolve, reject) => {
       execFile('tmux', ['-V'], (err, stdout) => (err ? reject(new Error('tmux not found on PATH')) : resolve(String(stdout).trim())));

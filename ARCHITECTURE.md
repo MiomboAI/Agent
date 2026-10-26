@@ -128,12 +128,26 @@ Timing rules that keep users out of the dark:
 - **Soft limit (~150 s).** A turn that runs long with live sessions is
   told to wrap up with a brief user message. Supervision continues via
   the heartbeat; the user is never held hostage by a silent loop.
-- **Heartbeat (5 min).** For each registered thread, the service wakes
-  the agent's conversation with a `[Heartbeat]` prompt: read your
-  sessions, steer any that are stuck, collect results. It replies with a
-  user update only when there is real progress, a result, or a question;
-  otherwise it replies `NO_UPDATE`, which the service suppresses. When no
-  sessions remain alive, the thread is deregistered.
+- **Heartbeat (5 min, deterministic first).** Every 5 minutes the
+  service hashes each registered session's pane (visible screen, footer
+  excluded) and compares it with the hash from the last model check. A
+  model turn runs only when something actually warrants one: a pane
+  changed, a session ended or the set changed, or the first cycle after
+  registration. When a turn runs, the agent's conversation is woken with
+  a `[Heartbeat]` prompt: read your sessions, steer any that are stuck,
+  collect results. It replies with a user update only when there is real
+  progress, a result, or a question; otherwise it replies `NO_UPDATE`,
+  which the service suppresses. When no sessions remain alive, the
+  thread is deregistered.
+- **No recurring forced check.** An unchanged pane earns silence, not a
+  periodic model turn — a forced every-third-cycle check once burned a
+  full day of turns re-reading a finished session nobody killed. The one
+  idle exception: after 2 hours unchanged, a single escalation turn
+  looks for a child hung with a static screen; further escalations back
+  off exponentially (4h, 8h), and after the third the service stays
+  silent until something changes. Any real activity — a pane change, a
+  session ending, a new session, a user turn — resets the idle clock
+  and the escalation count.
 
 ## State
 
@@ -142,7 +156,8 @@ All state is small JSON files under `state/` — no database:
 - `conversations.json` — thread key → engine conversation ID.
 - `tmux-sessions.json` — session metadata (creator, channel, brief).
 - `supervision.json` — heartbeat registry (thread, posting target,
-  sessions, task summary, last check).
+  sessions, task summary, last check, pane hashes, idle clock and
+  escalation count).
 - `user-names.json` — optional display-name overrides, for accounts
   Slack's `users.info` cannot resolve (resolved names are also cached
   in memory for the life of the process).

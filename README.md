@@ -72,8 +72,10 @@ assumes no human ever reads it, though curious humans are welcome to.
 - Long work: an immediate acknowledgment in the agent's own words, then
   supervision on a heartbeat: a deterministic check compares each sub
   agent's screen and wakes the agent only when something changed, a
-  sub agent finished, or a periodic backstop trips — the agent never
-  spends model calls discovering that nothing happened.
+  sub agent finished, or a rare long-idle escalation trips (one look
+  after 2 hours unchanged, backing off 4h, 8h, then silence until
+  something changes) — the agent never spends model calls discovering
+  that nothing happened.
 - While it works, the thread shows a live status indicator
   ("is thinking..." rotating through contextual loading messages, then
   "is working on it...") via Slack's assistant thread status API —
