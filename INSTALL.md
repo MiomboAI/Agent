@@ -24,7 +24,7 @@ conversation.
 - A Linux host the user controls, with a way to keep a process alive
   (systemd is the documented route).
 - Node 24+ and `tmux` on PATH.
-- This repository, cloned: `git clone https://github.com/derekblair/tmux-supervisor`
+- This repository, cloned: `git clone https://github.com/MiomboAI/tmux-supervisor`
 
 ## Phase 2 — Detect the engines
 
