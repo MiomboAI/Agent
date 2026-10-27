@@ -242,9 +242,18 @@ themselves, so child work survives service restarts.
     literally, asterisks, hashes, pipes and all. Telling the model
     to write differently is not a fix (it drifts back within a
     conversation); the outbound path converts deterministically —
-    markdown to mrkdwn in `sanitizeForUser`, code spans untouched,
-    tables flattened for plain text and escalated to a native
-    markdown block when they fit one message. Structure gets blocks,
+    markdown to mrkdwn at the posting boundary (`postText`), code
+    spans untouched, tables flattened for plain text and escalated
+    to a native markdown block when they fit one message. The
+    conversion must live at that one boundary and nowhere upstream:
+    the first production tap test (2026-10-26) found every table
+    arriving as flattened em-dash lines because the reply paths
+    pre-converted through the same converter before `postText`'s
+    table check could see the raw pipes — the escalation was dead
+    code behind its own fallback, and only a human tapping through
+    caught it. Callers hand `postText` the reply with tool markup
+    stripped and markdown intact; Slack itself then normalizes a
+    table-bearing markdown block into native table blocks. Structure gets blocks,
     not dialect tricks: a genuine decision is a `present_choices`
     tool call rendered as buttons whose click returns as the user's
     next message, and a reply long enough to bury a thread travels

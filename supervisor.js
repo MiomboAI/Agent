@@ -1225,6 +1225,10 @@ function stripToolMarkup(text) {
 // stripped, then GitHub markdown converted to the mrkdwn Slack renders.
 // Conversion is idempotent (posts are sometimes sanitized twice — once
 // by the caller, once by the posting path), so a second pass is a no-op.
+// The full conversion (strip + mrkdwn) as one unit, kept for tests
+// and any non-postText sink. Do NOT run outbound replies through it
+// before postText: postText is the rendering boundary and needs the
+// raw markdown (see the caller notes in the message/heartbeat paths).
 function sanitizeForUser(text) {
   return toSlackMrkdwn(stripToolMarkup(text));
 }
@@ -1339,6 +1343,11 @@ async function main() {
     }
   }
 
+  // The rendering boundary. Callers pass the reply with its markdown
+  // INTACT (tool markup may be pre-stripped; stripping here too is
+  // harmless). All conversion decisions — mrkdwn for plain text,
+  // markdown-block escalation for tables, file attach for walls of
+  // text — happen here and nowhere upstream.
   async function postText(channel, threadTs, text) {
     const stripped = stripToolMarkup(text);
     const clean = toSlackMrkdwn(stripped);
@@ -1725,8 +1734,10 @@ async function main() {
         runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || '', key, 'heartbeat'),
       });
       result = out.result;
-      let reply = sanitizeForUser(String(result.response || '').trim());
-      const extras = (out.userProse || []).map(sanitizeForUser).filter(Boolean);
+      // Same boundary rule as the message path: strip tool markup
+      // only; postText converts and escalates tables.
+      let reply = stripToolMarkup(String(result.response || '').trim());
+      const extras = (out.userProse || []).map((t) => stripToolMarkup(t).trim()).filter(Boolean);
       if (reply === 'NO_UPDATE' && extras.length) reply = extras.join('\n\n');
       else if (reply && reply !== 'NO_UPDATE' && extras.length) reply = extras.join('\n\n') + '\n\n' + reply;
       if (reply && reply !== 'NO_UPDATE') {
@@ -2013,9 +2024,15 @@ async function main() {
           out.createdSessions, body);
         const supervised = liveSupervised.length > 0;
         const rawReply = String(result.response || '').trim();
-        let reply = sanitizeForUser(rawReply);
-        if (!reply) reply = rawReply ? 'Acknowledged. I will attend to it.' : '(no response)';
-        else if (reply !== rawReply) log('sanitized reply before posting', key);
+        // postText is the rendering boundary: it must see the reply's
+        // markdown intact (its table check reads the raw pipes), so
+        // callers strip tool markup ONLY — never pre-convert. Running
+        // sanitizeForUser here flattened every table before the check
+        // and silently disabled the markdown-block escalation
+        // (production, 2026-10-26: replies arrived as em-dash lines).
+        let reply = stripToolMarkup(rawReply);
+        if (!reply.trim()) reply = rawReply ? 'Acknowledged. I will attend to it.' : '(no response)';
+        else if (reply !== rawReply) log('tool markup stripped before posting', key);
         await postText(evt.channel, replyThreadTs, reply);
         log('replied', key);
         if (supervised) setThreadStatus(key, evt.channel, threadRoot, 'working', liveSupervised.length);
@@ -2128,6 +2145,12 @@ if (process.argv.includes('--detect')) {
     assert(hasMarkdownTable('| a | b |\n| --- | --- |\n| 1 | 2 |'), 'mrkdwn: table detected');
     assert(!hasMarkdownTable('just | a pipe in prose'), 'mrkdwn: a lone pipe is not a table');
     assert(!sanitizeForUser('| a | b |\n| --- | --- |\n| 1 | 2 |').includes('---'), 'mrkdwn: table flattened for plain text');
+    // The boundary contract: what callers hand postText (tool markup
+    // stripped, markdown intact) must still read as a table, or the
+    // markdown-block escalation can never fire — the 2026-10-26 bug,
+    // where pre-converting replies flattened tables upstream of it.
+    assert(hasMarkdownTable(stripToolMarkup('Results:\n\n| a | b |\n| --- | --- |\n| 1 | 2 |')), 'boundary: table survives tool-markup stripping');
+    assert(hasMarkdownTable(stripToolMarkup('AGENT_TOOL_CALL {"tool":"tmux_list","args":{}}\n| a | b |\n| --- | --- |\n| 1 | 2 |')), 'boundary: strip removes directives, keeps the table');
     assert(sanitizeForUser(sanitizeForUser('**twice** [x](https://e.dev)')) === '*twice* <https://e.dev|x>', 'mrkdwn: conversion is idempotent');
     assert(toSlackMrkdwn('- [ ] ship it').startsWith('☐'), 'mrkdwn: task list converts');
     const cb = choicesBlocks('Proceed?', ['Yes', 'No'], 'dm:C1');
