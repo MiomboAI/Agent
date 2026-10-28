@@ -1,4 +1,4 @@
-# tmux-supervisor
+# Agent
 
 A personal agent that lives in your Slack: it answers questions
 directly, and for real work it briefs its own sub agents — full
@@ -13,7 +13,7 @@ its parts run on — is configuration you change by talking to it.
 Copy paste this prompt to your agent:
 
 ```
-Set up the tmux-supervisor agent from https://github.com/MiomboAI/tmux-supervisor on this machine, following its INSTALL.md as your playbook. Clone the repo, then detect which supported engine CLIs are installed and signed in here (agy, Kimi Code, Pi). If none are usable, stop and explain my options for installing one instead of improvising. Ask me — conversationally, one decision at a time — which engine to run, which model to use for each role (conversation, sub agents, heartbeat; recommend sensible defaults from what is installed), and who the agent should be (its name and character). Then write the configuration and identity file, install and start the service, walk me through the Slack app creation steps at the moment I need to click, and finish by running the verification selftest and having the agent introduce itself in Slack. Do not ask me to edit files or run commands myself — you do everything except answer your own questions and click Slack's pages for me.
+Set up Agent from https://github.com/MiomboAI/Agent on this machine, following its INSTALL.md as your playbook. Clone the repo, then detect which supported engine CLIs are installed and signed in here (agy, Kimi Code, Pi). If none are usable, stop and explain my options for installing one instead of improvising. Ask me — conversationally, one decision at a time — which engine to run, which model to use for each role (conversation, sub agents, heartbeat; recommend sensible defaults from what is installed), and who the agent should be (its name and character). Then write the configuration and identity file, install and start the service, walk me through the Slack app creation steps at the moment I need to click, and finish by running the verification selftest and having the agent introduce itself in Slack. Do not ask me to edit files or run commands myself — you do everything except answer your own questions and click Slack's pages for me.
 ```
 
 That's the whole procedure from the human side: give the prompt to an
@@ -27,7 +27,7 @@ assumes no human ever reads it, though curious humans are welcome to.
 
 - `supervisor.js` — the entire service. Node 24, zero npm dependencies
   (global `fetch` + `WebSocket` only).
-- `tmux-supervisor.service` — systemd unit.
+- `agent.service` — systemd unit.
 - `identity.example.md` — a complete example identity; your agent
   copies it to `identity.md` and makes it your agent's own during
   setup.

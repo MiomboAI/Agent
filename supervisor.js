@@ -23,7 +23,7 @@ const { execFile, spawn } = require('child_process');
 const crypto = require('crypto');
 
 if (typeof fetch !== 'function' || typeof WebSocket !== 'function') {
-  console.error('tmux-supervisor requires Node 24 or newer (global fetch and WebSocket). Current: ' + process.version);
+  console.error('Agent requires Node 24 or newer (global fetch and WebSocket). Current: ' + process.version);
   process.exit(1);
 }
 
@@ -667,7 +667,7 @@ async function runSetupCli() {
     else if (inputClosed) r('');
     else lineWaiters.push((l) => r(String(l || '').trim()));
   });
-  console.log('tmux-supervisor setup\n');
+  console.log('Agent setup\n');
   const detected = await detectEngines();
   const usable = detected.filter((d) => d.installed);
   if (!usable.length) {

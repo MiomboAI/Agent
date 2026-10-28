@@ -1,4 +1,4 @@
-# Installing tmux-supervisor — a playbook for the installing agent
+# Installing Agent — a playbook for the installing agent
 
 **You are the agent performing this installation for your user.** The
 human should never have to edit a file or run a command: you do
@@ -24,7 +24,7 @@ conversation.
 - A Linux host the user controls, with a way to keep a process alive
   (systemd is the documented route).
 - Node 24+ and `tmux` on PATH.
-- This repository, cloned: `git clone https://github.com/MiomboAI/tmux-supervisor`
+- This repository, cloned: `git clone https://github.com/MiomboAI/Agent`
 
 ## Phase 2 — Detect the engines
 
@@ -159,7 +159,7 @@ error defers the probe to the window's reset — it does not waive it.
 
 ## Phase 6 — Install the service and say hello
 
-- Adjust paths and user in `tmux-supervisor.service`, install it to
+- Adjust paths and user in `agent.service`, install it to
   `/etc/systemd/system/`, `daemon-reload`, `enable --now`.
 - Check the journal: it logs the configuration line and starts
   listening without errors.

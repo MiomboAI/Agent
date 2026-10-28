@@ -1,13 +1,13 @@
 [Unit]
-Description=tmux-supervisor — chat-fronted tmux supervisor agent (Slack / agy)
+Description=Agent — chat-fronted tmux supervisor agent (Slack / agy)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/root/projects/tmux-supervisor
-ExecStart=/usr/bin/node /root/projects/tmux-supervisor/supervisor.js
+WorkingDirectory=/root/projects/Agent
+ExecStart=/usr/bin/node /root/projects/Agent/supervisor.js
 Restart=always
 RestartSec=5
 Environment=HOME=/root
