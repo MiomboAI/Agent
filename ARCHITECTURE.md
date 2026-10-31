@@ -289,3 +289,19 @@ the measurements, not the docs; every engine in the registry has at
 least one behavior its documentation does not mention. The service
 uses Slack in `slackApi`, `handleMessage`, and the posting helpers
 only.
+
+## Bridge channel responses
+
+Channels are mentions-only by default (`handleMessage` drops any
+channel message that is not a mention). One channel may opt into
+every-message responses: set `BRIDGE_CHANNEL_ID` to its channel ID
+in the deployment's `.env`. For that channel only, non-mention
+messages reach the agent, and each turn carries a system note
+telling it to reply only if the message addresses it by name or
+role, or it has something genuinely worth adding — otherwise to
+reply with exactly `SILENCE`, which the service treats as a
+deliberate no-post (no retry, no placeholder, no acknowledgement).
+Top-level bridge messages get a channel reply; bridge thread
+replies stay in their thread. Bot messages are already ignored
+upstream, so bridge replies never trigger reply chains. Deployments
+without `BRIDGE_CHANNEL_ID` are unaffected.
