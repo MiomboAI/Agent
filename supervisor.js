@@ -137,6 +137,7 @@ const OPERATING_RULES = [
   '',
   'TMUX TOOLS — how you act on this host:',
   'To use a tool, your reply is one line of the form AGENT_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.',
+  'Never end your turn with a promise to do something later ("a moment", "I will check", "confirming directly"). If you say you will do something, issue the AGENT_TOOL_CALL for it in this same turn; if you cannot, say so plainly and give what you actually have instead. A promise posted as your whole reply leaves the user waiting for an answer that never comes.',
   '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running a full interactive agent session in tmux on your configured sub-agent engine and model, writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done. The session keeps that engine and model for its whole life, whatever you change later.',
   '- tmux_send {"session":"<session name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"<session name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).',
   '- tmux_read {"session":"<session name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
@@ -1253,6 +1254,17 @@ function sanitizeForUser(text) {
   return toSlackMrkdwn(stripToolMarkup(text));
 }
 
+// A reply that promises action ("a moment", "I'll check") while the
+// turn called no tool is an unfulfilled promise, not an answer:
+// production 2026-10-30, Data answered "Confirming directly rather
+// than inferring from memory — a moment." as a whole final reply and
+// the turn closed, leaving the user waiting for an answer that never
+// came. The message path nudges once instead of posting it.
+function isUnfulfilledPromise(reply, toolCalls) {
+  if (toolCalls > 0) return false;
+  return /\b(a|one|just a) moment\b|\b(one|just a) sec(ond)?\b|\bi('ll| will) (check|confirm|verify|look|find out|follow up)\b|\bconfirming (directly|that)\b|\blet me (check|verify|confirm|look)\b|\bchecking (now|directly)\b|\bhold on\b/i.test(String(reply || ''));
+}
+
 function chunkText(text) {
   const chunks = [];
   let rest = String(text || '').trim();
@@ -2008,6 +2020,7 @@ async function main() {
           saveState(state);
         }
         // Tool loop: the agent directs tmux sessions; the service executes.
+        let toolCalls = 0;
         const loopOpts = {
           userId: evt.user,
           channel: evt.channel,
@@ -2020,6 +2033,7 @@ async function main() {
             setThreadStatus(key, evt.channel, threadRoot, 'working');
           },
           onTool: async (tool) => {
+            toolCalls++;
             if (tool === 'tmux_create') setThreadStatus(key, evt.channel, threadRoot, 'working');
           },
           onSubAgents: (n) => setThreadStatus(key, evt.channel, threadRoot, 'working', n),
@@ -2033,6 +2047,16 @@ async function main() {
           // all). One nudged retry beats posting a placeholder.
           log('empty final reply; retrying with a nudge', key);
           const retrySeed = await runTurn('[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]', state[key] || null);
+          if (retrySeed.conversation_id) { state[key] = retrySeed.conversation_id; saveState(state); }
+          out = await runToolLoop(key, retrySeed, loopOpts);
+          result = out.result;
+        }
+        if (isUnfulfilledPromise(result.response, toolCalls)) {
+          // The turn's whole reply is a promise to act, with no tool
+          // called to back it (production 2026-10-30). One nudged
+          // retry beats posting the promise and going silent.
+          log('unfulfilled promise reply; retrying with a nudge', key);
+          const retrySeed = await runTurn('[System note: your previous reply promised action but called no tool. Either issue the AGENT_TOOL_CALL to do it now, or give the user the actual answer — or say plainly you cannot. Do not reply with another promise.]', state[key] || null);
           if (retrySeed.conversation_id) { state[key] = retrySeed.conversation_id; saveState(state); }
           out = await runToolLoop(key, retrySeed, loopOpts);
           result = out.result;
@@ -2184,6 +2208,9 @@ if (process.argv.includes('--detect')) {
     assert(cb.length === 2 && cb[1].elements.length === 2 && JSON.parse(cb[1].elements[0].value).o === 'Yes', 'choices: blocks encode the options');
     log('selftest: formatting checks passed');
     assert(isPostableAck('On it — checking both sessions now.'), 'clean one-sentence ack posts');
+    assert(isUnfulfilledPromise('Confirming directly rather than inferring from memory — a moment.', 0), 'proactive: promise with no tools detected');
+    assert(!isUnfulfilledPromise('Confirming directly — a moment.', 1), 'proactive: promise backed by a tool is fine');
+    assert(!isUnfulfilledPromise('The spec is not in my skills.', 0), 'proactive: plain answer is not a promise');
     assert(isPostableAck('Acknowledged. I will attend to it.'), 'two-sentence ack posts');
     assert(!isPostableAck('Let me check both sessions and see where '), 'dangling fragment is withheld');
     assert(!isPostableAck('Draft: first list the sessions, then read each one and compare against the findings file before summarizing.'), 'drafting preamble is withheld');
