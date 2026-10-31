@@ -7,7 +7,7 @@ dependencies. All of the intelligence belongs to the model; the
 service contributes transport, a tool loop, supervision timing, identity
 bootstrapping, and guardrails.
 
-This edition runs the agent in Slack, powered by one of five agent CLIs
+This edition runs the agent in Slack, powered by one of six agent CLIs
 ("engines" — agy, Kimi Code, Pi, Claude Code, Codex) on the user's own
 subscription account. The transport and the engine are replaceable in a
 handful of places; the supervision design is the substance.
@@ -19,7 +19,7 @@ handful of places; the supervision design is the substance.
 | Transport | Slack Socket Mode (outbound WebSocket; no public URL, no web server). Answers DMs; in channels, answers only when @mentioned; replies in thread. |
 | Thread status | `assistant.threads.setStatus` — Slack's typing-indicator analogue for agent apps. Shows a live status with rotating loading messages while the agent thinks and works. While sub agents are running, the status line carries their count (`· 2 sub agents`) and is re-applied on the heartbeat tick, so a thread whose agent is idle-waiting on its sub agents still shows the work is alive. Needs only the `chat:write` scope the app already has. Slack clears it automatically when the app posts a reply, so mid-work posts re-apply it; it clears for good when supervision completes. Pure decoration: best-effort, never fails a turn. |
 | Identity bootstrap | When a new conversation starts, the service reads `identity.md`. Its text — who the agent is, its voice, its context — is prepended, ahead of the built-in operating rules, to that conversation's first turn. |
-| Conversation engine | One one-shot engine call per turn behind a single adapter interface, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. Every engine's resume accepts a different model than the session was created with (verified on all five), so the heartbeat may run a cheaper model inside the same conversation. |
+| Conversation engine | One one-shot engine call per turn behind a single adapter interface, one continuous conversation per Slack thread (per DM channel for DMs). Conversation IDs persist in `state/conversations.json`. Every engine's resume accepts a different model than the session was created with (verified on the five pre-grok engines; grok cross-model resume is untested, and Riker runs grok 4.7 in both slots so it never arises there), so the heartbeat may run a cheaper model inside the same conversation. |
 | Operating rules | Built into the service: the tool protocol, supervision duties, the acknowledgment and heartbeat discipline, and the presentation rules (never expose the machinery; actually converse). Identity-independent. |
 | Tool layer | Five tmux verbs — `tmux_create`, `tmux_send`, `tmux_read`, `tmux_list`, `tmux_kill` — scoped to sessions the agent owns (a configurable prefix, default `agent-*`), plus `config_get` / `config_set`, how the agent reads and changes its own configuration when its user asks. |
 | Child sessions | Each created session is a full interactive agent (the sub-agent slot's engine and model) in its own work directory, launched with permissions pre-approved in whatever way that engine allows. Briefs are delivered as a `TASK.md` file in the workdir plus a short typed instruction. Each engine adapter supplies its child's launch arguments, first-run trust handling, and ready signal — the TUIs differ in all three. |
@@ -61,7 +61,7 @@ service, where they are tested.
 
 ## Engines and configuration
 
-One interface, five adapters. A conversation adapter knows how to run
+One interface, six adapters. A conversation adapter knows how to run
 a one-shot turn (spawn the CLI with stdin wired to a /dev/null file
 descriptor — see the lessons), parse its machine-readable output into
 `{response, conversation_id, served?}`, and report the model that

@@ -306,7 +306,8 @@ function runAgy(prompt, conversationId, slot) {
  * slot = { model, effort }. Engines differ in how effort is expressed:
  * agy bakes it into the model id; the kimi CLI takes it from its own
  * config; pi appends :<level> to the model string; claude has an
- * --effort flag; codex takes -c model_reasoning_effort. Adapters
+ * --effort flag; codex takes -c model_reasoning_effort; grok has a
+ * --reasoning-effort flag with levels xhigh/high/medium/low. Adapters
  * report the SERVED model/effort when the CLI discloses it - a
  * requested effort is not always the served one (pi remaps per
  * model), so ground truth wins wherever it exists. */
@@ -480,6 +481,57 @@ function runCodex(prompt, conversationId, slot, workdir) {
   });
 }
 
+function grokEffort(e) {
+  const m = { max: 'xhigh', xhigh: 'xhigh', high: 'high', medium: 'medium', low: 'low' };
+  return m[e] || null;
+}
+
+function runGrok(prompt, conversationId, slot, workdir) {
+  return new Promise((resolve, reject) => {
+    const dir = workdir || RUNTIME_DIR;
+    fs.mkdirSync(dir, { recursive: true });
+    // --always-approve: a one-shot turn with stdin closed cannot
+    // answer an approval prompt, so approval must be pre-granted.
+    // --output-format json yields one JSON object (not NDJSON) with
+    // text, sessionId, usage, and modelUsage. Sessions resume by id
+    // from any working directory, and the served model is the
+    // modelUsage key (requested grok-4.7 serves as grok-4.7-build).
+    // All of this was probed live 2026-10-30, including the effort
+    // values: the CLI accepts exactly xhigh, high, medium, low.
+    const args = ['--always-approve'];
+    if (conversationId) args.push('--resume', conversationId);
+    args.push('-p', prompt, '-m', (slot && slot.model) || CONFIG.conversation.model, '--output-format', 'json');
+    const eff = grokEffort(slot && slot.effort);
+    if (eff) args.push('--reasoning-effort', eff);
+    execFileStdinClosed(engineBin('grok'), args, {
+      cwd: dir,
+      timeout: AGY_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: process.env.HOME || '/root' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stderrTail = String(stderr || '').slice(-500);
+        return reject(err);
+      }
+      try {
+        const start = stdout.indexOf('{');
+        const end = stdout.lastIndexOf('}');
+        if (start < 0 || end <= start) throw new Error('no JSON object in grok output');
+        const parsed = JSON.parse(stdout.slice(start, end + 1));
+        if (!parsed.text) throw new Error('no text in grok output');
+        resolve({
+          response: parsed.text,
+          conversation_id: parsed.sessionId || conversationId || null,
+          served: { model: Object.keys(parsed.modelUsage || {})[0] || null },
+        });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
 const ENGINES = {
   agy: {
     runTurn: (p, cid, slot) => runAgy(p, cid, slot),
@@ -521,6 +573,22 @@ const ENGINES = {
     },
     trustKeys: () => null,
     readyDetect: (pane) => pane.includes('Ask Codex to do anything'),
+  },
+  grok: {
+    runTurn: (p, cid, slot, wd) => runGrok(p, cid, slot, wd),
+    childArgv: (slot) => {
+      const a = [engineBin('grok'), '-m', slot.model];
+      const eff = grokEffort(slot.effort);
+      if (eff) a.push('--reasoning-effort', eff);
+      a.push('--always-approve');
+      return a;
+    },
+    // No trust dialog observed on launch in a fresh directory
+    // (probed 2026-10-30): the TUI opens straight on its welcome
+    // screen with the composer live. Approval of tool calls is
+    // pre-granted by --always-approve.
+    trustKeys: () => null,
+    readyDetect: (pane) => pane.includes('❯'),
   },
 };
 
