@@ -306,7 +306,9 @@ function runAgy(prompt, conversationId, slot) {
  * slot = { model, effort }. Engines differ in how effort is expressed:
  * agy bakes it into the model id; the kimi CLI takes it from its own
  * config; pi appends :<level> to the model string; claude has an
- * --effort flag; codex takes -c model_reasoning_effort. Adapters
+ * --effort flag; codex takes -c model_reasoning_effort; muse has a
+ * --reasoning-effort flag with tiers none|minimal|low|medium|high|
+ * xhigh|max|ultra. Adapters
  * report the SERVED model/effort when the CLI discloses it - a
  * requested effort is not always the served one (pi remaps per
  * model), so ground truth wins wherever it exists. */
@@ -480,6 +482,62 @@ function runCodex(prompt, conversationId, slot, workdir) {
   });
 }
 
+function museEffort(e) {
+  const m = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+  return m[e] || null;
+}
+
+function runMuse(prompt, conversationId, slot, workdir) {
+  return new Promise((resolve, reject) => {
+    const dir = workdir || RUNTIME_DIR;
+    fs.mkdirSync(dir, { recursive: true });
+    // --json emits MSP JSONL events, not one JSON object: the final
+    // text lives in run.terminal.completed, the served model in
+    // run.model.configured, and the session id in the session-kind
+    // stream id. --session-id resumes a session by that id.
+    // --disable-shell --disable-write: a front-end turn must not act
+    // on the filesystem (roughly codex-read-only-equivalent).
+    const args = ['exec', '--json', '--disable-shell', '--disable-write', '--model', (slot && slot.model) || CONFIG.conversation.model];
+    const eff = museEffort(slot && slot.effort);
+    if (eff) args.push('--reasoning-effort', eff);
+    if (conversationId) args.push('--session-id', conversationId);
+    args.push(prompt);
+    execFileStdinClosed(engineBin('muse'), args, {
+      cwd: dir,
+      timeout: AGY_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: process.env.HOME || '/root' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stderrTail = String(stderr || '').slice(-500);
+        return reject(err);
+      }
+      try {
+        let sid = conversationId || null;
+        let response = '';
+        let served = null;
+        let terminal = false;
+        for (const line of String(stdout).split('\n')) {
+          if (!line.trim()) continue;
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev.stream && ev.stream.kind === 'session' && ev.stream.id) sid = ev.stream.id;
+          if (ev.payload_type === 'run.model.configured' && ev.payload && ev.payload.model_id) served = { model: ev.payload.model_id };
+          if (ev.payload_type === 'run.terminal.completed' && ev.payload) {
+            terminal = ev.payload.terminal === 'completed';
+            if (typeof ev.payload.text === 'string') response = ev.payload.text;
+          }
+        }
+        if (!terminal || !response) throw new Error('no completed terminal text in muse output');
+        resolve({ response, conversation_id: sid, served });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
 const ENGINES = {
   agy: {
     runTurn: (p, cid, slot) => runAgy(p, cid, slot),
@@ -521,6 +579,22 @@ const ENGINES = {
     },
     trustKeys: () => null,
     readyDetect: (pane) => pane.includes('Ask Codex to do anything'),
+  },
+  muse: {
+    runTurn: (p, cid, slot, wd) => runMuse(p, cid, slot, wd),
+    childArgv: (slot) => {
+      const a = [engineBin('muse'), '--model', slot.model];
+      const eff = museEffort(slot.effort);
+      if (eff) a.push('--reasoning-effort', eff);
+      a.push('--trust-workspace', '--approval-mode', 'never');
+      return a;
+    },
+    // The TUI asks "Do you trust this workspace?" on launch in an
+    // untrusted directory, with "Trust and continue" preselected, so
+    // a bare Enter accepts. --trust-workspace should skip it; the
+    // key is the fallback.
+    trustKeys: (pane) => (pane.includes('Do you trust this workspace?') ? ['Enter'] : null),
+    readyDetect: (pane) => pane.includes('❯'),
   },
 };
 
