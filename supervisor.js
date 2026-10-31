@@ -1193,10 +1193,30 @@ function choicesBlocks(question, options, key) {
 
 // Last line of defense: strip any tool markup from text bound for a user.
 // Removes marker tokens and any balanced {...} span that parses as a tool
-// call, keeping the surrounding prose. Applied to every posted reply.
+// call, keeping the surrounding prose. Also removes model-native reasoning
+// and tool-call tags (<think>, <tool_call>, paired or orphaned): some
+// models emit those instead of the supervisor's AGENT_TOOL_CALL format,
+// and they must never reach a user. Applied to every posted reply.
 function stripToolMarkup(text) {
   let t = String(text || '');
-  if (!/AGENT_TOOL_CALL|\{\s*"tool"\s*:/.test(t)) return t;
+  const beforeTags = t;
+  // Paired model-native blocks first (non-greedy, multiline).
+  t = t.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  t = t.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '');
+  // An unclosed <tool_call> with a JSON payload: drop the tag and the
+  // payload, keeping any prose that follows it.
+  const tc = t.search(/<tool_call>/i);
+  if (tc !== -1) {
+    const after = t.slice(tc).replace(/^<tool_call>/i, '');
+    const lead = (after.match(/^\s*/) || [''])[0].length;
+    const obj = after[lead] === '{' ? extractJsonObject(after, lead) : null;
+    t = t.slice(0, tc) + (obj ? after.slice(obj.end) : after);
+  }
+  // Orphan tags of either kind.
+  t = t.replace(/<\/?(think|tool_call)>/gi, '');
+  if (!/AGENT_TOOL_CALL|\{\s*"tool"\s*:/.test(t)) {
+    return t !== beforeTags ? t.replace(/\n{3,}/g, '\n\n').trim() : t;
+  }
   t = t.split('AGENT_TOOL_CALL').join('');
   let out = '';
   let i = 0;
@@ -2151,6 +2171,13 @@ if (process.argv.includes('--detect')) {
     // where pre-converting replies flattened tables upstream of it.
     assert(hasMarkdownTable(stripToolMarkup('Results:\n\n| a | b |\n| --- | --- |\n| 1 | 2 |')), 'boundary: table survives tool-markup stripping');
     assert(hasMarkdownTable(stripToolMarkup('AGENT_TOOL_CALL {"tool":"tmux_list","args":{}}\n| a | b |\n| --- | --- |\n| 1 | 2 |')), 'boundary: strip removes directives, keeps the table');
+    // The 2026-10-30 Data incident: a Qwen front end emits native
+    // <think> / <tool_call> markup instead of AGENT_TOOL_CALL lines,
+    // and the old strip passed it straight through to Slack.
+    assert(!stripToolMarkup('Answer <think>hidden reasoning</think> here').includes('think'), 'boundary: think blocks stripped');
+    assert(!stripToolMarkup('</think>\n\nA fair question.').includes('think'), 'boundary: orphan think tag stripped');
+    assert(!stripToolMarkup('<tool_call>{"name":"tmux_list","arguments":{}}</tool_call> Done').includes('tool_call'), 'boundary: tool_call blocks stripped');
+    assert(stripToolMarkup('<tool_call>\nLet me retry with a simpler task string:\n</think>').includes('simpler task string'), 'boundary: prose survives tag stripping');
     assert(sanitizeForUser(sanitizeForUser('**twice** [x](https://e.dev)')) === '*twice* <https://e.dev|x>', 'mrkdwn: conversion is idempotent');
     assert(toSlackMrkdwn('- [ ] ship it').startsWith('☐'), 'mrkdwn: task list converts');
     const cb = choicesBlocks('Proceed?', ['Yes', 'No'], 'dm:C1');
