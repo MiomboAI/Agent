@@ -2023,16 +2023,22 @@ async function main() {
     if (evt.subtype) return; // edits, joins, etc.
     const channelType = evt.channel_type || '';
     const isDm = channelType === 'im' || String(evt.channel || '').startsWith('D');
+    // #bridge: when BRIDGE_CHANNEL_ID names this channel, its
+    // messages reach the agent even without a mention. Unset =
+    // mentions-only everywhere (the previous behaviour).
+    const isBridge = Boolean(process.env.BRIDGE_CHANNEL_ID) && evt.channel === process.env.BRIDGE_CHANNEL_ID;
     // A mention inside a DM arrives twice — as message.im and as
     // app_mention, under two different conversation keys. The message
     // event owns DMs; drop the mention copy.
     if (isMention && isDm) return;
-    if (!isDm && !isMention) return; // channels: mentions only
+    if (!isDm && !isMention && !isBridge) return; // channels: mentions only, except #bridge
 
     const threadRoot = evt.thread_ts || evt.ts;
     // The single reply-target rule for this turn: thread the reply,
     // except a top-level DM, which Slack shows as a plain message.
-    const replyThreadTs = (!isDm || evt.thread_ts || isMention) ? threadRoot : null;
+    // #bridge top-level messages get a channel reply (visible on the
+    // bridge); #bridge thread replies stay in their thread.
+    const replyThreadTs = (isBridge && !evt.thread_ts) ? null : ((!isDm || evt.thread_ts || isMention) ? threadRoot : null);
     const key = isDm ? 'dm:' + evt.channel : evt.channel + ':' + threadRoot;
     const rawText = String(evt.text || '');
     const clean = rawText.replace(new RegExp('<@' + botUserId + '>', 'g'), '').trim();
@@ -2049,9 +2055,12 @@ async function main() {
       const name = await userName(evt.user);
       const body = clean || '(mentioned you with no message text — greet them briefly and ask what they need)';
       const existing = state[key];
-      const prompt = existing
+      let prompt = existing
         ? '[' + name + ']\n' + body
         : getPersona() + '\n\n[' + name + ']\n' + body;
+      if (isBridge && !isMention) {
+        prompt += '\n\n[System note: this message arrived in #bridge and was not addressed to you. Reply only if it addresses you by name or role, or you have something genuinely worth adding as your character. Otherwise reply with exactly: SILENCE. Never post filler, acknowledgements, or greetings here.]';
+      }
       log('turn', key, 'resume=' + Boolean(existing), 'chars=' + body.length);
       setThreadStatus(key, evt.channel, threadRoot, 'thinking');
       const runTurn = (pt, cid) => runTurnWithFallback(pt, cid, body, key, 'conversation');
@@ -2098,6 +2107,17 @@ async function main() {
           out.createdSessions, body);
         const supervised = liveSupervised.length > 0;
         const rawReply = String(result.response || '').trim();
+        // #bridge discretion: a SILENCE final reply means the agent
+        // chose not to speak. Post nothing (and skip the empty-reply
+        // retry, which exists for genuinely empty output, not for a
+        // deliberate silence). Sessions created by the turn stay
+        // supervised exactly as a speaking turn's would.
+        if (isBridge && !isMention && rawReply.toUpperCase() === 'SILENCE') {
+          log('bridge silence', key);
+          if (supervised) setThreadStatus(key, evt.channel, threadRoot, 'working', liveSupervised.length);
+          else clearThreadStatus(key);
+          return;
+        }
         // postText is the rendering boundary: it must see the reply's
         // markdown intact (its table check reads the raw pipes), so
         // callers strip tool markup ONLY — never pre-convert. Running
