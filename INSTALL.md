@@ -21,9 +21,14 @@ conversation.
 
 ## Phase 1 — Host prerequisites
 
-- A Linux host the user controls, with a way to keep a process alive
-  (systemd is the documented route).
-- Node 24+ and `tmux` on PATH.
+- A host the user controls, with a way to keep a process alive:
+  systemd on Linux (the documented route), launchd on macOS (see
+  Phase 6).
+- Node 24+ and `tmux` on PATH. On a Mac these usually come from
+  Homebrew: `/opt/homebrew/bin` on Apple Silicon,
+  `/usr/local/bin` on Intel — make sure that directory is on PATH
+  for the service (a LaunchAgent inherits the user's login PATH;
+  use the full node path from `which node` in the plist if unsure).
 - This repository, cloned: `git clone https://github.com/MiomboAI/Agent`
 
 ## Phase 2 — Detect the engines
@@ -159,10 +164,33 @@ error defers the probe to the window's reset — it does not waive it.
 
 ## Phase 6 — Install the service and say hello
 
+On Linux:
+
 - Adjust paths and user in `agent.service`, install it to
   `/etc/systemd/system/`, `daemon-reload`, `enable --now`.
 - Check the journal: it logs the configuration line and starts
   listening without errors.
+
+On macOS:
+
+- Adjust `AGENT_DIR` and the node path in `agent.plist`, copy it to
+  `~/Library/LaunchAgents/com.miombo.agent.plist`, then
+  `launchctl load ~/Library/LaunchAgents/com.miombo.agent.plist`.
+  Check `agent.out.log` / `agent.err.log` in the deployment
+  directory: it logs the configuration line and starts listening
+  without errors.
+- This must be a LaunchAgent, not a LaunchDaemon: only a
+  LaunchAgent runs inside the user's session, so the service sees
+  the user's own engine logins (e.g. `~/.claude`) and home
+  directory. A daemon runs as root and the agent's engine turns
+  will fail to authenticate even though the user is signed in.
+- A Mac is a laptop, not a server: while it sleeps, or is away
+  from its network, the agent is dark — no heartbeat turns fire
+  and no supervision runs. Conversations and state survive on
+  disk and resume on wake, but a Mac-hosted agent cannot promise
+  the always-on supervision a server host gives. Say this plainly
+  to the user before they choose a Mac as the host; if they want
+  always-on, point them at an always-on machine instead.
 - Have the user DM the bot in Slack. If anything was unconfigured it
   runs the setup conversation there — complete it with the same
   choices. Otherwise the agent greets them in character.
@@ -191,3 +219,18 @@ error defers the probe to the window's reset — it does not waive it.
   its discovery was never wired, or the wiring rotted. Files on disk
   are not discovery. Redo the Phase 5 wiring for its engine and
   re-run the cold-session probe until the agent can name the skill.
+- **macOS: engine turns fail to authenticate though the user is
+  signed in** — the service is almost certainly running as the
+  wrong user: a LaunchDaemon (root) instead of a LaunchAgent, or
+  a service whose HOME is not the user's home. The engine CLIs
+  read their logins from the user's home directory; run the
+  service as that user and confirm with that user's
+  `claude auth status` (or the equivalent for the engine in use)
+  before blaming the login itself. Signing into claude.ai in a
+  browser is not a CLI login — the CLI's own sign-in flow must
+  complete.
+- **macOS: the agent goes quiet for hours, then resumes** — the
+  Mac slept. This is the laptop trade-off in Phase 6, not a bug:
+  nothing runs while it sleeps, and the heartbeat resumes on
+  wake. If the user needs always-on supervision, move the agent
+  to an always-on host.

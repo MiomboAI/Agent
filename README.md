@@ -27,7 +27,8 @@ assumes no human ever reads it, though curious humans are welcome to.
 
 - `supervisor.js` — the entire service. Node 24, zero npm dependencies
   (global `fetch` + `WebSocket` only).
-- `agent.service` — systemd unit.
+- `agent.service` — systemd unit (Linux).
+- `agent.plist` — launchd LaunchAgent template (macOS).
 - `identity.example.md` — a complete example identity; your agent
   copies it to `identity.md` and makes it your agent's own during
   setup.
