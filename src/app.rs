@@ -989,6 +989,7 @@ impl<E: Engine, T: Transport> App<E, T> {
                     "createdBy": m.and_then(|m| m.created_by.clone()),
                     "engine": m.and_then(|m| m.engine.clone()),
                     "model": m.and_then(|m| m.model.clone()),
+                    "effort": m.and_then(|m| m.effort.clone()),
                 })
             })
             .collect();
@@ -1766,6 +1767,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         // so a session stalled on its own engine's usage limit is
         // never mistaken for the agent itself being limited.
         let meta = self.load_tmux_meta();
+        // Use one current-engine snapshot for both comparison and reporting.
+        let sub_engine = self.config().sub_engine.clone();
         let describe = |s: &str| -> String {
             match meta.get(s) {
                 Some(m) if m.engine.as_deref().is_some_and(|e| !e.is_empty()) => {
@@ -1788,7 +1791,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             .filter(|s| {
                 meta.get(*s)
                     .and_then(|m| m.engine.as_deref())
-                    .is_some_and(|e| !e.is_empty() && e != self.config().sub_engine)
+                    .is_some_and(|e| !e.is_empty() && e != sub_engine)
             })
             .collect();
         let foreign_note = if foreign.is_empty() {
@@ -1797,7 +1800,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             format!(
                 "\nNote: {} — sessions keep the engine they were created with; your current sub-agent engine is {}. If one of those sessions is stuck on a usage limit, that is its own engine's limit, not yours: do not keep re-trying it. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.",
                 foreign.iter().map(|s| describe(s)).collect::<Vec<_>>().join(", "),
-                self.config().sub_engine
+                sub_engine
             )
         };
         let idle_note = if idle_escalation {

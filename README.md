@@ -203,11 +203,11 @@ plus one capped, backing-off idle escalation (2h, then 4h, then
 resume by themselves after the reset; pool exhaustion is a
 blocker, never a rerouting trigger.
 
-See `ARCHITECTURE.md` for the module map and the spec mapping,
-including two known deviations recorded honestly there:
-birth-engine display and heartbeat annotation are not yet surfaced
-(the birth engine is recorded in per-session metadata), and new
-sessions do not yet carry the `@fh-job` tmux option.
+See `ARCHITECTURE.md` for the module map and spec mapping. Session
+lists expose birth engine, model, and effort; heartbeat turns flag
+birth engines that differ from the current sub-agent engine. New
+sessions carry `@fh-job` set to their session name, preserving the
+existing naming and supervision lookups.
 
 ## From JavaScript
 
