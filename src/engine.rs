@@ -1,25 +1,19 @@
-//! Engine abstraction: one continuing conversation per thread.
+//! Continuing conversations and tmux children for seven engine CLIs.
 //!
-//! `CommandEngine` runs any command with the prompt on stdin (what the
-//! mock engine script and tests use). `MuseEngine` is the real muse
-//! CLI adapter, mirroring the verified JavaScript adapter: one-shot
-//! `muse exec --json` front turns (read-only), MSP JSONL parsing, and
-//! tmux child sessions running the muse TUI for delegated work.
-//! `CliEngine` is the multi-engine adapter ported from the JS
-//! supervisor's `ENGINES` table (codex, claude, pi, grok, kimi, agy,
-//! plus muse through the same dispatch): per-engine one-shot CLI
-//! turns with stdin closed, per-engine output parsing, and per-engine
-//! tmux child bring-up (argv, trust keys, ready detection).
+//! The adapters preserve the JavaScript supervisor's argv, output and
+//! TUI behavior. `CliEngine` dispatches all seven engines; `MuseEngine`
+//! also exposes the original Muse adapter. `CommandEngine` feeds a
+//! prompt on stdin for command-based integrations and tests.
 
 use crate::state::Config;
 use crate::tmux::Tmux;
+use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// The only muse model id that serves. The bare `muse-wonder-full`
-/// does NOT serve; always use the `-1.0` form (verified in the JS).
+/// Serving Muse model id; the bare `muse-wonder-full` does not serve.
 pub const MUSE_MODEL: &str = "muse-wonder-full-1.0";
 
 pub const MUSE_PROBE_PROMPT: &str = "Reply with exactly MUSE_PROBE_OK and nothing else.";
@@ -34,18 +28,14 @@ pub struct Turn {
     pub served_model: Option<String>,
 }
 
-/// Which configuration slot a turn serves (the JS `runSlotTurn`
-/// slot names): the conversation front end, or the heartbeat slot
-/// (which defaults to the front end's values; see [`Slot`]).
+/// The turn's configuration slot; heartbeat defaults to the front slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnSlot {
     Conversation,
     Heartbeat,
 }
 
-/// One role slot's model settings (the JS `CONFIG.conversation` /
-/// `CONFIG.heartbeat` / `CONFIG.subagents` objects). Empty strings
-/// mean "not configured", exactly as in the JS slots.
+/// A role's model settings. Empty strings mean "not configured".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Slot {
     pub model: String,
@@ -90,10 +80,8 @@ impl Slot {
 pub trait Engine {
     fn turn(&self, prompt: &str, conversation_id: Option<&str>) -> Result<Turn, String>;
 
-    /// One turn in a role slot, run in a per-thread working directory
-    /// (the JS `runSlotTurn`, which passes `threadWorkdir(key)` to
-    /// every adapter — some engines' session resume is
-    /// workdir-sensitive). Default: slot and workdir are ignored.
+    /// Run a role's turn in its thread directory: some engines resume by workdir.
+    /// The default implementation ignores the slot and workdir.
     fn turn_in(
         &self,
         prompt: &str,
@@ -104,10 +92,8 @@ pub trait Engine {
         self.turn(prompt, conversation_id)
     }
 
-    /// Re-read the supervisor configuration before a turn, so a
-    /// `config_set` change takes effect from the next turn (the JS
-    /// adapters read the global slot config on every call). Default:
-    /// configuration is fixed at construction.
+    /// Apply `config_set` changes before the next turn.
+    /// The default implementation keeps construction-time configuration.
     fn apply_config(&self, _config: &Config) {}
 }
 
@@ -168,10 +154,7 @@ pub fn normalize_muse_model(model: &str) -> String {
     }
 }
 
-/// Muse effort mapping is identity: the supervisor vocabulary is the
-/// CLI tier (`muse exec --help`: none|minimal|low|medium|high|xhigh|
-/// max|ultra). Unknown values are dropped rather than passed through,
-/// like the JS adapter's map returning null.
+/// Trim and retain a supported Muse effort tier; drop unknown values.
 pub fn muse_effort(effort: Option<&str>) -> Option<String> {
     match effort.map(str::trim) {
         Some(e @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra")) => {
@@ -181,23 +164,25 @@ pub fn muse_effort(effort: Option<&str>) -> Option<String> {
     }
 }
 
-/// Parse `muse exec --json` MSP JSONL output, mirroring the JS
-/// adapter: final text from `run.terminal.completed` payload.text,
-/// served model from `run.model.configured` payload.model_id, session
-/// id from the session-kind stream id. Non-JSON and unrelated lines
-/// are skipped.
+// All JSONL engines ignore blank, malformed and non-JSON diagnostic lines.
+fn json_events(stdout: &str) -> impl Iterator<Item = Value> + '_ {
+    stdout.lines().filter_map(|line| serde_json::from_str(line).ok())
+}
+
+fn append_optional_arg(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        args.extend([flag.to_string(), value.to_string()]);
+    }
+}
+
+/// Parse Muse MSP JSONL: terminal text, configured model and session stream id.
+/// A completed terminal with nonempty text is required; unrelated lines are skipped.
 pub fn parse_muse_output(stdout: &str, fallback_conversation_id: Option<&str>) -> Result<Turn, String> {
     let mut session_id: Option<String> = fallback_conversation_id.map(str::to_string);
     let mut served_model: Option<String> = None;
     let mut response = String::new();
     let mut terminal_completed = false;
-    for line in stdout.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
+    for ev in json_events(stdout) {
         if let Some(stream) = ev.get("stream") {
             if stream.get("kind").and_then(|k| k.as_str()) == Some("session") {
                 if let Some(id) = stream.get("id").and_then(|i| i.as_str()) {
@@ -229,10 +214,8 @@ pub fn parse_muse_output(stdout: &str, fallback_conversation_id: Option<&str>) -
     Ok(Turn { response, conversation_id: session_id, served_model })
 }
 
-/// Real muse front-turn engine: `muse exec --json --disable-shell
-/// --disable-write` (read-only, like the JS adapter), resuming a
-/// continuing conversation with `--session-id`. The prompt is an
-/// argument and stdin is /dev/null, exactly as in the JS version.
+/// Read-only Muse turns, resumed with `--session-id`.
+/// Prompts are arguments; stdin is /dev/null.
 pub struct MuseEngine {
     pub bin: String,
     model: std::sync::Mutex<String>,
@@ -270,29 +253,16 @@ impl MuseEngine {
     }
 
     pub fn args_for(&self, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
-        let mut args = vec![
-            "exec".to_string(),
-            "--json".to_string(),
-            "--disable-shell".to_string(),
-            "--disable-write".to_string(),
-            "--model".to_string(),
+        muse_exec_args(
             self.model(),
-        ];
-        if let Some(eff) = self.effort.lock().expect("muse effort lock poisoned").clone() {
-            args.push("--reasoning-effort".to_string());
-            args.push(eff.clone());
-        }
-        if let Some(cid) = conversation_id {
-            args.push("--session-id".to_string());
-            args.push(cid.to_string());
-        }
-        args.push(prompt.to_string());
-        args
+            self.effort.lock().expect("muse effort lock poisoned").clone(),
+            prompt,
+            conversation_id,
+        )
     }
 
-    /// One trivial probe turn. Used by `--selftest` opportunistically:
-    /// a failure here distinguishes nothing by itself (auth, sandbox,
-    /// network) — callers record the error, never attempt a re-login.
+    /// Optional `--selftest` probe. Errors cannot distinguish auth, sandbox or
+    /// network failures; callers record them without attempting a re-login.
     pub fn probe(&self) -> Result<Turn, String> {
         self.turn(MUSE_PROBE_PROMPT, None)
     }
@@ -352,7 +322,7 @@ impl Engine for MuseEngine {
         let stdout = out_thread.join().unwrap_or_default();
         let stderr = err_thread.join().unwrap_or_default();
         if !status.success() {
-            let tail: String = stderr.chars().rev().take(500).collect::<String>().chars().rev().collect();
+            let tail = char_tail(&stderr, 500);
             return Err(format!("muse exec failed ({status}): {}", tail.trim()));
         }
         parse_muse_output(&stdout, conversation_id)
@@ -364,8 +334,7 @@ pub fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-/// Child-session argv for the muse TUI, mirroring the JS adapter.
-/// Sandbox is left ON: no `--disable-sandbox`, no `--yolo`.
+/// Muse TUI argv. Sandbox stays on: no `--disable-sandbox` or `--yolo`.
 pub fn muse_child_argv(bin: &str, model: &str, effort: Option<&str>) -> Vec<String> {
     let mut argv = vec![bin.to_string(), "--model".to_string(), normalize_muse_model(model)];
     if let Some(eff) = muse_effort(effort) {
@@ -394,21 +363,15 @@ pub fn muse_child_command(argv: &[String]) -> String {
     child_command(argv)
 }
 
-/// Shell-quoted child command line for `Tmux::create` (which runs it
-/// via `sh -c`, like the JS argv form handed to tmux).
+/// Shell-quoted child command for `Tmux::create` to run via `sh -c`.
 pub fn child_command(argv: &[String]) -> String {
     argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
 }
 
-/// Verified TUI fact: a fresh-dir launch can show "Do you trust this
-/// workspace?" with "Trust and continue" preselected; a bare Enter
-/// accepts. `--trust-workspace` should skip it; this is the fallback.
+/// Fallback when `--trust-workspace` still shows the trust dialog.
+/// "Trust and continue" is preselected, so Enter accepts it.
 pub fn muse_trust_keys(pane: &str) -> Option<Vec<&'static str>> {
-    if pane.contains("Do you trust this workspace?") {
-        Some(vec!["Enter"])
-    } else {
-        None
-    }
+    pane.contains("Do you trust this workspace?").then(|| vec!["Enter"])
 }
 
 /// Ready signal: the composer prompt (`❯`) is on screen.
@@ -416,8 +379,7 @@ pub fn muse_ready(pane: &str) -> bool {
     pane.contains('❯')
 }
 
-/// Outcome of bringing a muse TUI child session up: the fields the
-/// JS `tmux_create` returns to the model.
+/// TUI child launch outcome returned to the supervising model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildBringUp {
     pub session: String,
@@ -439,13 +401,9 @@ pub fn launch_muse_child(
     launch_child(tmux, name, workdir, argv, "muse")
 }
 
-/// Launch an engine TUI in an existing work directory (TASK.md
-/// already written): accept the engine's trust prompt if shown, wait
-/// for its ready signal, type the instruction, Enter, then a second
-/// Enter (nudge) if the instruction still sits in the composer —
-/// the first Enter after typing does not reliably submit. Mirrors
-/// the bring-up half of the JS `tmux_create`, with each engine's
-/// adapter supplying the trust keys and ready detection.
+/// Launch a TUI where TASK.md is already written, accept trust and wait for readiness.
+/// Type the task instruction and retry Enter if it remains in the composer:
+/// the first Enter after typing does not reliably submit.
 pub fn launch_child(
     tmux: &Tmux,
     name: &str,
@@ -471,9 +429,7 @@ pub fn launch_child(
             std::thread::sleep(Duration::from_millis(1500));
             continue;
         }
-        if child_ready(engine, &pane) {
-            ready = true;
-        }
+        ready = child_ready(engine, &pane);
     }
     let instruction = "Read TASK.md in this directory and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.";
     tmux.send_literal(name, instruction)?;
@@ -523,28 +479,15 @@ pub fn create_muse_child_session(
     Ok(up.session)
 }
 
-/* ---------------- JS `ENGINES` adapters (codex, claude, pi, grok,
- * kimi, agy) ----------------
- * Every adapter exposes the same operations as in the JS table:
- * a one-shot turn (argv + output parsing), and childArgv /
- * trustKeys / readyDetect for the interactive tmux children.
- * Engines differ in how effort is expressed: agy bakes it into the
- * model id; the kimi CLI takes it from its own config; pi appends
- * :<level> to the model string; claude has an --effort flag; codex
- * takes -c model_reasoning_effort; grok has a --reasoning-effort
- * flag. Adapters report the SERVED model when the CLI discloses it:
- * a requested effort is not always the served one. */
-
-/// Engine names this build can execute (the JS `ENGINES` keys, with
-/// this port's native `muse` appended), in catalog order.
+/// Supported engine names, in catalog order.
 pub const CLI_ENGINE_NAMES: &[&str] = &["agy", "kimi", "pi", "claude", "codex", "grok", "muse"];
 
-/// The JS `runSlotTurn` unknown-engine error.
+/// Unknown-engine error including the supported catalog.
 pub fn unknown_engine_error(name: &str) -> String {
     format!("unknown engine: {} (supported: {})", name, CLI_ENGINE_NAMES.join(", "))
 }
 
-/// The last `n` chars of `s` (the JS `stderrTail` cut).
+/// The last `n` characters, rather than bytes, of `s`.
 fn char_tail(s: &str, n: usize) -> String {
     let count = s.chars().count();
     if count <= n {
@@ -553,13 +496,9 @@ fn char_tail(s: &str, n: usize) -> String {
     s.chars().skip(count - n).collect()
 }
 
-/// Spawn an engine CLI with stdin closed (/dev/null), collecting
-/// stdout — the JS `execFileStdinClosed`. The /dev/null stdin is
-/// load-bearing: some engine CLIs (pi, provably) block forever
-/// reading a piped stdin that the parent considers ended. Output is
-/// capped as in the JS (stdout keeps its last 16 MiB, stderr its
-/// last 64 KiB); errors carry the JS wording plus the 500-char
-/// stderr tail (the JS `stderrTail`, which its quota check reads).
+/// Run an engine CLI with /dev/null stdin; Pi can hang on piped stdin.
+/// Keep stdout's last 16 MiB and stderr's last 64 KiB. Error wording and
+/// the 500-character stderr tail must remain compatible with quota detection.
 pub fn run_engine_cli(
     bin: &str,
     args: &[String],
@@ -575,10 +514,8 @@ pub fn run_engine_cli(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{e}"))?;
-    // Drain into shared capped buffers: on timeout the error must
-    // return at once with what stderr arrived (the JS behavior),
-    // and joining the drainers could block on a grandchild still
-    // holding the pipe.
+    // On timeout, return the stderr collected so far without joining:
+    // a grandchild may still hold either pipe open.
     fn drain_capped<R: Read + Send + 'static>(mut pipe: R, cap: usize, sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
@@ -644,18 +581,11 @@ pub fn run_engine_cli(
     Err(if tail.is_empty() { how } else { format!("{how}: {tail}") })
 }
 
-/// Codex one-shot argv (the JS `runCodex`): `codex exec [resume
-/// <id>] --json --skip-git-repo-check -m <model> -s read-only`,
-/// then `-c model_reasoning_effort="…"` / `-c service_tier="…"`
-/// overrides when configured, then the prompt. The turns are
-/// read-only by design; `--skip-git-repo-check` is mandatory (exec
-/// refuses untrusted non-git directories outright).
+/// Read-only Codex argv with optional resume, effort and service tier.
+/// `--skip-git-repo-check` allows turns in untrusted non-git directories.
 pub fn codex_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
     let mut args = vec!["exec".to_string()];
-    if let Some(cid) = conversation_id {
-        args.push("resume".to_string());
-        args.push(cid.to_string());
-    }
+    append_optional_arg(&mut args, "resume", conversation_id);
     args.extend([
         "--json".to_string(),
         "--skip-git-repo-check".to_string(),
@@ -676,18 +606,12 @@ pub fn codex_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> V
     args
 }
 
-/// Parse `codex exec --json` JSONL (the JS `runCodex`): the thread
-/// id from `thread.started`, the reply from the last
-/// `item.completed` whose item is an `agent_message`. Non-JSON lines
-/// are skipped; no agent message is an error.
+/// Parse Codex JSONL: thread id and the last completed agent message.
+/// Missing or empty agent text is an error.
 pub fn parse_codex_output(stdout: &str, fallback_conversation_id: Option<&str>) -> Result<Turn, String> {
     let mut tid: Option<String> = fallback_conversation_id.map(str::to_string);
     let mut response = String::new();
-    for line in stdout.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+    for ev in json_events(stdout) {
         match ev.get("type").and_then(|t| t.as_str()) {
             Some("thread.started") => {
                 if let Some(id) = ev.get("thread_id").and_then(|i| i.as_str()) {
@@ -712,9 +636,8 @@ pub fn parse_codex_output(stdout: &str, fallback_conversation_id: Option<&str>) 
     Ok(Turn { response, conversation_id: tid, served_model: None })
 }
 
-/// Extract and parse the single JSON object in CLI output, the
-/// way the JS claude/grok/agy adapters do: first `{` to last `}`.
-pub fn parse_json_object(stdout: &str, engine: &str) -> Result<serde_json::Value, String> {
+/// Parse the CLI output from its first `{` through its last `}`.
+pub fn parse_json_object(stdout: &str, engine: &str) -> Result<Value, String> {
     let start = stdout.find('{');
     let end = stdout.rfind('}');
     let (Some(start), Some(end)) = (start, end) else {
@@ -726,9 +649,7 @@ pub fn parse_json_object(stdout: &str, engine: &str) -> Result<serde_json::Value
     serde_json::from_str(&stdout[start..=end]).map_err(|e| e.to_string())
 }
 
-/// Claude one-shot argv (the JS `runClaude`): `claude -p <prompt>
-/// --model <model> --output-format json [--effort <effort>]
-/// [--resume <id>]`.
+/// Claude JSON one-shot argv with optional effort and session resume.
 pub fn claude_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -742,18 +663,12 @@ pub fn claude_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> 
         args.push("--effort".to_string());
         args.push(slot.effort.clone());
     }
-    if let Some(cid) = conversation_id {
-        args.push("--resume".to_string());
-        args.push(cid.to_string());
-    }
+    append_optional_arg(&mut args, "--resume", conversation_id);
     args
 }
 
-/// Parse `claude -p --output-format json` output (the JS
-/// `runClaude`): the reply is `result`, the session id
-/// `session_id`, the served model the first `modelUsage` key. A
-/// missing/empty result is an error naming the `subtype` when the
-/// CLI reported one.
+/// Parse Claude's result, session id and first `modelUsage` key.
+/// Missing or empty results include the reported subtype in the error.
 pub fn parse_claude_output(stdout: &str, fallback_conversation_id: Option<&str>) -> Result<Turn, String> {
     let parsed = parse_json_object(stdout, "claude")?;
     let result = parsed.get("result").and_then(|r| r.as_str()).filter(|r| !r.is_empty());
@@ -765,21 +680,14 @@ pub fn parse_claude_output(stdout: &str, fallback_conversation_id: Option<&str>)
     };
     Ok(Turn {
         response: result.to_string(),
-        conversation_id: parsed
-            .get("session_id")
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .or_else(|| fallback_conversation_id.map(str::to_string)),
-        served_model: parsed
-            .get("modelUsage")
-            .and_then(|m| m.as_object())
-            .and_then(|o| o.keys().next().cloned()),
+        conversation_id: parsed.get("session_id").and_then(Value::as_str)
+            .or(fallback_conversation_id).map(str::to_string),
+        served_model: parsed.get("modelUsage").and_then(Value::as_object)
+            .and_then(|usage| usage.keys().next().cloned()),
     })
 }
 
-/// Pi model string (the JS `piModelString`): the thinking level is
-/// appended as `:<level>` — unless the model already carries one
-/// (any `:`) or no level is configured.
+/// Append Pi's `:<level>` unless no level is configured or the model contains `:`.
 pub fn pi_model_string(slot: &Slot) -> String {
     if slot.effort.is_empty() || slot.model.contains(':') {
         slot.model.clone()
@@ -788,12 +696,8 @@ pub fn pi_model_string(slot: &Slot) -> String {
     }
 }
 
-/// Pi one-shot argv (the JS `runPi`): `pi -p --mode json --no-tools
-/// --model <model[:level]> [--session <id>] <prompt>`. `--no-tools`:
-/// the conversation thinks and speaks; all action goes through the
-/// service's own tool protocol. Stdin must be closed (handled by
-/// [`run_engine_cli`]): pi print mode hangs forever on an inherited
-/// open stdin.
+/// Pi JSON one-shot argv; `--no-tools` routes actions through the supervisor.
+/// Requires closed stdin (see [`run_engine_cli`]) to avoid hanging in print mode.
 pub fn pi_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -803,32 +707,20 @@ pub fn pi_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<
         "--model".to_string(),
         pi_model_string(slot),
     ];
-    if let Some(cid) = conversation_id {
-        args.push("--session".to_string());
-        args.push(cid.to_string());
-    }
+    append_optional_arg(&mut args, "--session", conversation_id);
     args.push(prompt.to_string());
     args
 }
 
-/// Parse `pi -p --mode json` JSONL (the JS `runPi`): the session id
-/// from the `session` event, the reply from the last assistant
-/// `message_end` (its `text` content blocks joined), the served
-/// model from that message (pi remaps thinking levels per model,
-/// so the served values are the ground truth; the JS also reports
-/// provider/thinkingLevel, which this port's single served-model
-/// field does not carry). An exit code proves nothing here:
-/// resuming from the wrong workdir exits 0 with no output at all,
-/// so a real reply is required.
+/// Parse Pi's session and last assistant `message_end`, joining its text blocks.
+/// Keep its served model: Pi can remap requested thinking levels per model.
+/// Provider/thinkingLevel are not represented by `Turn`. Require a reply:
+/// resuming from the wrong workdir can exit 0 without any output.
 pub fn parse_pi_output(stdout: &str, fallback_conversation_id: Option<&str>) -> Result<Turn, String> {
     let mut sid: Option<String> = fallback_conversation_id.map(str::to_string);
     let mut response = String::new();
     let mut served_model: Option<String> = None;
-    for line in stdout.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+    for ev in json_events(stdout) {
         match ev.get("type").and_then(|t| t.as_str()) {
             Some("session") => {
                 if let Some(id) = ev.get("id").and_then(|i| i.as_str()) {
@@ -862,9 +754,7 @@ pub fn parse_pi_output(stdout: &str, fallback_conversation_id: Option<&str>) -> 
     Ok(Turn { response, conversation_id: sid, served_model })
 }
 
-/// Pi child ready detection (the JS regex
-/// `/•\s*(off|minimal|low|medium|high|xhigh|max)\b/`): the status
-/// bullet followed by the thinking-level word.
+/// Detect Pi's status bullet followed by a supported thinking-level word.
 pub fn pi_ready(pane: &str) -> bool {
     const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     for (idx, _) in pane.match_indices('•') {
@@ -877,10 +767,7 @@ pub fn pi_ready(pane: &str) -> bool {
     false
 }
 
-/// Grok effort mapping (the JS `grokEffort`): the CLI accepts
-/// exactly xhigh/high/medium/low; the supervisor's `max` maps to
-/// `xhigh`, and anything else is dropped rather than passed
-/// through.
+/// Map Grok's `max` to `xhigh`; retain supported tiers and drop unknown values.
 pub fn grok_effort(effort: &str) -> Option<&'static str> {
     match effort {
         "max" | "xhigh" => Some("xhigh"),
@@ -891,17 +778,10 @@ pub fn grok_effort(effort: &str) -> Option<&'static str> {
     }
 }
 
-/// Grok one-shot argv (the JS `runGrok`): `grok --always-approve
-/// [--resume <id>] -p <prompt> -m <model> --output-format json
-/// [--reasoning-effort <mapped>]`. `--always-approve`: a one-shot
-/// turn with stdin closed cannot answer an approval prompt, so
-/// approval must be pre-granted.
+/// Grok JSON one-shot argv. Pre-approve because closed stdin cannot answer prompts.
 pub fn grok_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
     let mut args = vec!["--always-approve".to_string()];
-    if let Some(cid) = conversation_id {
-        args.push("--resume".to_string());
-        args.push(cid.to_string());
-    }
+    append_optional_arg(&mut args, "--resume", conversation_id);
     args.extend([
         "-p".to_string(),
         prompt.to_string(),
@@ -917,11 +797,8 @@ pub fn grok_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Ve
     args
 }
 
-/// Parse `grok --output-format json` output (the JS `runGrok`):
-/// one JSON object (not NDJSON) whose reply is `text`, session id
-/// `sessionId` (resumable from any working directory), served
-/// model the first `modelUsage` key (requested grok-4.7 serves as
-/// grok-4.7-build).
+/// Parse Grok's single JSON object: text, sessionId and first modelUsage key.
+/// Sessions resume from any workdir; requested grok-4.7 serves as grok-4.7-build.
 pub fn parse_grok_output(stdout: &str, fallback_conversation_id: Option<&str>) -> Result<Turn, String> {
     let parsed = parse_json_object(stdout, "grok")?;
     let Some(text) = parsed.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) else {
@@ -929,22 +806,14 @@ pub fn parse_grok_output(stdout: &str, fallback_conversation_id: Option<&str>) -
     };
     Ok(Turn {
         response: text.to_string(),
-        conversation_id: parsed
-            .get("sessionId")
-            .and_then(|s| s.as_str())
-            .map(str::to_string)
-            .or_else(|| fallback_conversation_id.map(str::to_string)),
-        served_model: parsed
-            .get("modelUsage")
-            .and_then(|m| m.as_object())
-            .and_then(|o| o.keys().next().cloned()),
+        conversation_id: parsed.get("sessionId").and_then(Value::as_str)
+            .or(fallback_conversation_id).map(str::to_string),
+        served_model: parsed.get("modelUsage").and_then(Value::as_object)
+            .and_then(|usage| usage.keys().next().cloned()),
     })
 }
 
-/// Kimi one-shot argv (the JS `runKimi`): `kimi -p <prompt> -m
-/// <model> --output-format stream-json [-S <session-id>]`. Effort
-/// is not a CLI input here — the kimi CLI takes it from its own
-/// config, so the slot's effort is unused, exactly as in the JS.
+/// Kimi streaming JSON argv. Effort comes from Kimi's config, not the slot.
 pub fn kimi_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -954,25 +823,16 @@ pub fn kimi_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Ve
         "--output-format".to_string(),
         "stream-json".to_string(),
     ];
-    if let Some(cid) = conversation_id {
-        args.push("-S".to_string());
-        args.push(cid.to_string());
-    }
+    append_optional_arg(&mut args, "-S", conversation_id);
     args
 }
 
-/// Parse kimi `stream-json` JSONL (the JS `runKimi`): assistant
-/// `content` strings are APPENDED (the reply streams in pieces),
-/// and the session id arrives as a `session.resume_hint` event.
-/// Non-JSON lines are skipped; no assistant content is an error.
+/// Append Kimi's streamed assistant content; resume id comes from `session.resume_hint`.
+/// Missing or empty assistant content is an error.
 pub fn parse_kimi_output(stdout: &str, fallback_conversation_id: Option<&str>) -> Result<Turn, String> {
     let mut response = String::new();
     let mut sid: Option<String> = fallback_conversation_id.map(str::to_string);
-    for line in stdout.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+    for ev in json_events(stdout) {
         if ev.get("role").and_then(|r| r.as_str()) == Some("assistant") {
             if let Some(content) = ev.get("content").and_then(|c| c.as_str()) {
                 response.push_str(content);
@@ -990,12 +850,8 @@ pub fn parse_kimi_output(stdout: &str, fallback_conversation_id: Option<&str>) -
     Ok(Turn { response, conversation_id: sid, served_model: None })
 }
 
-/// Agy one-shot argv (the JS `runAgy`): `agy --model <model>
-/// --sandbox --disable-slash-commands --output-format json
-/// [--conversation <id>] --print=<prompt>`. Effort is baked into
-/// the model id (`-high` and friends), never a flag. Unlike the
-/// other adapters, agy turns always run in the runtime directory:
-/// the JS adapter takes no workdir (see [`CliEngine`]).
+/// Sandboxed Agy JSON one-shot argv. Effort is part of the model id (e.g. `-high`).
+/// Agy always uses the runtime directory rather than the thread's directory.
 pub fn agy_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "--model".to_string(),
@@ -1005,36 +861,30 @@ pub fn agy_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec
         "--output-format".to_string(),
         "json".to_string(),
     ];
-    if let Some(cid) = conversation_id {
-        args.push("--conversation".to_string());
-        args.push(cid.to_string());
-    }
+    append_optional_arg(&mut args, "--conversation", conversation_id);
     args.push(format!("--print={prompt}"));
     args
 }
 
 /// JS `String(value)` for the scalar shapes an agy status/error can
 /// take (missing property reads as `undefined`).
-fn js_string(value: Option<&serde_json::Value>) -> String {
+fn js_string(value: Option<&Value>) -> String {
     match value {
         None => "undefined".to_string(),
-        Some(serde_json::Value::Null) => "null".to_string(),
-        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(Value::Null) => "null".to_string(),
+        Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
     }
 }
 
-/// Parse `agy --output-format json` output (the JS `runAgy`, which
-/// resolves the parsed object itself): `status` must be `SUCCESS`
-/// (anything else errors as `agy status <status>[: <error>]`, the
-/// error cut at 220 chars); the reply is `response` and the
-/// conversation id `conversation_id`, as the JS callers read them.
+/// Parse Agy's response and conversation_id only when status is SUCCESS.
+/// Other statuses report `agy status <status>[: <error>]`, with errors cut at 220 chars.
 pub fn parse_agy_output(stdout: &str, fallback_conversation_id: Option<&str>) -> Result<Turn, String> {
     let parsed = parse_json_object(stdout, "agy")?;
     if parsed.get("status").and_then(|s| s.as_str()) != Some("SUCCESS") {
         let status = js_string(parsed.get("status"));
         return Err(match parsed.get("error") {
-            Some(e) if !matches!(e, serde_json::Value::Null) => {
+            Some(e) if !matches!(e, Value::Null) => {
                 format!("agy status {status}: {}", js_string(Some(e)).chars().take(220).collect::<String>())
             }
             _ => format!("agy status {status}"),
@@ -1042,41 +892,33 @@ pub fn parse_agy_output(stdout: &str, fallback_conversation_id: Option<&str>) ->
     }
     Ok(Turn {
         response: parsed.get("response").and_then(|r| r.as_str()).unwrap_or("").to_string(),
-        conversation_id: parsed
-            .get("conversation_id")
-            .and_then(|c| c.as_str())
-            .map(str::to_string)
-            .or_else(|| fallback_conversation_id.map(str::to_string)),
+        conversation_id: parsed.get("conversation_id").and_then(Value::as_str)
+            .or(fallback_conversation_id).map(str::to_string),
         served_model: None,
     })
 }
 
-/// Muse one-shot argv through the shared dispatch: identical to
-/// [`MuseEngine::args_for`] (read-only `muse exec --json`), with
-/// the slot's effort mapped through [`muse_effort`].
+/// Read-only Muse JSON argv with effort validated by [`muse_effort`].
 pub fn muse_cli_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
+    muse_exec_args(normalize_muse_model(&slot.model), muse_effort(Some(&slot.effort)), prompt, conversation_id)
+}
+
+fn muse_exec_args(model: String, effort: Option<String>, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
         "--json".to_string(),
         "--disable-shell".to_string(),
         "--disable-write".to_string(),
         "--model".to_string(),
-        normalize_muse_model(&slot.model),
+        model,
     ];
-    if let Some(eff) = muse_effort(Some(&slot.effort)) {
-        args.push("--reasoning-effort".to_string());
-        args.push(eff);
-    }
-    if let Some(cid) = conversation_id {
-        args.push("--session-id".to_string());
-        args.push(cid.to_string());
-    }
+    append_optional_arg(&mut args, "--reasoning-effort", effort.as_deref());
+    append_optional_arg(&mut args, "--session-id", conversation_id);
     args.push(prompt.to_string());
     args
 }
 
-/// One-shot argv for `engine` (the JS adapter `runTurn` argument
-/// shapes). `None` for an engine this build cannot execute.
+/// One-shot argv, or `None` for an unsupported engine.
 pub fn cli_args(engine: &str, slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Option<Vec<String>> {
     Some(match engine {
         "codex" => codex_args(slot, prompt, conversation_id),
@@ -1090,7 +932,7 @@ pub fn cli_args(engine: &str, slot: &Slot, prompt: &str, conversation_id: Option
     })
 }
 
-/// Parse one-shot `engine` output (the JS adapter result shapes).
+/// Parse one-shot output using the selected engine's protocol.
 fn parse_cli_output(engine: &str, stdout: &str, conversation_id: Option<&str>) -> Result<Turn, String> {
     match engine {
         "codex" => parse_codex_output(stdout, conversation_id),
@@ -1104,12 +946,9 @@ fn parse_cli_output(engine: &str, stdout: &str, conversation_id: Option<&str>) -
     }
 }
 
-/// Child-session argv for `engine`'s interactive TUI (the JS
-/// adapters' `childArgv(slot)`), starting with the resolved binary
-/// (`<NAME>_BIN` or the bare name). `None` for an engine this build
-/// cannot launch. Children run unattended, so adapters pre-approve
-/// what they can — muse is the exception: its sandbox stays ON
-/// (see [`muse_child_argv`]).
+/// Interactive TUI argv starting with `<NAME>_BIN` or the bare engine name.
+/// Unsupported engines return `None`. Children pre-approve where possible;
+/// Muse keeps its sandbox on (see [`muse_child_argv`]).
 pub fn child_argv(engine: &str, slot: &Slot) -> Option<Vec<String>> {
     let bin = crate::detect::engine_bin(engine);
     Some(match engine {
@@ -1146,9 +985,7 @@ pub fn child_argv(engine: &str, slot: &Slot) -> Option<Vec<String>> {
     })
 }
 
-/// Sub-agent slot child argv from supervisor config, for the
-/// configured sub-agent engine. `None` when that engine cannot be
-/// launched by this build.
+/// Configured sub-agent argv, or `None` for an unsupported engine.
 pub fn child_argv_from_config(config: &Config) -> Option<Vec<String>> {
     if config.sub_engine == "muse" {
         return Some(muse_child_argv_from_config(config));
@@ -1156,15 +993,11 @@ pub fn child_argv_from_config(config: &Config) -> Option<Vec<String>> {
     child_argv(&config.sub_engine, &Slot::subagents(config))
 }
 
-/// Keys that accept `engine`'s first-run trust dialog when `pane`
-/// shows it (the JS adapters' `trustKeys(pane)`); `None` when no
-/// dialog is on screen (or the engine has none).
+/// Keys to accept a visible first-run trust dialog, or `None` if none is recognized.
 pub fn child_trust_keys(engine: &str, pane: &str) -> Option<Vec<&'static str>> {
     match engine {
         "agy" => pane.contains("Do you trust the contents of this project?").then_some(vec!["Enter"]),
-        // Claude's trust dialog preselects "No, exit": a bare Enter
-        // kills the child. Accept is Down, then Enter — the
-        // opposite reflex from every other engine's dialog.
+        // Claude preselects "No, exit": Down then Enter accepts; Enter alone exits.
         "claude" => pane.contains("Quick safety check").then_some(vec!["Down", "Enter"]),
         "kimi" => pane.contains("Trust this folder?").then_some(vec!["Enter"]),
         "muse" => muse_trust_keys(pane),
@@ -1172,8 +1005,7 @@ pub fn child_trust_keys(engine: &str, pane: &str) -> Option<Vec<&'static str>> {
     }
 }
 
-/// Whether `engine`'s TUI is ready for input (the JS adapters'
-/// `readyDetect(pane)`).
+/// Whether the engine TUI is ready for input.
 pub fn child_ready(engine: &str, pane: &str) -> bool {
     match engine {
         "agy" => pane.contains("? for shortcuts"),
@@ -1181,22 +1013,16 @@ pub fn child_ready(engine: &str, pane: &str) -> bool {
         "kimi" => pane.contains("thinking:"),
         "claude" => pane.contains('❯'),
         "pi" => pi_ready(pane),
-        // No trust dialog on a fresh-dir grok launch (probed
-        // 2026-10-30): the TUI opens on its welcome screen with the
-        // composer live; tool approval is pre-granted by
-        // --always-approve in the child argv.
+        // Fresh Grok launches show a live composer with no trust dialog;
+        // child argv pre-grants tool approval with --always-approve.
         "grok" => pane.contains('❯'),
         "muse" => muse_ready(pane),
         _ => false,
     }
 }
 
-/// The multi-engine front-turn adapter: dispatches each turn to the
-/// configured engine's one-shot CLI form (the JS `ENGINES` table +
-/// `runSlotTurn`). Engine and slots are re-read from the supervisor
-/// config before every turn ([`Engine::apply_config`]), so a
-/// `config_set` change — engine included — takes effect from the
-/// next turn, as in the JS service.
+/// Dispatch turns to the configured engine and role slot.
+/// [`Engine::apply_config`] applies engine and slot changes before the next turn.
 pub struct CliEngine {
     kind: std::sync::Mutex<String>,
     front: std::sync::Mutex<Slot>,
@@ -1241,17 +1067,14 @@ impl CliEngine {
         };
         let args = cli_args(&kind, &slot, prompt, conversation_id).ok_or_else(|| unknown_engine_error(&kind))?;
         let bin = self.bin_override.clone().unwrap_or_else(|| crate::detect::engine_bin(&kind));
-        // The JS agy adapter takes no workdir: its turns always run
-        // in the runtime directory, never the per-thread one.
+        // Agy resumes in the runtime directory, never the thread directory.
         let workdir = if kind == "agy" { &self.workdir } else { workdir };
         let stdout = run_engine_cli(&bin, &args, workdir, self.timeout)?;
         parse_cli_output(&kind, &stdout, conversation_id)
     }
 
-    /// One trivial probe turn on the configured engine (the JS
-    /// `--selftest` live check). A failure distinguishes nothing by
-    /// itself (auth, sandbox, network) — callers record the error
-    /// and never attempt a re-login.
+    /// Optional `--selftest` probe; errors do not distinguish auth, sandbox or network.
+    /// Callers record failures without attempting a re-login.
     pub fn probe(&self) -> Result<Turn, String> {
         self.turn("Reply with exactly AGENT_SELFTEST_OK and nothing else.", None)
     }
@@ -1265,8 +1088,7 @@ impl Engine for CliEngine {
     }
 
     fn turn(&self, prompt: &str, conversation_id: Option<&str>) -> Result<Turn, String> {
-        let workdir = self.workdir.clone();
-        self.run(prompt, conversation_id, TurnSlot::Conversation, &workdir)
+        self.run(prompt, conversation_id, TurnSlot::Conversation, &self.workdir)
     }
 
     fn turn_in(&self, prompt: &str, conversation_id: Option<&str>, slot: TurnSlot, workdir: &Path) -> Result<Turn, String> {
@@ -1313,6 +1135,17 @@ mod tests {
         let resumed = e.args_for("again", Some("sess-1"));
         assert!(resumed.windows(2).any(|w| w == ["--session-id", "sess-1"]));
         assert_eq!(resumed.last().map(String::as_str), Some("again"));
+    }
+
+    #[test]
+    fn muse_args_preserve_raw_effort_and_empty_resume_id() {
+        let e = MuseEngine::new("muse-wonder-full", Some("turbo".to_string()), PathBuf::from("."));
+        let args = e.args_for("hello", Some(""));
+        assert!(args.windows(2).any(|pair| pair == ["--reasoning-effort", "turbo"]));
+        assert!(args.windows(2).any(|pair| pair == ["--session-id", ""]));
+        let cli_args = muse_cli_args(&Slot::new("muse-wonder-full", "turbo"), "hello", Some(""));
+        assert!(!cli_args.iter().any(|arg| arg == "--reasoning-effort"));
+        assert!(cli_args.windows(2).any(|pair| pair == ["--session-id", ""]));
     }
 
     #[test]

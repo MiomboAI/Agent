@@ -7,86 +7,18 @@ use rust_supervisor_prototype::transport::{
     RealSlackTransport, SlackApi, SocketModeClient, Transport,
 };
 use rust_supervisor_prototype::transport::Outgoing;
-use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-struct Captured {
-    request_line: String,
-    headers: String,
-    body: String,
-}
-
-/// Serve `responses.len()` HTTP requests on 127.0.0.1, replying with the
-/// canned (status, extra_headers, body) in order. Returns base URL and
-/// the captured requests (filled as requests arrive).
-fn fake_http(responses: Vec<(u16, String, String)>) -> (String, Arc<Mutex<Vec<Captured>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake http");
-    let addr = listener.local_addr().expect("fake http addr");
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let cap = Arc::clone(&captured);
-    std::thread::spawn(move || {
-        for (status, extra, body) in responses {
-            let (mut stream, _) = match listener.accept() {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            let mut header_end = None;
-            let mut content_length = 0usize;
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        raw.extend_from_slice(&buf[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let head = String::from_utf8_lossy(&raw[..pos]).to_lowercase();
-                                for line in head.lines() {
-                                    if let Some(v) = line.strip_prefix("content-length:") {
-                                        content_length = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(he) = header_end {
-                            if raw.len() >= he + content_length {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let text = String::from_utf8_lossy(&raw).into_owned();
-            let (head, req_body) = match text.split_once("\r\n\r\n") {
-                Some((h, b)) => (h.to_string(), b.to_string()),
-                None => (text.clone(), String::new()),
-            };
-            let request_line = head.lines().next().unwrap_or("").to_string();
-            cap.lock().expect("captured lock").push(Captured {
-                request_line,
-                headers: head,
-                body: req_body,
-            });
-            let resp = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-    (format!("http://{addr}"), captured)
-}
+#[path = "support/http.rs"]
+mod http;
+use http::fake_http;
 
 #[test]
 fn slack_post_message_round_trip_against_fake_server() {
-    let (base, captured) = fake_http(vec![(200, String::new(), r#"{"ok":true,"ts":"1.2"}"#.to_string())]);
+    let (base, captured) = fake_http::<4096>(vec![(200, String::new(), r#"{"ok":true,"ts":"1.2"}"#.to_string())]);
     let t = RealSlackTransport::with_base_url("test-bot-token".to_string(), base);
     t.post(Outgoing::Message {
         channel: "C123".into(),
@@ -110,7 +42,7 @@ fn slack_post_message_round_trip_against_fake_server() {
 
 #[test]
 fn slack_api_retries_once_on_ratelimited() {
-    let (base, captured) = fake_http(vec![
+    let (base, captured) = fake_http::<4096>(vec![
         (429, "retry-after: 0\r\n".to_string(), r#"{"ok":false,"error":"ratelimited"}"#.to_string()),
         (200, String::new(), r#"{"ok":true,"user_id":"UBOT"}"#.to_string()),
     ]);
@@ -122,11 +54,40 @@ fn slack_api_retries_once_on_ratelimited() {
 
 #[test]
 fn slack_api_error_names_method_not_token() {
-    let (base, _captured) = fake_http(vec![(200, String::new(), r#"{"ok":false,"error":"invalid_auth"}"#.to_string())]);
+    let (base, _captured) = fake_http::<4096>(vec![(200, String::new(), r#"{"ok":false,"error":"invalid_auth"}"#.to_string())]);
     let api = SlackApi::with_base_url("super-secret-fake".to_string(), base);
     let err = api.auth_test().expect_err("invalid_auth must error");
     assert!(err.contains("auth.test failed: invalid_auth"), "got: {err}");
     assert!(!err.contains("super-secret-fake"), "error must never carry the token");
+}
+
+#[test]
+fn slack_http_response_semantics_match_for_api_calls_and_uploads() {
+    for status in [200, 500] {
+        for body in ["not-json", r#"{"ok":true,"result":"accepted"}"#] {
+            let (base, captured) = fake_http::<4096>(vec![(status, String::new(), body.into()); 2]);
+            let api = SlackApi::with_base_url("secret-fake-token".into(), base);
+            let results = [
+                ("auth.test", api.auth_test()),
+                ("files.uploadV2", api.upload_text_file("C1", None, "reply.md", "reply", "lead")),
+            ];
+            for (method, result) in results {
+                if body == "not-json" {
+                    let error = result.expect_err("malformed response must fail");
+                    let prefix = if status == 200 {
+                        format!("{method}: unreadable response: ")
+                    } else {
+                        format!("{method}: HTTP {status}, unreadable response: ")
+                    };
+                    assert!(error.starts_with(&prefix), "{error}");
+                    assert!(!error.contains("secret-fake-token"), "{error}");
+                } else {
+                    assert_eq!(result.expect("Slack ok wins over HTTP status")["result"], "accepted");
+                }
+            }
+            assert_eq!(captured.lock().expect("captured lock").len(), 2);
+        }
+    }
 }
 
 #[test]

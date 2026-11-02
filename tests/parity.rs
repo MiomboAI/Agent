@@ -15,80 +15,14 @@ use rust_supervisor_prototype::status::{status_lines, status_with_suffix};
 use rust_supervisor_prototype::transport::{
     set_status_body, InboundMessage, MockTransport, SlackApi,
 };
-use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-struct Captured {
-    request_line: String,
-    headers: String,
-    body: String,
-}
-
-/// Serve canned HTTP responses on 127.0.0.1, capturing each request
-/// (same fake-server pattern as tests/live_supervisor.rs).
-fn fake_http(responses: Vec<(u16, String, String)>) -> (String, Arc<Mutex<Vec<Captured>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake http");
-    let addr = listener.local_addr().expect("fake http addr");
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let cap = Arc::clone(&captured);
-    std::thread::spawn(move || {
-        for (status, extra, body) in responses {
-            let (mut stream, _) = match listener.accept() {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 8192];
-            let mut header_end = None;
-            let mut content_length = 0usize;
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        raw.extend_from_slice(&buf[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let head = String::from_utf8_lossy(&raw[..pos]).to_lowercase();
-                                for line in head.lines() {
-                                    if let Some(v) = line.strip_prefix("content-length:") {
-                                        content_length = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(he) = header_end {
-                            if raw.len() >= he + content_length {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let text = String::from_utf8_lossy(&raw).into_owned();
-            let (head, req_body) = match text.split_once("\r\n\r\n") {
-                Some((h, b)) => (h.to_string(), b.to_string()),
-                None => (text.clone(), String::new()),
-            };
-            cap.lock().expect("captured lock").push(Captured {
-                request_line: head.lines().next().unwrap_or("").to_string(),
-                headers: head,
-                body: req_body,
-            });
-            let resp = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    });
-    (format!("http://{addr}"), captured)
-}
+#[path = "support/http.rs"]
+mod http;
+use http::fake_http;
 
 fn temp_root(tag: &str) -> std::path::PathBuf {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -133,7 +67,7 @@ fn set_status_body_shape_and_clear_omits_loading() {
 #[test]
 fn set_status_round_trip_against_fake_server() {
     let (base, captured) =
-        fake_http(vec![(200, String::new(), r#"{"ok":true}"#.to_string())]);
+        fake_http::<8192>(vec![(200, String::new(), r#"{"ok":true}"#.to_string())]);
     let api = SlackApi::with_base_url("test-bot-token".to_string(), base);
     let loading = vec!["is working on it...".to_string(), "is verifying the details...".to_string()];
     api.set_thread_status("C77", "33.3", "is working on it... · 2 sub agents", &loading)
@@ -610,6 +544,61 @@ fn config_get_and_set_round_trip_and_validation() {
 }
 
 #[test]
+fn config_slots_clear_effort_and_validate_before_persisting() {
+    use serde_json::json;
+    let (app, _prompts, _transport, dir) = scripted_app("config-slots", &[]);
+    let set = |args| app.execute_tool(&ToolCall {
+        tool: "config_set".into(), args, prose: String::new(), trailing_prose: String::new(),
+    }, None, None);
+    for (slot, prefix) in [("front", "AGENT"), ("subagents", "SUBAGENT"), ("heartbeat", "HEARTBEAT")] {
+        for cleared in [json!(""), json!(null)] {
+            let changed = set(json!({"slot":slot,"model":"new-model","effort":"high"}));
+            assert_eq!(changed["changed"], slot);
+            let env = std::fs::read_to_string(dir.join(".env")).expect("saved env");
+            assert!(env.contains(&format!("{prefix}_MODEL=new-model")), "{env}");
+            assert!(env.contains(&format!("{prefix}_EFFORT=high")), "{env}");
+            {
+                let cfg = app.config();
+                let (model, effort) = match slot {
+                    "front" => (&cfg.front_model, &cfg.front_effort),
+                    "subagents" => (&cfg.sub_model, &cfg.sub_effort),
+                    _ => (&cfg.heartbeat_model, &cfg.heartbeat_effort),
+                };
+                assert_eq!((model.as_str(), effort.as_str()), ("new-model", "high"));
+            }
+            assert_eq!(set(json!({"slot":slot,"effort":cleared}))["changed"], slot);
+            let env = std::fs::read_to_string(dir.join(".env")).expect("saved env");
+            assert!(!env.contains(&format!("{prefix}_EFFORT=")), "{env}");
+            let cfg = app.config();
+            let effort = match slot {
+                "front" => &cfg.front_effort,
+                "subagents" => &cfg.sub_effort,
+                _ => &cfg.heartbeat_effort,
+            };
+            assert!(effort.is_empty(), "{slot}: {effort}");
+        }
+    }
+    let env_before = std::fs::read_to_string(dir.join(".env")).expect("saved env");
+    let config_before = format!("{:?}", *app.config());
+    for slot in ["front", "subagents", "heartbeat"] {
+        for (extra, expected) in [
+            (json!({"engine":"warp","model":"bad model!","effort":"bad effort!"}),
+                if slot == "heartbeat" { "shares the front-end engine" } else { "unknown engine warp" }),
+            (json!({"model":"bad model!","effort":"bad effort!"}), "implausible model id: bad model!"),
+            (json!({"model":"would-change","effort":"bad effort!"}), "implausible effort: bad effort!"),
+        ] {
+            let mut args = extra;
+            args["slot"] = json!(slot);
+            let result = set(args);
+            assert!(result["error"].as_str().expect("validation error").contains(expected), "{result}");
+            assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), env_before);
+            assert_eq!(format!("{:?}", *app.config()), config_before);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn tmux_tool_errors_and_long_send_via_file() {
     let (mut app, _prompts, _transport, dir) = scripted_app("tmux-tools", &[]);
     app.tmux = install_fake_tmux(&dir);
@@ -854,7 +843,7 @@ fn block_actions_envelope_over_fake_ws() {
 #[test]
 fn block_action_fake_http_update_round_trip() {
     // chat.update + postMessage-with-blocks against the fake API.
-    let (base, captured) = fake_http(vec![
+    let (base, captured) = fake_http::<8192>(vec![
         (200, String::new(), r#"{"ok":true,"ts":"777.1"}"#.to_string()),
         (200, String::new(), r#"{"ok":true}"#.to_string()),
     ]);
@@ -975,7 +964,7 @@ fn failed_upload_falls_back_to_chunks() {
 #[test]
 fn upload_multipart_round_trip_against_fake_server() {
     let (base, captured) =
-        fake_http(vec![(200, String::new(), r#"{"ok":true}"#.to_string())]);
+        fake_http::<8192>(vec![(200, String::new(), r#"{"ok":true}"#.to_string())]);
     let api = SlackApi::with_base_url("test-bot-token".to_string(), base);
     api.upload_text_file(
         "C9",
@@ -1002,7 +991,7 @@ fn upload_multipart_round_trip_against_fake_server() {
     assert!(body.contains("name=\"initial_comment\""));
     assert!(body.contains("_(The full reply is attached as a file.)_"));
     // A Slack-side refusal names the method the JS way.
-    let (base, _cap) = fake_http(vec![(
+    let (base, _cap) = fake_http::<8192>(vec![(
         200,
         String::new(),
         r#"{"ok":false,"error":"missing_scope"}"#.to_string(),

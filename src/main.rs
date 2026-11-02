@@ -58,9 +58,7 @@ fn selftest() -> Result<(), String> {
             .contains("dm:TEST"),
     )?;
 
-    // 3. Real local tmux smoke test (skipped, not failed, when tmux
-    // cannot actually work here — no binary, or the socket is blocked
-    // by a sandbox, which `probe` detects by trying for real).
+    // Skip the tmux smoke test when the binary or socket is unavailable.
     let t = rust_supervisor_prototype::tmux::Tmux::new("rsproto");
     if t.probe() {
         let session = t.sanitize_session_name("selftest");
@@ -74,8 +72,7 @@ fn selftest() -> Result<(), String> {
         println!("SKIP: tmux smoke test (tmux unavailable or socket blocked)");
     }
 
-    // 4. Heartbeat decisions at the loop level: an entry whose sessions
-    // all ended is removed and earns a turn.
+    // Ended sessions remove the heartbeat entry and earn a turn.
     app.supervise("task:gone", "C0TEST", vec!["rsproto-no-such-session".to_string()], "gone");
     let decisions = app.heartbeat_tick(0);
     check(
@@ -84,10 +81,7 @@ fn selftest() -> Result<(), String> {
             && !app.supervision().contains_key("task:gone"),
     )?;
 
-    // 5. Slack round-trip (mock): a Socket Mode envelope is parsed,
-    // routed, handled, and its chat.postMessage body shape verified.
-    // The HTTP and websocket wire round-trips against local fake
-    // servers are covered by `cargo test` (tests/live_supervisor.rs).
+    // Mock Slack routing and posting; cargo test covers the wire protocols.
     slack_round_trip_checks(&dir)?;
     bridge_checks(&dir)?;
     status_checks(&dir)?;
@@ -98,13 +92,8 @@ fn selftest() -> Result<(), String> {
     rules_checks()?;
     slice7_checks()?;
 
-    // 6. Muse adapter (mock): MSP parsing, plus a fake `muse`
-    // script exercising the real subprocess path. Then one real
-    // trivial probe, opportunistically: skipped (not failed) when
-    // muse cannot run here — no re-login is ever attempted.
-    // Every catalog engine gets the same three mock checks: output
-    // parsing, child argv/trust shape, and a turn through the real
-    // subprocess adapter against a fake CLI script.
+    // Check each engine's parsing, child argv/trust, and fake subprocess.
+    // The optional live Muse probe skips unavailable engines without re-login.
     muse_mock_checks(&dir)?;
     codex_mock_checks(&dir)?;
     claude_mock_checks(&dir)?;
@@ -130,13 +119,8 @@ fn selftest() -> Result<(), String> {
     // heartbeat thread, offline against mocks.
     daemon_smoke(&dir)?;
 
-    // 8. The JS `--selftest` ends with one live turn on the
-    // CONFIGURED engine. Mirror it for every non-muse catalog
-    // engine: PASS only on the exact expected reply, SKIP (never
-    // FAIL) when the engine cannot run here — sandbox and auth
-    // failures are indistinguishable from inside, and no re-login
-    // is attempted. This loads the operator .env, so it runs last:
-    // the mock checks above must not see operator environment.
+    // Finally probe the configured non-Muse engine: exact reply = PASS,
+    // unavailable = SKIP, without re-login. Load .env only after mock checks.
     let root = root_dir();
     rust_supervisor_prototype::state::load_env_file(
         &rust_supervisor_prototype::state::env_file_path(&root),
@@ -589,8 +573,25 @@ fn write_fake_cli(dir: &std::path::Path, name: &str, body: &str) -> Result<std::
     Ok(script)
 }
 
+fn check_fake_cli(
+    dir: &std::path::Path,
+    kind: &str,
+    slot: rust_supervisor_prototype::engine::Slot,
+    body: &str,
+) -> Result<(), String> {
+    let fake_dir = dir.join(format!("fake-{kind}"));
+    let script = write_fake_cli(&fake_dir, kind, body)?;
+    let mut engine = CliEngine::new(kind, slot, fake_dir);
+    engine.bin_override = Some(script.to_string_lossy().into_owned());
+    let turn = engine.turn("anything", None)?;
+    check(
+        &format!("{kind} adapter against fake {kind} script (mock)"),
+        turn.response == format!("fake {kind} ok"),
+    )
+}
+
 fn codex_mock_checks(dir: &std::path::Path) -> Result<(), String> {
-    use rust_supervisor_prototype::engine::{child_argv, parse_codex_output, CliEngine, Slot};
+    use rust_supervisor_prototype::engine::{child_argv, parse_codex_output, Slot};
     let parsed = parse_codex_output(
         "{\"type\":\"thread.started\",\"thread_id\":\"th-1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"hi from codex\"}}",
         None,
@@ -605,21 +606,17 @@ fn codex_mock_checks(dir: &std::path::Path) -> Result<(), String> {
         argv.windows(2).any(|w| w == ["-m", "gpt-6-astra"])
             && argv.iter().any(|a| a == "model_reasoning_effort=\"ultra\""),
     )?;
-    let fake_dir = dir.join("fake-codex");
-    let script = write_fake_cli(
-        &fake_dir,
+    check_fake_cli(
+        dir,
         "codex",
+        Slot::new("gpt-6.1-sol", ""),
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"th-2\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"fake codex ok\"}}'\n",
     )?;
-    let mut engine = CliEngine::new("codex", Slot::new("gpt-6.1-sol", ""), fake_dir);
-    engine.bin_override = Some(script.to_string_lossy().into_owned());
-    let turn = engine.turn("anything", None)?;
-    check("codex adapter against fake codex script (mock)", turn.response == "fake codex ok")?;
     Ok(())
 }
 
 fn claude_mock_checks(dir: &std::path::Path) -> Result<(), String> {
-    use rust_supervisor_prototype::engine::{child_argv, child_trust_keys, parse_claude_output, CliEngine, Slot};
+    use rust_supervisor_prototype::engine::{child_argv, child_trust_keys, parse_claude_output, Slot};
     let parsed = parse_claude_output(
         "{\"result\":\"hi from claude\",\"session_id\":\"s-1\",\"modelUsage\":{\"claude-sonnet-5-5\":{}}}",
         None,
@@ -637,21 +634,17 @@ fn claude_mock_checks(dir: &std::path::Path) -> Result<(), String> {
             && argv.windows(2).any(|w| w == ["--effort", "max"])
             && child_trust_keys("claude", "Quick safety check") == Some(vec!["Down", "Enter"]),
     )?;
-    let fake_dir = dir.join("fake-claude");
-    let script = write_fake_cli(
-        &fake_dir,
+    check_fake_cli(
+        dir,
         "claude",
+        Slot::new("claude-sonnet-5-5", "low"),
         "#!/bin/sh\nprintf '%s\\n' '{\"result\":\"fake claude ok\",\"session_id\":\"s-2\"}'\n",
     )?;
-    let mut engine = CliEngine::new("claude", Slot::new("claude-sonnet-5-5", "low"), fake_dir);
-    engine.bin_override = Some(script.to_string_lossy().into_owned());
-    let turn = engine.turn("anything", None)?;
-    check("claude adapter against fake claude script (mock)", turn.response == "fake claude ok")?;
     Ok(())
 }
 
 fn pi_mock_checks(dir: &std::path::Path) -> Result<(), String> {
-    use rust_supervisor_prototype::engine::{child_argv, parse_pi_output, pi_model_string, CliEngine, Slot};
+    use rust_supervisor_prototype::engine::{child_argv, parse_pi_output, pi_model_string, Slot};
     let parsed = parse_pi_output(
         "{\"type\":\"session\",\"id\":\"pi-1\"}\n{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"glm-5.3\",\"content\":[{\"type\":\"text\",\"text\":\"hi from pi\"}]}}",
         None,
@@ -670,21 +663,17 @@ fn pi_mock_checks(dir: &std::path::Path) -> Result<(), String> {
             && argv.windows(2).any(|w| w == ["--model", "zai/glm-5.3:max"])
             && argv.iter().any(|a| a == "--approve"),
     )?;
-    let fake_dir = dir.join("fake-pi");
-    let script = write_fake_cli(
-        &fake_dir,
+    check_fake_cli(
+        dir,
         "pi",
+        Slot::new("zai/glm-5.3-flash", ""),
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"session\",\"id\":\"pi-2\"}' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"fake pi ok\"}]}}'\n",
     )?;
-    let mut engine = CliEngine::new("pi", Slot::new("zai/glm-5.3-flash", ""), fake_dir);
-    engine.bin_override = Some(script.to_string_lossy().into_owned());
-    let turn = engine.turn("anything", None)?;
-    check("pi adapter against fake pi script (mock)", turn.response == "fake pi ok")?;
     Ok(())
 }
 
 fn grok_mock_checks(dir: &std::path::Path) -> Result<(), String> {
-    use rust_supervisor_prototype::engine::{child_argv, grok_effort, parse_grok_output, CliEngine, Slot};
+    use rust_supervisor_prototype::engine::{child_argv, grok_effort, parse_grok_output, Slot};
     let parsed = parse_grok_output(
         "{\"text\":\"hi from grok\",\"sessionId\":\"g-1\",\"modelUsage\":{\"grok-4.7-build\":{}}}",
         None,
@@ -702,21 +691,17 @@ fn grok_mock_checks(dir: &std::path::Path) -> Result<(), String> {
             && argv.windows(2).any(|w| w == ["--reasoning-effort", "xhigh"])
             && argv.iter().any(|a| a == "--always-approve"),
     )?;
-    let fake_dir = dir.join("fake-grok");
-    let script = write_fake_cli(
-        &fake_dir,
+    check_fake_cli(
+        dir,
         "grok",
+        Slot::new("grok-4.7", ""),
         "#!/bin/sh\nprintf '%s\\n' '{\"text\":\"fake grok ok\",\"sessionId\":\"g-2\"}'\n",
     )?;
-    let mut engine = CliEngine::new("grok", Slot::new("grok-4.7", ""), fake_dir);
-    engine.bin_override = Some(script.to_string_lossy().into_owned());
-    let turn = engine.turn("anything", None)?;
-    check("grok adapter against fake grok script (mock)", turn.response == "fake grok ok")?;
     Ok(())
 }
 
 fn kimi_mock_checks(dir: &std::path::Path) -> Result<(), String> {
-    use rust_supervisor_prototype::engine::{child_argv, child_trust_keys, parse_kimi_output, CliEngine, Slot};
+    use rust_supervisor_prototype::engine::{child_argv, child_trust_keys, parse_kimi_output, Slot};
     let parsed = parse_kimi_output(
         "{\"role\":\"assistant\",\"content\":\"hi \"}\n{\"role\":\"assistant\",\"content\":\"from kimi\"}\n{\"type\":\"session.resume_hint\",\"session_id\":\"k-1\"}",
         None,
@@ -732,21 +717,17 @@ fn kimi_mock_checks(dir: &std::path::Path) -> Result<(), String> {
             && argv.iter().any(|a| a == "kimi-code/k3.1-pro-highspeed")
             && child_trust_keys("kimi", "Trust this folder?") == Some(vec!["Enter"]),
     )?;
-    let fake_dir = dir.join("fake-kimi");
-    let script = write_fake_cli(
-        &fake_dir,
+    check_fake_cli(
+        dir,
         "kimi",
+        Slot::new("kimi-code/k3", ""),
         "#!/bin/sh\nprintf '%s\\n' '{\"role\":\"assistant\",\"content\":\"fake kimi ok\"}' '{\"type\":\"session.resume_hint\",\"session_id\":\"k-2\"}'\n",
     )?;
-    let mut engine = CliEngine::new("kimi", Slot::new("kimi-code/k3", ""), fake_dir);
-    engine.bin_override = Some(script.to_string_lossy().into_owned());
-    let turn = engine.turn("anything", None)?;
-    check("kimi adapter against fake kimi script (mock)", turn.response == "fake kimi ok")?;
     Ok(())
 }
 
 fn agy_mock_checks(dir: &std::path::Path) -> Result<(), String> {
-    use rust_supervisor_prototype::engine::{child_argv, child_trust_keys, parse_agy_output, CliEngine, Slot};
+    use rust_supervisor_prototype::engine::{child_argv, child_trust_keys, parse_agy_output, Slot};
     let parsed = parse_agy_output(
         "{\"status\":\"SUCCESS\",\"response\":\"hi from agy\",\"conversation_id\":\"a-1\"}",
         None,
@@ -765,16 +746,12 @@ fn agy_mock_checks(dir: &std::path::Path) -> Result<(), String> {
             && argv.iter().any(|a| a == "--dangerously-skip-permissions")
             && child_trust_keys("agy", "Do you trust the contents of this project?") == Some(vec!["Enter"]),
     )?;
-    let fake_dir = dir.join("fake-agy");
-    let script = write_fake_cli(
-        &fake_dir,
+    check_fake_cli(
+        dir,
         "agy",
+        Slot::new("gemini-3.8-flash-high", ""),
         "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"response\":\"fake agy ok\",\"conversation_id\":\"a-2\"}'\n",
     )?;
-    let mut engine = CliEngine::new("agy", Slot::new("gemini-3.8-flash-high", ""), fake_dir);
-    engine.bin_override = Some(script.to_string_lossy().into_owned());
-    let turn = engine.turn("anything", None)?;
-    check("agy adapter against fake agy script (mock)", turn.response == "fake agy ok")?;
     Ok(())
 }
 
@@ -826,6 +803,19 @@ fn root_dir() -> PathBuf {
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+fn cached_user_name(
+    client: &SocketModeClient,
+    names: &mut HashMap<String, String>,
+    user_id: &str,
+) -> String {
+    names.entry(user_id.to_string()).or_insert_with(|| {
+        client.api().user_name(user_id).unwrap_or_else(|e| {
+            eprintln!("users.info failed for {user_id}: {e}");
+            user_id.to_string()
+        })
+    }).clone()
+}
+
 /// Spawn the heartbeat and (optional) Socket Mode threads, then run
 /// the service loop on this thread. The socket handler resolves user
 /// names with a per-run cache before enqueueing, like the JS service.
@@ -848,13 +838,7 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
             let bot_user_id = client.bot_user_id().to_string();
             let mut names: HashMap<String, String> = HashMap::new();
             let mut handler = |mut msg: rust_supervisor_prototype::transport::InboundMessage| {
-                let name = names.entry(msg.user.clone()).or_insert_with(|| {
-                    client.api().user_name(&msg.user).unwrap_or_else(|e| {
-                        eprintln!("users.info failed for {}: {e}", msg.user);
-                        msg.user.clone()
-                    })
-                });
-                msg.user_name = Some(name.clone());
+                msg.user_name = Some(cached_user_name(&client, &mut names, &msg.user));
                 let _ = tx.send(DaemonEvent::Inbound(msg));
             };
             // Actions resolve names through a cache of their own so
@@ -866,19 +850,8 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
                 let user_id = payload
                     .get("user")
                     .and_then(|u| u.get("id"))
-                    .and_then(|i| i.as_str())
-                    .map(str::to_string);
-                let user_name = user_id.map(|uid| {
-                    action_names
-                        .entry(uid.clone())
-                        .or_insert_with(|| {
-                            client.api().user_name(&uid).unwrap_or_else(|e| {
-                                eprintln!("users.info failed for {uid}: {e}");
-                                uid.clone()
-                            })
-                        })
-                        .clone()
-                });
+                    .and_then(|i| i.as_str());
+                let user_name = user_id.map(|uid| cached_user_name(&client, &mut action_names, uid));
                 let _ = action_tx.send(DaemonEvent::BlockAction {
                     payload,
                     bot_user_id: bot_user_id.clone(),
@@ -1080,46 +1053,29 @@ fn run_setup_cli() -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("--detect") => match run_detect() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("detect failed: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        Some("--setup") => match run_setup_cli() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("setup failed: {e}");
-                ExitCode::FAILURE
-            }
-        },
-        Some("--selftest") => match selftest() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        },
+    let (error_prefix, result) = match args.get(1).map(String::as_str) {
+        Some("--detect") => ("detect failed: ", run_detect()),
+        Some("--setup") => ("setup failed: ", run_setup_cli()),
+        Some("--selftest") => ("", selftest()),
         Some("--daemon") => {
             let mock = args.iter().skip(2).any(|a| a == "--mock");
-            match run_daemon(mock) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("daemon failed: {e}");
-                    ExitCode::FAILURE
-                }
-            }
+            ("daemon failed: ", run_daemon(mock))
         }
         Some("--version") => {
             println!("rust-supervisor-prototype {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
         _ => {
             eprintln!("usage: rust-supervisor-prototype [--selftest | --daemon [--mock] | --detect | --setup | --version]");
             eprintln!("--daemon needs SLACK_BOT_TOKEN and SLACK_APP_TOKEN in the environment (never in the repo).");
-            ExitCode::from(2)
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error_prefix}{error}");
+            ExitCode::FAILURE
         }
     }
 }

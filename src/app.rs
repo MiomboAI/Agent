@@ -25,8 +25,7 @@ use crate::tools::choices_blocks;
 use crate::transport::{parse_block_action, InboundMessage, Outgoing, Transport};
 use std::collections::BTreeMap;
 
-/// Appended to the turn for non-mention bridge messages, verbatim
-/// from the JavaScript supervisor.
+/// Appended verbatim to turns for non-mention bridge messages.
 pub const BRIDGE_NOTE: &str = "[System note: this message arrived in #bridge and was not addressed to you. Reply only if it addresses you by name or role, or you have something genuinely worth adding as your character. Otherwise reply with exactly: SILENCE. Never post filler, acknowledgements, or greetings here.]";
 
 /// What one handled message did, for daemon logging and tests.
@@ -42,19 +41,15 @@ pub enum HandleOutcome {
     Setup,
 }
 
-/// How mid-turn prose (an acknowledgment before a tool call, or a
-/// message combined with one) is treated: user turns post it
-/// immediately (the JS `onProse`), heartbeat turns only collect it
-/// for the end-of-turn summary.
+/// User turns post mid-turn prose immediately; heartbeat turns collect
+/// it for the end-of-turn summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProseMode {
     PostImmediately,
     CollectOnly,
 }
 
-/// Conversation context a tool loop needs (the JS `runToolLoop`
-/// options): who asked, where replies and choice buttons go, which
-/// sessions were already known, and where the thread status lives.
+/// Tool-loop routing, speaker, known sessions, and thread-status context.
 #[derive(Debug, Clone)]
 pub struct ToolLoopContext {
     pub user_id: Option<String>,
@@ -64,13 +59,12 @@ pub struct ToolLoopContext {
     pub thread_root: Option<String>,
     pub known_sessions: Vec<String>,
     pub prose_mode: ProseMode,
-    /// The slot every turn in this loop runs on (the JS loop's
-    /// `runTurn` closure is bound to one slot: conversation turns
-    /// on the front end, heartbeat turns on the heartbeat slot).
+    /// Every turn in the loop uses this slot: the front end for
+    /// conversation turns, the heartbeat slot for heartbeat turns.
     pub slot: TurnSlot,
 }
 
-/// What a finished tool loop produced (the JS `runToolLoop` return).
+/// The final response, created sessions, and prose from a tool loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolLoopOutcome {
     /// The final model response (may still be a tool call when the
@@ -90,19 +84,15 @@ pub struct App<E: Engine, T: Transport> {
     pub conversations: std::sync::Mutex<Conversations>,
     pub supervision: std::sync::Mutex<Supervision>,
     pub tmux: Tmux,
-    /// Tracked assistant thread statuses, by conversation key (the
-    /// JS `threadStatus` map). Pure presentation state.
+    /// Presentation-only thread statuses, indexed by conversation key.
     pub thread_status: std::sync::Mutex<BTreeMap<String, ThreadStatusEntry>>,
-    /// Engine-detection cache (`config_get` asks at most every 60s,
-    /// like the JS `detectCache`).
+    /// Engine-detection cache; `config_get` refreshes at most every 60s.
     detect_cache: std::sync::Mutex<Option<(Instant, Vec<DetectedEngine>)>>,
-    /// Test seam: when set, engine detection returns this list
-    /// instead of probing the host, so setup/`config_get` tests are
-    /// deterministic on any machine.
+    /// Test seam: use this engine list instead of probing the host.
     pub detected_override: std::sync::Mutex<Option<Vec<DetectedEngine>>>,
-    /// Soft limit for one turn's tool loop (JS `TURN_SOFT_LIMIT_MS`).
+    /// Soft limit for one turn's tool loop.
     pub turn_soft_limit: Duration,
-    /// Delay before the single engine-turn retry (JS: 4s).
+    /// Delay before the single engine-turn retry.
     pub engine_retry_delay: Duration,
     /// (checked, in-progress state) for the setup conversation.
     setup: std::sync::Mutex<(bool, Option<crate::setup::SetupState>)>,
@@ -134,9 +124,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         })
     }
 
-    /// The live configuration, behind its lock. Turns run on
-    /// several threads at once (per-conversation queues), and
-    /// `config_set` / setup mutate it in place.
+    /// Shared configuration: per-conversation queues run concurrently,
+    /// while `config_set` and setup mutate it in place.
     pub fn config(&self) -> std::sync::MutexGuard<'_, Config> {
         self.config.lock().expect("config lock poisoned")
     }
@@ -157,8 +146,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         self.thread_status.lock().expect("thread status lock poisoned")
     }
 
-    /// Install a deterministic engine-detection result (test seam;
-    /// production detection probes the host).
+    /// Override host engine detection for deterministic tests.
     pub fn set_detected_override(&self, engines: Option<Vec<DetectedEngine>>) {
         *self
             .detected_override
@@ -172,8 +160,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         write_json_atomic(&path, &*conversations).map_err(|e| e.to_string())
     }
 
-    /// Apply the tracked status for `key` (JS `applyThreadStatus`):
-    /// fire-and-forget; a failure is logged and never fails a turn.
+    /// Apply the tracked status; log failures without failing the turn.
     pub fn apply_thread_status(&self, key: &str) {
         let entry = { self.thread_status().get(key).cloned() };
         let Some(s) = entry else { return };
@@ -183,9 +170,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// Set the typing-indicator status for a thread (JS
-    /// `setThreadStatus`). `count` overrides the sub-agent count;
-    /// `None` keeps the previously tracked count.
+    /// Set the thread's typing indicator. `count` overrides the tracked
+    /// sub-agent count; `None` preserves it.
     pub fn set_thread_status(
         &self,
         key: &str,
@@ -213,8 +199,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         self.apply_thread_status(key);
     }
 
-    /// Clear the status for a thread (JS `clearThreadStatus`):
-    /// untrack it, then send the empty status, ignoring failures.
+    /// Untrack the thread and send an empty status, ignoring failures.
     pub fn clear_thread_status(&self, key: &str) {
         let Some(s) = self.thread_status().remove(key) else { return };
         let _ = self.transport.set_status(&s.channel, &s.thread_ts, "", &[]);
@@ -228,9 +213,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// Identity + operating rules, read fresh each time (the JS
-    /// `getPersona`): editing identity.md takes effect on the next
-    /// new conversation with no restart.
+    /// Read identity and rules afresh so identity.md edits take effect
+    /// on the next new conversation without a restart.
     pub fn persona(&self) -> String {
         first_turn_prompt(&load_identity(&self.config()), OPERATING_RULES)
     }
@@ -248,8 +232,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// Detected engines, from the override when set, else the host
-    /// with a 60s cache (the JS `config_get` behavior).
+    /// Use the detection override when set, otherwise a 60s host cache.
     pub fn detected_engines(&self) -> Vec<DetectedEngine> {
         if let Some(list) = self
             .detected_override
@@ -273,14 +256,13 @@ impl<E: Engine, T: Transport> App<E, T> {
         list
     }
 
-    /// Sessions from `names` that are alive right now (JS `liveAmong`).
+    /// Sessions from `names` that are alive right now.
     fn live_among(&self, names: &[String]) -> Vec<String> {
         names.iter().filter(|s| self.tmux.exists(s)).cloned().collect()
     }
 
-    /// Pane hashes for change detection over `names`: SHA-1 over
-    /// the visible screen minus its footer, `None` when the pane
-    /// cannot be captured (the JS `paneHashesFor`/`paneHash`).
+    /// Hash visible screens without their footers; use `None` when
+    /// capture fails. [`pane_screen_hash`] defines the hash format.
     fn pane_hashes_for(&self, names: &[String]) -> BTreeMap<String, Option<String>> {
         names
             .iter()
@@ -295,8 +277,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             .collect()
     }
 
-    /// Record a finished engine turn's conversation id and served
-    /// model (the JS callers' `if (result.conversation_id)` step).
+    /// Log the served model and persist any returned conversation id.
     fn record_turn(&self, key: &str, turn: &Turn) {
         if let Some(model) = &turn.served_model {
             eprintln!("turn served by {model} key={key}");
@@ -309,17 +290,9 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// One engine turn with the JS `runTurnWithFallback` policy: one
-    /// retry on a transient failure (a failed turn does not append
-    /// to the conversation, so re-issuing is safe), then — for a
-    /// resumed conversation that keeps failing — a fresh
-    /// conversation rebuilt with persona and a recap note, rather
-    /// than dead-ending on a poisoned history.
-    /// The per-thread working directory a turn runs in (the JS
-    /// `threadWorkdir(key)`): `runtime/threads/<key>` with every
-    /// non-`[a-zA-Z0-9_-]` run replaced by `_`. Some engines'
-    /// session resume is workdir-sensitive, so a conversation must
-    /// always run in the same directory.
+    /// Use `runtime/threads/<key>`, replacing each non-`[a-zA-Z0-9_-]`
+    /// run with `_`. Keep this directory stable: some engines resume
+    /// sessions by working directory.
     fn thread_workdir(&self, key: &str) -> std::path::PathBuf {
         let mut name = String::new();
         let mut in_bad = false;
@@ -338,6 +311,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         dir
     }
 
+    /// Retry once, then rebuild a failed resumed conversation with persona
+    /// and a recap. Failed turns do not append to conversation history.
     fn run_turn_with_fallback(
         &self,
         key: &str,
@@ -376,18 +351,16 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// Post a reply through the rendering boundary (the JS
-    /// `postText`): the text arrives with markdown intact, and all
-    /// conversion decisions happen in `plan_post`. A failed
-    /// markdown-block post falls back to plain chunks, as in the JS.
+    /// Post intact markdown through [`plan_post`]. Failed markdown-block
+    /// or file posts fall back to plain text chunks.
     pub fn post_reply(
         &self,
         channel: &str,
         thread_ts: Option<&str>,
         text: &str,
     ) -> Result<(), String> {
-        match plan_post(text) {
-            PostPlan::Empty => Ok(()),
+        let chunks = match plan_post(text) {
+            PostPlan::Empty => return Ok(()),
             PostPlan::MarkdownBlock { fallback, markdown } => {
                 let msg = Outgoing::Message {
                     channel: channel.to_string(),
@@ -396,37 +369,17 @@ impl<E: Engine, T: Transport> App<E, T> {
                     markdown: Some(markdown),
                 };
                 match self.transport.post(msg) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => return Ok(()),
                     Err(e) => {
                         eprintln!("markdown block post failed, falling back to text: {e}");
-                        for chunk in chunk_text(&fallback) {
-                            self.transport.post(Outgoing::Message {
-                                channel: channel.to_string(),
-                                thread_ts: thread_ts.map(str::to_string),
-                                text: chunk,
-                                markdown: None,
-                            })?;
-                        }
-                        Ok(())
+                        chunk_text(&fallback)
                     }
                 }
             }
-            PostPlan::TextChunks(chunks) => {
-                for chunk in chunks {
-                    self.transport.post(Outgoing::Message {
-                        channel: channel.to_string(),
-                        thread_ts: thread_ts.map(str::to_string),
-                        text: chunk,
-                        markdown: None,
-                    })?;
-                }
-                Ok(())
-            }
+            PostPlan::TextChunks(chunks) => chunks,
             PostPlan::FileAttach { full, lead, chunks } => {
-                // The full reply travels as a file and the opening
-                // chunk is the message. Needs the files:write
-                // scope — without it the upload fails and the plain
-                // chunk path carries the reply, as before.
+                // Uploads require files:write; plain chunks carry the reply
+                // if that scope is missing or the upload otherwise fails.
                 let upload = Outgoing::FileUpload {
                     channel: channel.to_string(),
                     thread_ts: thread_ts.map(str::to_string),
@@ -437,28 +390,27 @@ impl<E: Engine, T: Transport> App<E, T> {
                     ),
                 };
                 match self.transport.post(upload) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => return Ok(()),
                     Err(e) => {
                         eprintln!("file attach failed, falling back to chunks: {e}");
-                        for chunk in chunks {
-                            self.transport.post(Outgoing::Message {
-                                channel: channel.to_string(),
-                                thread_ts: thread_ts.map(str::to_string),
-                                text: chunk,
-                                markdown: None,
-                            })?;
-                        }
-                        Ok(())
+                        chunks
                     }
                 }
             }
+        };
+        for chunk in chunks {
+            self.transport.post(Outgoing::Message {
+                channel: channel.to_string(),
+                thread_ts: thread_ts.map(str::to_string),
+                text: chunk,
+                markdown: None,
+            })?;
         }
+        Ok(())
     }
 
-    /// Register (or refresh) supervision for a thread (the JS
-    /// `registerSupervision`): merge with whatever the registry
-    /// already holds — a follow-up turn that creates no session must
-    /// not strand work already running. Returns the live sessions.
+    /// Merge supervision with existing sessions so a follow-up turn
+    /// cannot strand running work. Returns the sessions still alive.
     pub fn register_supervision(
         &self,
         key: &str,
@@ -489,10 +441,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             prev.as_ref().map_or_else(String::new, |e| e.task_summary.clone())
         };
         let now = now_ms();
-        // Hashes are seeded at registration (the JS behavior): the
-        // turn that just ran already looked at these sessions, so
-        // an unchanged pane on the first heartbeat earns silence,
-        // not another turn.
+        // The turn already inspected these sessions; seed hashes so an
+        // unchanged pane on the first heartbeat earns silence.
         let hashes = self.pane_hashes_for(&live);
         self.supervision().insert(
             key.to_string(),
@@ -514,8 +464,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         live
     }
 
-    /// End-of-turn status with an explicit live-session count (the
-    /// `liveSupervised.length` the JS passes after registration).
+    /// Settle the thread status using the live-session count.
     fn settle_thread_status_with_count(
         &self,
         key: &str,
@@ -530,14 +479,10 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// The shared tool loop for user turns and heartbeat turns (the
-    /// JS `runToolLoop`): executes `AGENT_TOOL_CALL` directives,
-    /// posts a postable acknowledgment on the first tool call,
-    /// corrects unpostable or combined prose in-band, bounds
-    /// malformed directives, tracks sessions created during the
-    /// turn, and applies the soft limit — a turn that has run for
-    /// several minutes with live sessions wraps up with a brief
-    /// word to the user, and the heartbeat takes over.
+    /// Execute tool directives for user and heartbeat turns, tracking
+    /// created sessions and correcting malformed or combined replies.
+    /// Post eligible acknowledgments once. At the soft limit, wrap up
+    /// turns with live sessions and hand their supervision to the heartbeat.
     pub fn run_tool_loop(
         &self,
         key: &str,
@@ -558,9 +503,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             let call = match parse_tool_call(&response) {
                 ToolParse::Prose => break,
                 ToolParse::Error => {
-                    // A malformed directive is never posted and never
-                    // executed: correct the agent in-band and let it
-                    // re-issue, bounded.
+                    // Correct malformed directives in-band, with bounded
+                    // retries; never post or execute them.
                     protocol_errors += 1;
                     eprintln!("protocol error key={key} attempt {protocol_errors}");
                     if protocol_errors >= 3 {
@@ -611,10 +555,8 @@ impl<E: Engine, T: Transport> App<E, T> {
                 }
             }
             if !call.trailing_prose.is_empty() {
-                // The agent combined a tool call with a message to the
-                // user. Post the message, execute the call, and
-                // correct it in-band — never let the combined raw
-                // reply reach the user.
+                // Separate combined prose from its tool call and correct
+                // the agent in-band; never post the combined raw reply.
                 user_prose.push(call.trailing_prose.clone());
                 if !trailing_posted && post_prose {
                     trailing_posted = true;
@@ -650,7 +592,7 @@ impl<E: Engine, T: Transport> App<E, T> {
                     .take(200)
                     .collect::<String>()
             );
-            // The JS onTool hook exists only on user turns.
+            // User turns also refresh status immediately after creation.
             if post_prose && call.tool == "tmux_create" {
                 self.set_thread_status(
                     key,
@@ -660,9 +602,9 @@ impl<E: Engine, T: Transport> App<E, T> {
                     None,
                 );
             }
+            let mut watched = created_sessions.clone();
+            watched.extend(ctx.known_sessions.iter().cloned());
             if call.tool == "tmux_create" || call.tool == "tmux_kill" {
-                let mut watched = created_sessions.clone();
-                watched.extend(ctx.known_sessions.iter().cloned());
                 let n = self.live_among(&watched).len();
                 self.set_thread_status(
                     key,
@@ -672,8 +614,6 @@ impl<E: Engine, T: Transport> App<E, T> {
                     Some(n),
                 );
             }
-            let mut watched = created_sessions.clone();
-            watched.extend(ctx.known_sessions.iter().cloned());
             let wrap_up = loop_start.elapsed() > self.turn_soft_limit
                 && !watched.is_empty()
                 && !self.live_among(&watched).is_empty();
@@ -703,8 +643,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         call: &ToolCall,
         ctx: &ToolLoopContext,
     ) -> Value {
-        // present_choices is intercepted here, where the
-        // conversation context it needs lives (as in the JS loop).
+        // Choice buttons need the conversation's routing context.
         if call.tool == "present_choices" {
             return match self.present_choices(
                 &call.args,
@@ -732,11 +671,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// Put a genuine decision to the user as buttons (the JS
-    /// `presentChoices`): post section + actions blocks, persist
-    /// the pending record so a click routes after a restart, and
-    /// tell the agent to end its turn — the answer arrives as the
-    /// user's next message, by tap or by typing.
+    /// Post choice buttons and persist routing across restarts. End the
+    /// agent's turn; a button click or typed answer becomes the next message.
     pub fn present_choices(
         &self,
         args: &Value,
@@ -791,12 +727,9 @@ impl<E: Engine, T: Transport> App<E, T> {
         }))
     }
 
-    /// A button click on a `present_choices` question (the JS
-    /// `handleBlockAction`): the buttons are replaced by the
-    /// verdict on the original message, and the choice is delivered
-    /// as the user's next message, so the engine simply continues
-    /// (a choice turn sets the typing status like any turn).
-    /// Returns `None` when the payload is not an actionable choice.
+    /// Replace choice buttons with the verdict and deliver the choice as
+    /// a normal user message, including typing status. Returns `None` for
+    /// payloads that are not actionable choices.
     pub fn handle_block_action(
         &self,
         payload: &Value,
@@ -884,12 +817,9 @@ impl<E: Engine, T: Transport> App<E, T> {
         self.handle_inbound(&msg).map(Some)
     }
 
-    /// Execute one tool call, returning the result object the model
-    /// sees (the JS `executeTool`). Implementation failures become
-    /// `{error: message}` — exactly the JS loop's catch — and an
-    /// unknown tool errors by name. `present_choices` reaching this
-    /// stub means the call arrived outside a conversation (the loop
-    /// intercepts it with the conversation context it needs).
+    /// Execute a tool for the model, returning failures as `{error: message}`
+    /// and naming unknown tools. `present_choices` requires conversation
+    /// context and is intercepted by the tool loop before reaching here.
     pub fn execute_tool(
         &self,
         call: &ToolCall,
@@ -949,9 +879,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             },
         );
         self.save_tmux_meta(&meta);
-        // The child runs the sub-agent slot's engine and model;
-        // each engine's adapter supplies its launch argv, trust
-        // handling, and ready signal (the JS `tmux_create`).
+        // Each sub-agent adapter supplies its launch argv, trust handling,
+        // and ready signal using the configured engine and model.
         let Some(argv) = child_argv_from_config(&cfg) else {
             return Err(if ENGINE_NAMES.contains(&cfg.sub_engine.as_str()) {
                 format!("subagent engine not supported by this build: {}", cfg.sub_engine)
@@ -982,8 +911,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             if !raw_text.is_empty() {
                 let mut text = raw_text;
                 if text.chars().count() > 1800 {
-                    // Long text garbles in a TUI composer; deliver it
-                    // as a file instead (the JS rule).
+                    // Long text garbles in a TUI composer; send it as a file.
                     let dir = self.config().sessions_dir().join(&name);
                     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                     let fname = format!("INPUT-{}.md", to_base36(now_ms()));
@@ -1123,32 +1051,18 @@ impl<E: Engine, T: Transport> App<E, T> {
         if !["front", "subagents", "heartbeat"].contains(&slot.as_str()) {
             return Err("config_set: slot must be front, subagents or heartbeat".to_string());
         }
-        // Validate into a working copy; commit + persist only on
-        // success (tool results and errors match the JS; the JS
-        // mutates its in-memory config before a later validation
-        // error, which no tool result ever exposes).
+        // Validate a working copy; persist and replace live config only
+        // after every requested change has passed validation.
         let mut updates: Vec<(String, Option<String>)> = Vec::new();
         let mut notes: Vec<Value> = Vec::new();
         let mut cfg = self.config_snapshot();
         let has_model = arg_string(args, "model").is_some_and(|m| !m.is_empty());
         let has_engine = arg_string(args, "engine").is_some_and(|e| !e.is_empty());
         let has_effort = args.get("effort").is_some();
-        let check_effort = |cfg_effort: &mut String, key: &str, updates: &mut Vec<(String, Option<String>)>| -> Result<(), String> {
-            let e = arg_string(args, "effort").unwrap_or_default();
-            if !valid_effort(&e) {
-                return Err(format!(
-                    "config_set: implausible effort: {}",
-                    e.chars().take(40).collect::<String>()
-                ));
+        if has_engine {
+            if slot == "heartbeat" {
+                return Err("config_set: the heartbeat shares the front-end engine; change the front slot instead".to_string());
             }
-            *cfg_effort = e.clone();
-            updates.push((key.to_string(), if e.is_empty() { None } else { Some(e) }));
-            Ok(())
-        };
-        let checked_engine = |updates: &mut Vec<(String, Option<String>)>,
-                              notes: &mut Vec<Value>,
-                              front: bool|
-         -> Result<String, String> {
             let e = arg_string(args, "engine").unwrap_or_default().to_lowercase();
             if !ENGINE_NAMES.contains(&e.as_str()) {
                 return Err(format!(
@@ -1156,74 +1070,45 @@ impl<E: Engine, T: Transport> App<E, T> {
                     ENGINE_NAMES.join(", ")
                 ));
             }
-            if front {
-                updates.push(("AGENT_ENGINE".to_string(), Some(e.clone())));
+            if slot == "front" {
+                cfg.front_engine = e.clone();
+                updates.push(("AGENT_ENGINE".to_string(), Some(e)));
                 notes.push(json!("existing conversations keep their history where the new engine can resume them; any that cannot resume restart fresh with a recap"));
             } else {
-                updates.push(("SUBAGENT_ENGINE".to_string(), Some(e.clone())));
+                cfg.sub_engine = e.clone();
+                updates.push(("SUBAGENT_ENGINE".to_string(), Some(e)));
                 notes.push(json!("applies to sessions created after this change; running sessions are untouched"));
             }
-            Ok(e)
+        }
+        let (model, effort, prefix) = match slot.as_str() {
+            "front" => (&mut cfg.front_model, &mut cfg.front_effort, "AGENT"),
+            "subagents" => (&mut cfg.sub_model, &mut cfg.sub_effort, "SUBAGENT"),
+            _ => (&mut cfg.heartbeat_model, &mut cfg.heartbeat_effort, "HEARTBEAT"),
         };
-        match slot.as_str() {
-            "front" => {
-                if has_engine {
-                    cfg.front_engine = checked_engine(&mut updates, &mut notes, true)?;
-                }
-                if has_model {
-                    let m = arg_string(args, "model").unwrap_or_default();
-                    if !valid_model_id(&m) {
-                        return Err(format!("config_set: implausible model id: {}", m.chars().take(40).collect::<String>()));
-                    }
-                    cfg.front_model = m.clone();
-                    updates.push(("AGENT_MODEL".to_string(), Some(m)));
-                }
-                if has_effort {
-                    check_effort(&mut cfg.front_effort, "AGENT_EFFORT", &mut updates)?;
-                }
-                if !has_engine && !has_model && !has_effort {
-                    return Err("config_set: nothing to change".to_string());
-                }
+        if has_model {
+            let m = arg_string(args, "model").unwrap_or_default();
+            if !valid_model_id(&m) {
+                return Err(format!("config_set: implausible model id: {}", m.chars().take(40).collect::<String>()));
             }
-            "subagents" => {
-                if has_engine {
-                    cfg.sub_engine = checked_engine(&mut updates, &mut notes, false)?;
-                }
-                if has_model {
-                    let m = arg_string(args, "model").unwrap_or_default();
-                    if !valid_model_id(&m) {
-                        return Err(format!("config_set: implausible model id: {}", m.chars().take(40).collect::<String>()));
-                    }
-                    cfg.sub_model = m.clone();
-                    updates.push(("SUBAGENT_MODEL".to_string(), Some(m)));
-                }
-                if has_effort {
-                    check_effort(&mut cfg.sub_effort, "SUBAGENT_EFFORT", &mut updates)?;
-                }
-                if !has_engine && !has_model && !has_effort {
-                    return Err("config_set: nothing to change".to_string());
-                }
+            *model = m.clone();
+            updates.push((format!("{prefix}_MODEL"), Some(m)));
+        }
+        if has_effort {
+            let e = arg_string(args, "effort").unwrap_or_default();
+            if !valid_effort(&e) {
+                return Err(format!(
+                    "config_set: implausible effort: {}",
+                    e.chars().take(40).collect::<String>()
+                ));
             }
-            _ => {
-                if has_engine {
-                    return Err("config_set: the heartbeat shares the front-end engine; change the front slot instead".to_string());
-                }
-                if has_model {
-                    let m = arg_string(args, "model").unwrap_or_default();
-                    if !valid_model_id(&m) {
-                        return Err(format!("config_set: implausible model id: {}", m.chars().take(40).collect::<String>()));
-                    }
-                    cfg.heartbeat_model = m.clone();
-                    updates.push(("HEARTBEAT_MODEL".to_string(), Some(m)));
-                }
-                if has_effort {
-                    check_effort(&mut cfg.heartbeat_effort, "HEARTBEAT_EFFORT", &mut updates)?;
-                }
-                if !has_model && !has_effort {
-                    return Err("config_set: nothing to change".to_string());
-                }
-                notes.push(json!("the heartbeat now runs on its own model; to rejoin the front end, set the heartbeat model and effort back to the front-end values"));
-            }
+            *effort = e.clone();
+            updates.push((format!("{prefix}_EFFORT"), if e.is_empty() { None } else { Some(e) }));
+        }
+        if !has_engine && !has_model && !has_effort {
+            return Err("config_set: nothing to change".to_string());
+        }
+        if slot == "heartbeat" {
+            notes.push(json!("the heartbeat now runs on its own model; to rejoin the front end, set the heartbeat model and effort back to the front-end values"));
         }
         if !updates.is_empty() {
             persist_env(&cfg.env_path(), &updates).map_err(|e| e.to_string())?;
@@ -1247,13 +1132,9 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// Whether the first-boot setup conversation is active (the JS
-    /// `setupActive`, evaluated once): a saved in-progress step
-    /// resumes; a missing identity or an uninstalled configured
-    /// engine starts setup; otherwise setup is marked done.
-    /// This port's built-in non-catalog engines (`mock`, `command`)
-    /// are already a working configuration, so setup never
-    /// activates for them.
+    /// Evaluate setup once: resume a saved step, or start when identity
+    /// is missing or the configured engine is uninstalled. Otherwise mark
+    /// setup done. Non-catalog engines (`mock`, `command`) bypass setup.
     pub fn setup_active(&self) -> bool {
         {
             let mut setup = self.setup.lock().expect("setup lock poisoned");
@@ -1298,9 +1179,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         false
     }
 
-    /// One setup-conversation turn (the JS `setupTurn`): engine,
-    /// then models, then persona. Posts through the normal
-    /// rendering boundary.
+    /// Advance setup through engine, models, and persona, posting through
+    /// the normal rendering boundary.
     pub fn setup_turn(
         &self,
         channel: &str,
@@ -1490,14 +1370,10 @@ impl<E: Engine, T: Transport> App<E, T> {
         Ok(())
     }
 
-    /// Handle one routed Socket Mode message, with bridge behavior:
-    /// a non-mention bridge message carries [`BRIDGE_NOTE`], and a
-    /// final reply of exactly SILENCE on such a turn is a deliberate
-    /// no-post (no empty-reply retry, no placeholder). The
-    /// conversation is persisted either way, so a silent turn's
-    /// session stays supervised exactly like a speaking turn's.
-    /// Bot-authored messages never reach here: routing drops them
-    /// upstream (`route_event`), so bridge replies cannot chain.
+    /// Handle a routed message. Non-mention bridge messages carry
+    /// [`BRIDGE_NOTE`]; a final SILENCE skips posting and placeholders,
+    /// but still persists conversation and supervision. Routing filters
+    /// bot messages upstream, preventing chains of bridge replies.
     pub fn handle_inbound(&self, msg: &InboundMessage) -> Result<HandleOutcome, String> {
         // First-boot setup belongs to DMs; a channel mention during
         // setup gets a pointer, not a half-finished flow.
@@ -1538,9 +1414,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         user_id: Option<&str>,
         bridge_non_mention: bool,
     ) -> Result<HandleOutcome, String> {
-        // Status goes on the thread root (the JS `threadRoot`), which
-        // for a top-level bridge message is that message's own ts
-        // even though the reply itself is a plain channel post.
+        // Top-level bridge replies post to the channel, but status belongs
+        // to the incoming message's thread root.
         let status_thread = thread_root.or(thread_ts);
         let existing = self.conversations().get(key).cloned();
         let body = if text.trim().is_empty() {
@@ -1552,11 +1427,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             Some(name) => format!("[{name}]\n{body}"),
             None => body.to_string(),
         };
-        // New threads get identity + rules ahead of the first turn's
-        // text; existing threads just continue. (The baseline
-        // prototype sent ONLY identity+rules on the first turn and
-        // dropped the user's text — invisible with MockEngine, fatal
-        // for a real engine.)
+        // New threads get identity and rules before the user's text;
+        // existing threads continue their history.
         let mut prompt = match &existing {
             Some(_) => addressed,
             None => format!("{}\n\n{}", self.persona(), addressed),
@@ -1584,10 +1456,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             let initial = this.run_turn_with_fallback(key, &prompt, body, TurnSlot::Conversation)?;
             let mut out = this.run_tool_loop(key, initial.response, &ctx, body)?;
             if out.response.trim().is_empty() {
-                // The engine returned an empty final reply: one
-                // nudged retry beats posting a placeholder. (As in
-                // the JS, the retry's loop outcome replaces the
-                // first, created sessions included.)
+                // Retry an empty reply once. The retry replaces the entire
+                // loop outcome, including its created sessions.
                 eprintln!("empty final reply; retrying with a nudge key={key}");
                 let seed = this.run_turn_with_fallback(
                     key,
@@ -1606,10 +1476,8 @@ impl<E: Engine, T: Transport> App<E, T> {
                 return Err(e);
             }
         };
-        // Engines that never report a conversation id still get a
-        // stable local one, so the next turn continues the thread
-        // (the JS keeps only ids the engine reports; every adapter
-        // there reports one).
+        // Engines that omit conversation ids still need a stable local id
+        // so the next turn continues this thread.
         let known_conversation = self.conversations().contains_key(key);
         if !known_conversation {
             self.conversations().insert(key.to_string(), format!("conv-{key}"));
@@ -1629,9 +1497,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             body,
         );
         let raw_reply = out.response.trim().to_string();
-        // #bridge discretion: a SILENCE final reply means the agent
-        // chose not to speak. Post nothing. Sessions created by the
-        // turn stay supervised exactly as a speaking turn's would.
+        // Bridge silence skips posting, but created sessions stay supervised.
         if bridge_non_mention && raw_reply.eq_ignore_ascii_case("SILENCE") {
             eprintln!("bridge silence key={key}");
             self.settle_thread_status_with_count(
@@ -1642,9 +1508,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             );
             return Ok(HandleOutcome::Silence);
         }
-        // post_reply is the rendering boundary: it must see the
-        // reply's markdown intact, so strip tool markup ONLY —
-        // never pre-convert (the 2026-10-26 bug).
+        // Strip only tool markup; post_reply needs intact markdown.
         let mut reply = strip_tool_markup(&raw_reply);
         if reply.trim().is_empty() {
             reply = if raw_reply.is_empty() {
@@ -1678,14 +1542,10 @@ impl<E: Engine, T: Transport> App<E, T> {
         self.supervise_thread(key, channel, None, sessions, summary);
     }
 
-    /// Register sessions against a reply thread, and persist the
-    /// registry. Pane hashes are seeded now from the live panes
-    /// (the JS `registerSupervision` behavior), so an unchanged
-    /// first cycle earns silence. `last_check` stays 0 — this
-    /// programmatic entry point is also the test seam for synthetic
-    /// heartbeat clocks, where wall-clock stamps would never come
-    /// due; turn-driven registration goes through
-    /// [`App::register_supervision`], which stamps real time.
+    /// Persist supervision against a reply thread, seeding pane hashes so
+    /// an unchanged first cycle earns silence. `last_check` stays 0 for
+    /// synthetic test clocks; turn-driven [`App::register_supervision`]
+    /// uses wall-clock time instead.
     pub fn supervise_thread(
         &self,
         key: &str,
@@ -1714,19 +1574,17 @@ impl<E: Engine, T: Transport> App<E, T> {
         self.save_supervision();
     }
 
-    /// One heartbeat tick over every entry (ungated; the daemon uses
-    /// [`App::heartbeat_cycle`], which only evaluates due entries and
-    /// runs their turns). Returns (key, decision) per entry and
-    /// updates idle state per the decision semantics; entries with no
-    /// live sessions are removed (their ending already earned a turn).
+    /// Evaluate every heartbeat entry and update idle state, returning
+    /// (key, decision) pairs. Ended sessions earn a turn before removal.
+    /// Unlike [`App::heartbeat_cycle`], this neither checks due times nor
+    /// runs turns.
     pub fn heartbeat_tick(&self, now_ms: u64) -> Vec<(String, Decision)> {
         self.heartbeat_tick_inner(now_ms, false)
     }
 
     fn heartbeat_tick_inner(&self, now_ms: u64, only_due: bool) -> Vec<(String, Decision)> {
-        // Waiting is not dead: re-apply the (count-bearing) status on
-        // supervised threads between turns so the indicator persists
-        // (JS `startHeartbeat` does this on every tick, due or not).
+        // Refresh count-bearing statuses on every tick, due or not,
+        // so waiting threads retain their indicators between turns.
         let tracked: Vec<String> = self.supervision().keys().cloned().collect();
         for key in &tracked {
             self.apply_thread_status(key);
@@ -1737,12 +1595,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             if only_due && entry.last_check != 0 && now_ms.saturating_sub(entry.last_check) < HEARTBEAT_MS {
                 continue;
             }
-            let live: Vec<String> = entry
-                .sessions
-                .iter()
-                .filter(|s| self.tmux.exists(s))
-                .cloned()
-                .collect();
+            let live = self.live_among(&entry.sessions);
             if live.is_empty() {
                 dead.push(key.clone());
                 out.push((key.clone(), Decision::Turn));
@@ -1750,17 +1603,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             }
             let same_set = live.len() == entry.sessions.len()
                 && live.iter().all(|s| entry.sessions.contains(s));
-            let mut hashes: BTreeMap<String, Option<String>> = BTreeMap::new();
-            for s in &live {
-                let h = self
-                    .tmux
-                    .capture_visible(s)
-                    .ok()
-                    .map(|pane| pane_screen_hash(&pane));
-                hashes.insert(s.clone(), h);
-            }
-            // The JS predicate: every live session has a non-null
-            // stored hash equal to its current one.
+            let hashes = self.pane_hashes_for(&live);
+            // Every live session needs a non-null matching stored hash.
             let hashes_match = !entry.pane_hashes.is_empty()
                 && live.iter().all(|s| {
                     matches!(
@@ -1768,9 +1612,8 @@ impl<E: Engine, T: Transport> App<E, T> {
                         (Some(Some(a)), Some(Some(b))) if a == b
                     )
                 });
-            let has_entry = true;
             let decision = heartbeat_decision(
-                has_entry,
+                true,
                 same_set,
                 hashes_match,
                 entry.idle_since,
@@ -1806,10 +1649,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         out
     }
 
-    /// The JS `startHeartbeat` tick, split for the per-conversation
-    /// queues: re-apply tracked statuses, then return the keys that
-    /// are due a cycle (stamping `lastCheck` now, before their
-    /// queued evaluation runs). Pair with [`App::heartbeat_for_key`].
+    /// Re-apply statuses and return due keys for per-conversation queues.
+    /// Stamp `last_check` before the queued [`App::heartbeat_for_key`] runs.
     pub fn heartbeat_tick_jobs(&self, now_ms: u64) -> Vec<String> {
         let keys: Vec<String> = self.supervision().keys().cloned().collect();
         for key in &keys {
@@ -1835,13 +1676,10 @@ impl<E: Engine, T: Transport> App<E, T> {
         due
     }
 
-    /// Evaluate and, where earned, run one conversation's heartbeat
-    /// turn (the body of a due [`App::heartbeat_tick_jobs`] key).
-    /// A model turn happens only on a pane change, a session
-    /// ending/set change, a legacy entry without seeded hashes, or
-    /// an idle escalation (2h, then 4h, then 8h, hard cap 3, then
-    /// silence) — the [`heartbeat_decision`] rules. Returns the
-    /// decision, or `None` when supervision has ended.
+    /// Evaluate a key from [`App::heartbeat_tick_jobs`], running a turn on
+    /// pane changes, session endings/set changes, missing legacy hashes,
+    /// or idle escalation (2h, 4h, 8h, then silence). See [`heartbeat_decision`].
+    /// Returns the decision, or `None` when supervision has ended.
     pub fn heartbeat_for_key(&self, key: &str, now_ms: u64) -> Option<Decision> {
         let entry = self.supervision().get(key).cloned()?;
         {
@@ -1881,10 +1719,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             if let Err(e) = self.heartbeat_turn(key, &entry, decision == Decision::Escalate, now_ms) {
                 eprintln!("heartbeat turn failed key={key}: {e}");
                 if is_quota_error_text(&e) {
-                    // The engine's window is exhausted: seed pane
-                    // hashes anyway so later cycles can skip
-                    // silently instead of retrying a dead quota
-                    // every five minutes.
+                    // Seed hashes despite exhausted quota, allowing later
+                    // cycles to skip instead of retrying every five minutes.
                     let sessions = self
                         .supervision()
                         .get(key)
@@ -1908,10 +1744,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
     }
 
-    /// One full heartbeat cycle, serially: the due keys from
-    /// [`App::heartbeat_tick_jobs`], each run through
-    /// [`App::heartbeat_for_key`]. The daemon enqueues the same
-    /// work per conversation instead of running it inline.
+    /// Run due keys from [`App::heartbeat_tick_jobs`] serially through
+    /// [`App::heartbeat_for_key`]. The daemon queues them per conversation.
     pub fn heartbeat_cycle(&self, now_ms: u64) -> Vec<(String, Decision)> {
         self.heartbeat_tick_jobs(now_ms)
             .into_iter()
@@ -2077,7 +1911,7 @@ impl<E: Engine, T: Transport> App<E, T> {
     }
 }
 
-/// The setup conversation's models step text (the JS `modelsPrompt`).
+/// The setup conversation's models step text.
 fn models_prompt(d: &DetectedEngine) -> String {
     format!(
         "Engine: {}.\n\nSecond, the models. My defaults for this engine:\n- Front end (conversation + heartbeat): {}\n- Sub agents (the heavy lifting): {}{}\n\nReply OK to accept - you can change either later just by asking me - or tell me changes like \"front <model>\" / \"back <model>\".",
@@ -2090,7 +1924,7 @@ fn models_prompt(d: &DetectedEngine) -> String {
     )
 }
 
-/// The JS `isQuotaError`: a usage-limit failure is not transient.
+/// Identify usage-limit failures for heartbeat quota handling.
 fn is_quota_error_text(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("usage limit")
@@ -2098,9 +1932,7 @@ fn is_quota_error_text(text: &str) -> bool {
         || lower.split(|c: char| !c.is_ascii_digit()).any(|w| w == "429")
 }
 
-/// Read a string-ish tool argument the way the JS tool layer does
-/// (`String(args.x)` for scalars; missing/null read as absent where
-/// the JS checks truthiness).
+/// Coerce scalar tool arguments as JS strings; missing/null are absent.
 fn arg_string(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(|v| match v {
         Value::Null => None,

@@ -424,6 +424,24 @@ impl fmt::Debug for SlackApi {
     }
 }
 
+fn read_api_response(
+    method: &str,
+    response: Result<ureq::Response, ureq::Error>,
+) -> Result<(Value, Option<String>), String> {
+    let (response, status) = match response {
+        Ok(response) => (response, String::new()),
+        Err(ureq::Error::Status(status, response)) => (response, format!("HTTP {status}, ")),
+        Err(ureq::Error::Transport(error)) => {
+            return Err(format!("{method}: transport error: {error}"));
+        }
+    };
+    let retry_after = response.header("retry-after").map(str::to_string);
+    let data = response
+        .into_json()
+        .map_err(|error| format!("{method}: {status}unreadable response: {error}"))?;
+    Ok((data, retry_after))
+}
+
 impl SlackApi {
     pub fn with_base_url(bot_token: String, base_url: String) -> Self {
         SlackApi {
@@ -464,25 +482,7 @@ impl SlackApi {
             .set("Authorization", &format!("Bearer {token}"))
             .set("Content-Type", "application/json; charset=utf-8")
             .send_json(body.clone());
-        let (status, retry_after, data) = match resp {
-            Ok(r) => {
-                let status = r.status();
-                let retry_after = r.header("retry-after").map(str::to_string);
-                let data: Value = r.into_json().map_err(|e| format!("{method}: unreadable response: {e}"))?;
-                (status, retry_after, data)
-            }
-            Err(ureq::Error::Status(status, r)) => {
-                let retry_after = r.header("retry-after").map(str::to_string);
-                let data: Value = r
-                    .into_json()
-                    .map_err(|e| format!("{method}: HTTP {status}, unreadable response: {e}"))?;
-                (status, retry_after, data)
-            }
-            Err(ureq::Error::Transport(e)) => {
-                return Err(format!("{method}: transport error: {e}"));
-            }
-        };
-        let _ = status;
+        let (data, retry_after) = read_api_response(method, resp)?;
         if data.get("ok").and_then(Value::as_bool) == Some(true) {
             return Ok(data);
         }
@@ -586,17 +586,7 @@ impl SlackApi {
             .set("Authorization", &format!("Bearer {}", self.bot_token))
             .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
             .send_bytes(&body);
-        let data: Value = match resp {
-            Ok(r) => r
-                .into_json()
-                .map_err(|e| format!("files.uploadV2: unreadable response: {e}"))?,
-            Err(ureq::Error::Status(status, r)) => r.into_json().map_err(|e| {
-                format!("files.uploadV2: HTTP {status}, unreadable response: {e}")
-            })?,
-            Err(ureq::Error::Transport(e)) => {
-                return Err(format!("files.uploadV2: transport error: {e}"));
-            }
-        };
+        let (data, _) = read_api_response("files.uploadV2", resp)?;
         if data.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(data)
         } else {
