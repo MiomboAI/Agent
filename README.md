@@ -7,6 +7,7 @@
 
 - [Why Agent](#why-agent)
 - [Features](#features)
+- [Your harness, extended](#your-harness-extended)
 - [Minimal setup](#minimal-setup)
 - [Quick start](#quick-start)
 - [What it looks like](#what-it-looks-like)
@@ -50,6 +51,29 @@ shape, implemented in Rust with no async runtime.
 - **Live status.** Thread status lines with a live sub-agent
   count, so a thread waiting on children still shows the work is
   alive.
+
+## Your harness, extended
+
+Agent does not replace your coding harness — it extends it. Keep
+the CLI you already run, the subscription you already pay for,
+and the models you already trust. Agent puts that harness in
+Slack, gives it a persona, and supervises its work to completion.
+
+| Harness | CLI | Front end | Back end |
+| ------- | --- | --------- | -------- |
+| **Claude** | `claude` | ✓ | ✓ |
+| **Codex** | `codex` | ✓ | ✓ |
+| **Pi** | `pi` | ✓ | ✓ |
+| **Muse** | `muse` | ✓ | ✓ |
+| **Grok** | `grok` | ✓ | ✓ |
+| **Agy** | `agy` | ✓ | ✓ |
+| **Kimi** | `kimi` | ✓ | ✓ |
+
+Any engine can serve either slot, and the front and back ends may
+be different engines entirely. Mix them freely: a fast model up
+front, the strongest model behind it, on whatever subscription you
+already have. Nothing to relearn, nothing to re-buy — your harness,
+now with a chat front end and a supervisor that never sleeps.
 
 ## Minimal setup
 
