@@ -82,7 +82,7 @@ The setup is deliberately small:
 - **No tools except tmux.** The supervisor's only tool surface is
   tmux sessions. No frameworks, no databases, no services, no
   MCP servers — one binary, one chat transport, tmux.
-- **8,437 lines of Rust** in the service (plus 2,326 in tests),
+- **8,048 lines of Rust** in the service (plus 2,349 in tests),
   six crates, no async runtime. One binary, std threads.
 - **No memory management complexity.** There is no memory system:
   no database, no embeddings, no memory files to tend. Each thread
