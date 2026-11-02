@@ -14,6 +14,48 @@ fast model for conversation and heartbeat; the back end runs the
 strongest model available for the sub agents. The two may be
 different engines entirely.
 
+## Minimal setup
+
+The setup is deliberately small:
+
+- **No tools except tmux.** The supervisor's only tool surface is
+  tmux sessions. No frameworks, no databases, no services, no
+  MCP servers — one binary, one chat transport, tmux.
+- **8,437 lines of Rust** in the service (plus 2,326 in tests),
+  six crates, no async runtime. One binary, std threads.
+- **No memory management complexity.** There is no memory system:
+  no database, no embeddings, no memory files to tend. Each thread
+  keeps its engine conversation; state is a few plain JSON files.
+- **One identity markdown.** Who the agent is lives in a single
+  `identity.md`. Edit it and new conversations wake up as the
+  edited agent; no restart, no state edit.
+- **Agentic setup.** You do not install this by hand. You paste the
+  prompt below to an agent you already have, and it performs the
+  installation from `INSTALL.md`. Your jobs are answering its
+  questions and the Slack app clicks only it cannot do.
+
+Copy, paste to your agent, and answer what it asks:
+
+```text
+Set me up a personal Slack agent using the Agent supervisor
+(MiomboAI/Agent, Rust). Clone the repo, build it with cargo, and
+follow its INSTALL.md playbook. Detect which agent CLIs are
+installed on this machine and offer only those — never offer an
+engine the machine does not have. Then ask me, one question at a
+time: first, which CLI should be the agent's engine; second, which
+models it should use for the front end (conversation + heartbeat)
+and the back end (sub agents) — propose each engine's defaults and
+accept them unless I say otherwise; third, who the agent should be
+(a name, a character, a voice). Then guide me through creating the
+Slack app from the repo's manifest — that part needs my clicks —
+and put the tokens only in .env, never printed back, never in a
+committed file, issue, or log. Install the service (systemd on
+Linux, LaunchAgent on macOS), verify it prints SELFTEST_OK, and
+finish with a live DM hello and a real delegation test. If a
+subscription window is exhausted, say so and wait for its reset —
+do not switch engines to dodge it without my word.
+```
+
 ## Build and run
 
 ```sh
