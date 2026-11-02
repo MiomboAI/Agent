@@ -1,13 +1,18 @@
 [Unit]
-Description=Agent — chat-fronted tmux supervisor agent (Slack / agy)
+Description=Agent — chat-fronted tmux supervisor agent (Slack, Rust)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/root/projects/Agent
-ExecStart=/usr/bin/node /root/projects/Agent/supervisor.js
+WorkingDirectory=AGENT_DIR
+ExecStart=AGENT_DIR/rust-supervisor-prototype --daemon
+# The binary reads configuration from the process environment only —
+# it loads no dotenv file itself — so the deployment's .env must be
+# injected here. Without it the daemon defaults to the mock engine
+# and then refuses mock in daemon mode.
+EnvironmentFile=AGENT_DIR/.env
 Restart=always
 RestartSec=5
 Environment=HOME=/root

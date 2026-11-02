@@ -6,12 +6,21 @@
   HOW TO USE (see INSTALL.md Phase 6):
   1. Replace every AGENT_DIR below with the agent's deployment directory
      (one folder per agent, same layout as on Linux).
-  2. Replace the node path with the output of `which node` on that Mac
-     (/opt/homebrew/bin/node on Apple Silicon, /usr/local/bin/node on
-     Intel, or wherever Node actually lives).
+  2. Build the binary with `cargo build --release` in the repo clone
+     and copy target/release/rust-supervisor-prototype to
+     AGENT_DIR/rust-supervisor-prototype (binaries are per-host and
+     per-architecture; never copy a Linux build to a Mac).
   3. Copy to ~/Library/LaunchAgents/com.miombo.agent.plist and run:
-       launchctl load ~/Library/LaunchAgents/com.miombo.agent.plist
-     Logs land in AGENT_DIR/agent.out.log and agent.err.log.
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.miombo.agent.plist
+     Logs land in AGENT_DIR/agent.out.log and agent.err.log. The
+     daemon logs to stderr, so its startup lines (authenticated,
+     engine, service loop, socket hello) appear in the error log.
+
+  The ProgramArguments wrapper sources .env before execing the
+  binary: launchd has no EnvironmentFile, and the binary reads
+  configuration from the process environment only. Without the
+  wrapper the daemon defaults to the mock engine and then refuses
+  mock in daemon mode.
 
   THIS MUST BE A LAUNCHAGENT, NOT A LAUNCHDAEMON. A LaunchAgent runs
   inside the logged-in user's session, so the service sees the user's
@@ -25,8 +34,9 @@
   <string>com.miombo.agent</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/node</string>
-    <string>AGENT_DIR/supervisor.js</string>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>cd AGENT_DIR && set -a && . ./.env && exec ./rust-supervisor-prototype --daemon</string>
   </array>
   <key>WorkingDirectory</key>
   <string>AGENT_DIR</string>

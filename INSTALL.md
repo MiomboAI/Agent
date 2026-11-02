@@ -9,34 +9,36 @@ order and verify each before moving on.
 
 ## Phase 0 — What you are installing
 
-A small Node service (one file, zero dependencies) that puts a personal
+A small Rust service (one binary, no runtime) that puts a personal
 agent in the user's Slack. The agent answers questions directly; for
 real work it briefs sub agents — full interactive agent sessions in
 tmux — and supervises them to completion, reporting back in its own
 voice. Its brain is one of the supported agent CLIs ("engines") running
-on the user's own subscription: **agy, Kimi Code, Pi, Claude Code, or
-Codex**. Who the agent *is* lives in an `identity.md` file; everything
-else is configuration the agent itself can later change in
-conversation.
+on the user's own subscription: **agy, Kimi Code, Pi, Claude Code,
+Codex, Grok, or Muse**. Who the agent *is* lives in an `identity.md`
+file; everything else is configuration the agent itself can later
+change in conversation.
 
 ## Phase 1 — Host prerequisites
 
 - A host the user controls, with a way to keep a process alive:
   systemd on Linux (the documented route), launchd on macOS (see
   Phase 6).
-- Node 24+ and `tmux` on PATH. On a Mac these usually come from
-  Homebrew: `/opt/homebrew/bin` on Apple Silicon,
-  `/usr/local/bin` on Intel — make sure that directory is on PATH
-  for the service (a LaunchAgent inherits the user's login PATH;
-  use the full node path from `which node` in the plist if unsure).
+- A Rust toolchain (`cargo`, via rustup) and `tmux` on PATH.
 - This repository, cloned: `git clone https://github.com/MiomboAI/Agent`
+- Build it on the host the agent will run on — binaries are
+  per-architecture:
+
+```sh
+cargo build --release   # target/release/rust-supervisor-prototype
+```
 
 ## Phase 2 — Detect the engines
 
 Run:
 
 ```sh
-node supervisor.js --detect
+./target/release/rust-supervisor-prototype --detect
 ```
 
 It prints JSON: for each supported engine, whether it is installed,
@@ -49,8 +51,9 @@ its version, whether it looks signed in, and its default model pair
   Antigravity CLI + Google account; Kimi Code: kimi.com code plan;
   Pi: `npm i -g @earendil-works/pi-coding-agent` + a provider such as
   z.ai; Claude Code: claude.com/product/claude-code; Codex:
-  `npm i -g @openai/codex` + ChatGPT). Let them choose and help them
-  install it. Do not improvise another path.
+  `npm i -g @openai/codex` + ChatGPT; Grok: the Grok CLI + SuperGrok;
+  Muse: the Muse CLI + Muse subscription). Let them choose and help
+  them install it. Do not improvise another path.
 - **Installed but none signed in:** tell the user exactly which
   sign-in is missing and how to complete it (run the CLI once and log
   in), then wait for them.
@@ -93,6 +96,9 @@ request URL is needed), and under **OAuth & Permissions** add the
 `files:write` scope and reinstall (long replies can then arrive as
 files). Neither blocks the upgrade: without them, typed answers
 still answer a choices question and long replies post as chunks.
+Apps serving a bridge channel also need the `message.channels`
+event and the `channels:history` scope (the scope gates the event
+subscription; the service never reads channel history).
 
 ## Phase 5 — Write the configuration and verify
 
@@ -100,7 +106,7 @@ Preferred: run the built-in setup, which asks the same questions and
 writes the files for you:
 
 ```sh
-node supervisor.js --setup
+./target/release/rust-supervisor-prototype --setup
 ```
 
 Drive it with the user's Phase 3 answers and the Phase 4 tokens.
@@ -108,8 +114,10 @@ Drive it with the user's Phase 3 answers and the Phase 4 tokens.
 Or write the files yourself: `.env` with `SLACK_BOT_TOKEN`,
 `SLACK_APP_TOKEN`, `AGENT_ENGINE`, plus only the non-default overrides
 (`AGENT_MODEL`, `SUBAGENT_MODEL`, `SUBAGENT_EFFORT`, and `<ENGINE>_BIN`
-when a CLI is not on PATH); `identity.md` from the user's brief. See
-`.env.example` for the full key list.
+when a CLI is not on PATH); `identity.md` from the user's brief.
+`AGENT_ENGINE` must be set explicitly: unset, the daemon defaults
+to `mock` and then refuses `mock` in daemon mode. See `README.md`
+for the full key list.
 
 Then wire the skills. The machine's skills live in one shared
 directory — `~/.agents/skills`, one folder per skill — and an engine
@@ -145,11 +153,11 @@ for every agent on the machine.
 Then verify:
 
 ```sh
-node supervisor.js --selftest
+./target/release/rust-supervisor-prototype --selftest
 ```
 
-It must print `AGENT_SELFTEST_OK` through the chosen engine. If it
-fails, read the error before changing anything: a quota/429 error
+It must print `SELFTEST_OK` through the chosen engine. If it fails,
+read the error before changing anything: a quota/429 error
 means the subscription window is exhausted (wait for its reset — do
 not switch engines to dodge it without the user's word); `spawn …
 ENOENT` means the binary is not on PATH (set `<ENGINE>_BIN`).
@@ -164,21 +172,32 @@ error defers the probe to the window's reset — it does not waive it.
 
 ## Phase 6 — Install the service and say hello
 
+The binary reads configuration from the process environment only —
+it loads no dotenv file itself. The service definition is what
+injects the environment, and the two templates show the two routes:
+
 On Linux:
 
 - Adjust paths and user in `agent.service`, install it to
-  `/etc/systemd/system/`, `daemon-reload`, `enable --now`.
-- Check the journal: it logs the configuration line and starts
-  listening without errors.
+  `/etc/systemd/system/`, `daemon-reload`, `enable --now`. The
+  template sets `EnvironmentFile=` to the deployment's `.env` and
+  `KillMode=process` so supervised tmux sessions outlive the
+  service.
+- Check the journal: it logs the authenticated bot, the engine, and
+  the service loop starting, without errors.
 
 On macOS:
 
-- Adjust `AGENT_DIR` and the node path in `agent.plist`, copy it to
+- Adjust `AGENT_DIR` in `agent.plist`, copy it to
   `~/Library/LaunchAgents/com.miombo.agent.plist`, then
   `launchctl load ~/Library/LaunchAgents/com.miombo.agent.plist`.
+  The template runs `/bin/sh -c` with a wrapper that sources
+  `.env` before execing the binary — launchd has no
+  EnvironmentFile, and this is the injection path.
   Check `agent.out.log` / `agent.err.log` in the deployment
-  directory: it logs the configuration line and starts listening
-  without errors.
+  directory: the daemon logs to stderr, so its startup lines
+  (authenticated, engine, service loop, socket hello) appear in
+  the error log.
 - This must be a LaunchAgent, not a LaunchDaemon: only a
   LaunchAgent runs inside the user's session, so the service sees
   the user's own engine logins (e.g. `~/.claude`) and home
@@ -199,12 +218,19 @@ On macOS:
   comes back in the agent's voice. Then report to the user: engine,
   models, and that their agent is live.
 
+Replacing a running binary fails with "Text file busy" — stop the
+service first, then copy, then start. Binaries are per-architecture:
+never copy a Linux build to a Mac or the reverse; build on the host.
+
 ## Troubleshooting
 
 - **Selftest hangs with no output** — an engine CLI is waiting on
   stdin. The service already spawns engines with stdin wired to
-  /dev/null; if you see this from a hand-rolled test command, that is
-  why.
+  /dev/null; if you see this from a hand-rolled test command, that
+  is why.
+- **Daemon exits at once: unknown AGENT_ENGINE 'mock'** — no
+  engine is configured. Set `AGENT_ENGINE` explicitly (or the
+  unit's `Environment=` line); unset is not a usable default.
 - **The agent answers but mentions machinery** — that is an identity
   problem, not a code problem: strengthen `identity.md`. It is read
   fresh at every new conversation; no restart is needed.

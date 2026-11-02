@@ -1,0 +1,214 @@
+//! Daemon mode: the long-running service loop.
+//!
+//! Turns are enqueued per conversation key: serial within a
+//! conversation, parallel across conversations (the JS `enqueue`
+//! over a promise chain per key). A Socket Mode thread feeds
+//! inbound messages into the channel, and a heartbeat loop thread
+//! paces ticks ([`crate::heartbeat::HEARTBEAT_TICK_MS`], 60s); each
+//! due conversation's check queues behind its own user turns.
+//! SIGTERM/SIGINT set the shared stop flag; every loop checks it.
+
+use crate::app::{App, HandleOutcome};
+use crate::engine::Engine;
+use crate::transport::{InboundMessage, Outgoing, Transport};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub enum DaemonEvent {
+    Inbound(InboundMessage),
+    /// A `block_actions` payload (a choice-button click), with the
+    /// bot's user id and the clicker's resolved display name.
+    BlockAction {
+        payload: serde_json::Value,
+        bot_user_id: String,
+        user_name: Option<String>,
+    },
+    HeartbeatTick,
+}
+
+pub fn now_ms() -> u64 {
+    crate::state::now_ms()
+}
+
+/// Arm SIGTERM/SIGINT to set `stop`. The loops all poll it, so
+/// shutdown is graceful rather than immediate.
+pub fn install_signal_handlers(stop: &Arc<AtomicBool>) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(stop))
+            .map_err(|e| format!("SIGTERM handler: {e}"))?;
+        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(stop))
+            .map_err(|e| format!("SIGINT handler: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The heartbeat loop thread: sends a tick every `tick` until stopped.
+pub fn spawn_heartbeat_thread(
+    tx: Sender<DaemonEvent>,
+    stop: Arc<AtomicBool>,
+    tick: Duration,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        eprintln!("heartbeat armed ({}s tick, 5m cycle)", tick.as_secs());
+        while !stop.load(Ordering::Relaxed) {
+            // Sleep in slices so shutdown does not wait a full tick.
+            let mut waited = Duration::ZERO;
+            while waited < tick && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                waited += Duration::from_millis(100);
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if tx.send(DaemonEvent::HeartbeatTick).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn is_quota_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("usage limit") || m.contains("quota exceeded") || m.contains("429")
+}
+
+/// Run the service loop until `stop` is set or every event sender is
+/// gone. Turns are enqueued per conversation key (the JS `enqueue`):
+/// one turn at a time per conversation, in message order, while
+/// other conversations proceed in parallel on worker threads. The
+/// JS achieves the same shape with a promise chain per key, which
+/// drops same-conversation races while never blocking others behind
+/// a minutes-long engine turn. Heartbeat checks for a conversation
+/// queue behind its user turns, exactly as there. Engine failures on
+/// a user turn earn one apology post (quota failures get their own
+/// wording). On shutdown, in-flight workers are left detached — the
+/// JS exit is immediate too.
+pub fn run<E, T>(app: App<E, T>, events: Receiver<DaemonEvent>, stop: Arc<AtomicBool>) -> Result<(), String>
+where
+    E: Engine + Send + Sync + 'static,
+    T: Transport + Send + Sync + 'static,
+{
+    enum Job {
+        Inbound(InboundMessage),
+        BlockAction { payload: serde_json::Value, bot_user_id: String, user_name: Option<String> },
+        Heartbeat(String),
+    }
+
+    let app = Arc::new(app);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+    type Queues = std::collections::HashMap<String, std::collections::VecDeque<Job>>;
+    let mut queues: Queues = std::collections::HashMap::new();
+    let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    fn spawn_job<E, T>(app: &Arc<App<E, T>>, done: &std::sync::mpsc::Sender<String>, key: String, job: Job)
+    where
+        E: Engine + Send + Sync + 'static,
+        T: Transport + Send + Sync + 'static,
+    {
+        let app = Arc::clone(app);
+        let done = done.clone();
+        std::thread::spawn(move || {
+            match job {
+                Job::Inbound(msg) => {
+                    let channel = msg.channel.clone();
+                    let thread_ts = msg.reply_thread_ts.clone();
+                    match app.handle_inbound(&msg) {
+                        Ok(HandleOutcome::Posted) => eprintln!("daemon: replied key={}", msg.key),
+                        Ok(HandleOutcome::Silence) => {
+                            eprintln!("daemon: bridge silence key={}", msg.key)
+                        }
+                        Ok(HandleOutcome::Empty) => {
+                            eprintln!("daemon: empty reply key={}", msg.key)
+                        }
+                        Ok(HandleOutcome::Setup) => {
+                            eprintln!("daemon: setup turn key={}", msg.key)
+                        }
+                        Err(e) => {
+                            eprintln!("daemon: engine turn failed key={}: {e}", msg.key);
+                            let text = if is_quota_error(&e) {
+                                "I have reached the usage limit on the service that powers me, so I cannot complete that right now \u{2014} and asking again will not change that until the limit resets. My operator can see the exact reset time and the options."
+                            } else {
+                                "My apologies \u{2014} I was unable to complete that. The failure has been recorded. Ask me to try again and I will."
+                            };
+                            if let Err(post_err) = app.transport.post(Outgoing::Message {
+                                channel,
+                                thread_ts,
+                                text: text.to_string(),
+                                markdown: None,
+                            }) {
+                                eprintln!("daemon: error reply failed: {post_err}");
+                            }
+                        }
+                    }
+                }
+                Job::BlockAction { payload, bot_user_id, user_name } => {
+                    match app.handle_block_action(&payload, &bot_user_id, user_name.as_deref()) {
+                        Ok(Some(outcome)) => {
+                            eprintln!("daemon: choice handled outcome={outcome:?}")
+                        }
+                        Ok(None) => eprintln!("daemon: block action ignored"),
+                        Err(e) => eprintln!("daemon: block action failed: {e}"),
+                    }
+                }
+                Job::Heartbeat(hb_key) => {
+                    if let Some(decision) = app.heartbeat_for_key(&hb_key, now_ms()) {
+                        eprintln!("heartbeat key={hb_key} decision={decision:?}");
+                    }
+                }
+            }
+            let _ = done.send(key);
+        });
+    }
+
+    eprintln!("daemon: service loop running");
+    while !stop.load(Ordering::Relaxed) {
+        let dispatch = |key: String, job: Job, queues: &mut Queues, active: &mut std::collections::HashSet<String>| {
+            if active.contains(&key) {
+                queues.entry(key).or_default().push_back(job);
+            } else {
+                active.insert(key.clone());
+                spawn_job(&app, &done_tx, key, job);
+            }
+        };
+        match events.recv_timeout(Duration::from_millis(100)) {
+            Ok(DaemonEvent::Inbound(msg)) => {
+                let key = msg.key.clone();
+                dispatch(key, Job::Inbound(msg), &mut queues, &mut active);
+            }
+            Ok(DaemonEvent::BlockAction { payload, bot_user_id, user_name }) => {
+                // Queue behind the conversation the button encodes,
+                // as the JS does through its message handler.
+                let key = crate::transport::parse_block_action(&payload, &bot_user_id)
+                    .and_then(|a| a.encoded_key)
+                    .unwrap_or_else(|| "block_actions".to_string());
+                dispatch(
+                    key,
+                    Job::BlockAction { payload, bot_user_id, user_name },
+                    &mut queues,
+                    &mut active,
+                );
+            }
+            Ok(DaemonEvent::HeartbeatTick) => {
+                for key in app.heartbeat_tick_jobs(now_ms()) {
+                    dispatch(key.clone(), Job::Heartbeat(key), &mut queues, &mut active);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(key) = done_rx.try_recv() {
+            active.remove(&key);
+            if let Some(queue) = queues.get_mut(&key) {
+                if let Some(job) = queue.pop_front() {
+                    active.insert(key.clone());
+                    spawn_job(&app, &done_tx, key, job);
+                }
+            }
+        }
+    }
+    eprintln!("daemon: stopping");
+    Ok(())
+}
