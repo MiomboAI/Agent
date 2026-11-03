@@ -229,15 +229,42 @@ pub fn extract_json_object(t: &[char], from: usize) -> Option<(String, usize)> {
 }
 
 /// Last line of defense: strip tool markup from user-bound text.
-/// Removes marker tokens and any balanced `{...}` span that parses as
-/// a tool call; a dangling fragment drops everything after it.
+/// Removes model-native tags, marker tokens, and any balanced `{...}` span
+/// that parses as a tool call; a dangling fragment drops everything after it.
 pub fn strip_tool_markup(text: &str) -> String {
-    let has_marker = text.contains("AGENT_TOOL_CALL");
-    let tool_re = Regex::new(r#"\{\s*"tool"\s*:"#).unwrap();
-    if !has_marker && !tool_re.is_match(text) {
-        return text.to_string();
+    let mut t = replace_once(r"(?is)<think>[\s\S]*?</think>", text, "");
+    t = replace_once(r"(?is)<tool_call>[\s\S]*?</tool_call>", &t, "");
+
+    let tool_call_re = Regex::new(r"(?i)<tool_call>").unwrap();
+    if let Some(m) = tool_call_re.find(&t) {
+        let after = &t[m.end()..];
+        let chars: Vec<char> = after.chars().collect();
+        let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+        let object = if chars.get(lead) == Some(&'{') {
+            extract_json_object(&chars, lead)
+        } else {
+            None
+        };
+        let mut stripped = String::with_capacity(t.len());
+        stripped.push_str(&t[..m.start()]);
+        match object {
+            Some((_, end)) => stripped.extend(chars[end..].iter().copied()),
+            None => stripped.push_str(after),
+        }
+        t = stripped;
     }
-    let t = text.replace("AGENT_TOOL_CALL", "");
+
+    t = replace_once(r"(?i)</?(think|tool_call)>", &t, "");
+    let has_marker = t.contains("AGENT_TOOL_CALL");
+    let tool_re = Regex::new(r#"\{\s*"tool"\s*:"#).unwrap();
+    if !has_marker && !tool_re.is_match(&t) {
+        if t == text {
+            return t;
+        }
+        let collapse = Regex::new(r"\n{3,}").unwrap();
+        return collapse.replace_all(&t, "\n\n").trim().to_string();
+    }
+    let t = t.replace("AGENT_TOOL_CALL", "");
     let chars: Vec<char> = t.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -328,6 +355,50 @@ mod tests {
         let once = sanitize_for_user("**twice** [x](https://e.dev)");
         assert_eq!(once, "*twice* <https://e.dev|x>");
         assert_eq!(sanitize_for_user(&once), once);
+    }
+
+    #[test]
+    fn model_native_think_blocks_are_stripped() {
+        assert_eq!(
+            strip_tool_markup("Before\n<think>hidden\nreasoning</think>\nAfter"),
+            "Before\n\nAfter"
+        );
+    }
+
+    #[test]
+    fn model_native_orphan_think_tag_is_stripped() {
+        assert_eq!(
+            strip_tool_markup("First passage.\n</think>\nSecond passage."),
+            "First passage.\n\nSecond passage."
+        );
+    }
+
+    #[test]
+    fn model_native_tool_call_blocks_are_stripped() {
+        assert_eq!(
+            strip_tool_markup(
+                "Before\n<tool_call>{\"name\":\"tmux_list\",\"arguments\":{}}</tool_call>\nAfter"
+            ),
+            "Before\n\nAfter"
+        );
+    }
+
+    #[test]
+    fn model_native_tag_stripping_preserves_prose() {
+        assert_eq!(
+            strip_tool_markup("<tool_call>\nLet me retry with a simpler task string:\n</think>"),
+            "Let me retry with a simpler task string:"
+        );
+    }
+
+    #[test]
+    fn model_native_unclosed_tool_call_json_is_stripped() {
+        assert_eq!(
+            strip_tool_markup(
+                "Before\n<tool_call>\n{\"name\":\"tmux_list\",\"arguments\":{}}\nAfter"
+            ),
+            "Before\n\nAfter"
+        );
     }
 
     #[test]
