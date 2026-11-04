@@ -3,11 +3,17 @@
 #![cfg(unix)]
 
 use rust_supervisor_prototype::tmux::Tmux;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
+use std::time::Duration;
+
+// A forked spawn must not inherit another thread's open script writer.
+static FAKE_TMUX_IO: RwLock<()> = RwLock::new(());
 
 struct Sandbox {
     dir: PathBuf,
@@ -24,10 +30,30 @@ impl Sandbox {
         ));
         fs::create_dir(&dir).expect("create isolated tmux test directory");
         let bin = dir.join("tmux");
-        fs::write(&bin, script).expect("write test tmux wrapper");
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
-            .expect("make tmux wrapper executable");
+        let tmp = dir.join("tmux.tmp");
+        {
+            let _guard = FAKE_TMUX_IO.write().expect("lock fake tmux script writes");
+            fs::write(&tmp, script).expect("write test tmux wrapper");
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+                .expect("make tmux wrapper executable");
+            fs::rename(&tmp, &bin).expect("install test tmux wrapper");
+            std::thread::sleep(Duration::from_millis(25));
+        }
         Self { dir, tmux: Tmux::with_bin("agent", &bin.to_string_lossy()) }
+    }
+
+    fn create(&self, name: &str, workdir: &str, command: &str) -> Result<(), String> {
+        let _guard = FAKE_TMUX_IO.read().expect("lock fake tmux spawns");
+        self.tmux.create(name, workdir, command)
+    }
+
+    fn output<I, S>(&self, args: I) -> std::io::Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let _guard = FAKE_TMUX_IO.read().expect("lock fake tmux spawns");
+        Command::new(&self.tmux.bin).args(args).output()
     }
 
     fn read(&self, name: &str) -> String {
@@ -82,7 +108,7 @@ fn creation_tags_the_existing_sanitized_session_name() {
         ("My Task! 42", "agent-my-task-42"),
         ("agent-already-prefixed", "agent-already-prefixed"),
     ] {
-        sandbox.tmux.create(input, "/tmp/work directory", command).expect("create tagged session");
+        sandbox.create(input, "/tmp/work directory", command).expect("create tagged session");
         assert_eq!(sandbox.read(&format!("{name}.fh-job")), name, "job id for {input}");
         assert_eq!(sandbox.read(&format!("{name}.workdir")), "/tmp/work directory");
         assert_eq!(sandbox.read(&format!("{name}.command")), command, "launch command is unchanged");
@@ -92,10 +118,10 @@ fn creation_tags_the_existing_sanitized_session_name() {
 #[test]
 fn existing_sessions_keep_their_job_tag() {
     let sandbox = Sandbox::new(FAKE_TMUX);
-    sandbox.tmux.create("existing", "/tmp", "sleep 30").expect("first create");
+    sandbox.create("existing", "/tmp", "sleep 30").expect("first create");
     fs::write(sandbox.dir.join("agent-existing.fh-job"), "original-job").expect("existing job tag");
     assert_eq!(
-        sandbox.tmux.create("existing", "/tmp", "sleep 30"),
+        sandbox.create("existing", "/tmp", "sleep 30"),
         Err("session already exists: agent-existing".to_string())
     );
     assert_eq!(sandbox.read("agent-existing.fh-job"), "original-job");
@@ -111,7 +137,7 @@ fn creation_and_job_tag_errors_are_reported() {
         let sandbox = Sandbox::new(FAKE_TMUX);
         fs::write(sandbox.dir.join(failure), "").expect("inject tmux failure");
         assert_eq!(
-            sandbox.tmux.create("broken", "/tmp", "sleep 30"),
+            sandbox.create("broken", "/tmp", "sleep 30"),
             Err(message.to_string()),
             "{failure} must not report a successful launch"
         );
@@ -135,9 +161,8 @@ fn real_tmux_job_tags_are_session_local() {
     );
     // Probe socket access independently of Tmux::create: a sandbox may
     // allow the binary but deny servers. Tagging failures must still fail.
-    let probe = Command::new(&sandbox.tmux.bin)
-        .args(["new-session", "-d", "-s", "probe", "-c", "/tmp", "sh", "-c", "sleep 60"])
-        .output()
+    let probe = sandbox
+        .output(["new-session", "-d", "-s", "probe", "-c", "/tmp", "sh", "-c", "sleep 60"])
         .expect("probe isolated tmux server creation");
     if !probe.status.success() {
         eprintln!(
@@ -147,20 +172,21 @@ fn real_tmux_job_tags_are_session_local() {
         return;
     }
     for name in ["agent-first", "agent-second"] {
-        sandbox.tmux.create(name, "/tmp", "sleep 60").expect("real tagged session");
-        let out = Command::new(&sandbox.tmux.bin)
-            .args(["show-options", "-v", "-t", &format!("={name}:"), "@fh-job"])
-            .output()
+        sandbox.create(name, "/tmp", "sleep 60").expect("real tagged session");
+        let out = sandbox
+            .output(["show-options", "-v", "-t", &format!("={name}:"), "@fh-job"])
             .expect("read real session job option");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), name);
     }
     for flags in [vec!["-g"], vec!["-w", "-t", "=agent-first:"]] {
-        let out = Command::new(&sandbox.tmux.bin)
-            .arg("show-options")
-            .args(flags)
-            .arg("@fh-job")
-            .output()
+        let out = sandbox
+            .output(
+                ["show-options"]
+                    .into_iter()
+                    .chain(flags)
+                    .chain(["@fh-job"]),
+            )
             .expect("inspect unrelated option scope");
         assert!(!out.status.success(), "job tag must not be global or window-scoped");
     }
