@@ -73,12 +73,18 @@ impl Tmux {
     }
 
     /// Create a session running `command` via sh in `workdir`.
+    /// Its final session name is the delegation job id in `@fh-job`.
     pub fn create(&self, name: &str, workdir: &str, command: &str) -> Result<(), String> {
         let name = self.sanitize_session_name(name);
         if self.exists(&name) {
             return Err(format!("session already exists: {name}"));
         }
-        self.run(&["new-session", "-d", "-s", &name, "-c", workdir, "sh", "-c", command])?;
+        // Queue the job tag with creation so no second client round trip
+        // leaves a newly launched worker without its job association.
+        self.run(&[
+            "new-session", "-d", "-s", &name, "-c", workdir, "sh", "-c", command,
+            ";", "set-option", "-t", &format!("={name}:"), "@fh-job", &name,
+        ])?;
         Ok(())
     }
 

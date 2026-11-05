@@ -230,6 +230,14 @@ case "$1" in
     name="$4"
     : > "$d/$name.session"
     if [ ! -f "$d/$name.pane" ]; then printf 'fake tui ready\n❯ ' > "$d/$name.pane"; fi
+    if [ "$#" -gt 9 ]; then
+      shift 9
+      [ "$#" = 6 ] && [ "$1" = ";" ] && [ "$2" = "set-option" ] &&
+        [ "$3" = "-t" ] && [ "$5" = "@fh-job" ] || exit 1
+      target="${4#=}"
+      target="${target%:}"
+      printf '%s\n' "$6" > "$d/$target.fh-job"
+    fi
     ;;
   capture-pane)
     if [ -f "$d/$3.pane" ]; then cat "$d/$3.pane"; else echo "no such session" >&2; exit 1; fi
@@ -422,6 +430,7 @@ fn tmux_create_registers_supervision_and_status_count() {
     let mut cfg = Config::from_env(dir.clone());
     cfg.sub_engine = "muse".to_string();
     cfg.sub_model = "muse-wonder-full-1.0".to_string();
+    cfg.sub_effort = "high".to_string();
     let mut app = App::new(cfg, engine, transport.clone()).expect("app");
     app.engine_retry_delay = Duration::from_millis(1);
     app.tmux = install_fake_tmux(&dir);
@@ -445,7 +454,119 @@ fn tmux_create_registers_supervision_and_status_count() {
     );
     let sent = std::fs::read_to_string(fake_state(&dir).join("agent-research.sent")).expect("sent log");
     assert!(sent.contains("Read TASK.md in this directory"), "instruction sent to the child: {sent}");
+    let job = std::fs::read_to_string(fake_state(&dir).join("agent-research.fh-job")).expect("job option");
+    assert_eq!(job.trim(), entry.sessions[0], "job id joins to the supervised session");
+    let changed = app.execute_tool(&ToolCall {
+        tool: "config_set".to_string(),
+        args: serde_json::json!({
+            "slot": "subagents", "engine": "codex", "model": "later-model", "effort": "low"
+        }),
+        prose: String::new(),
+        trailing_prose: String::new(),
+    }, None, None);
+    assert_eq!(changed["changed"], "subagents", "config switch: {changed}");
+    let listed = app.execute_tool(&ToolCall {
+        tool: "tmux_list".to_string(),
+        args: serde_json::json!({}),
+        prose: String::new(),
+        trailing_prose: String::new(),
+    }, None, None);
+    assert_eq!(listed["sessions"].as_array().expect("sessions").len(), 1);
+    let session = &listed["sessions"][0];
+    assert_eq!(session["name"], "agent-research");
+    assert_eq!(session["engine"], "muse", "birth engine survives the switch: {listed}");
+    assert_eq!(session["model"], "muse-wonder-full-1.0", "birth model: {listed}");
+    assert_eq!(session["effort"], "high", "birth effort: {listed}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tmux_list_handles_legacy_birth_metadata_and_filters_foreign_sessions() {
+    let (mut app, _prompts, _transport, dir) = scripted_app("list-legacy-birth", &[]);
+    app.tmux = install_fake_tmux(&dir);
+    for name in ["agent-legacy", "agent-missing", "agent-partial", "other-task", "agentish-task"] {
+        fake_session(&dir, name, "ready");
+    }
+    std::fs::write(dir.join("state/tmux-sessions.json"), serde_json::json!({
+        "agent-legacy": {"task": "legacy task", "createdBy": "U7"},
+        "agent-partial": {"engine": "muse", "model": "old-model"},
+        "other-task": {"engine": "codex", "model": "foreign-model", "effort": "high"}
+    }).to_string()).expect("legacy tmux metadata");
+    let listed = app.execute_tool(&ToolCall {
+        tool: "tmux_list".to_string(),
+        args: serde_json::json!({}),
+        prose: String::new(),
+        trailing_prose: String::new(),
+    }, None, None);
+    let sessions = listed["sessions"].as_array().expect("sessions");
+    let names: Vec<_> = sessions.iter().map(|s| s["name"].as_str().expect("name")).collect();
+    assert_eq!(names, ["agent-legacy", "agent-missing", "agent-partial"]);
+    for session in &sessions[..2] {
+        for field in ["engine", "model", "effort"] {
+            assert_eq!(session.get(field), Some(&serde_json::Value::Null), "legacy {field}: {session}");
+        }
+    }
+    assert_eq!(sessions[0]["task"], "legacy task");
+    assert_eq!(sessions[0]["createdBy"], "U7");
+    assert_eq!(sessions[2]["engine"], "muse");
+    assert_eq!(sessions[2]["model"], "old-model");
+    assert_eq!(sessions[2].get("effort"), Some(&serde_json::Value::Null));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn heartbeat_birth_engine_annotation_uses_current_subagent_and_preserves_skip() {
+    use serde_json::json;
+    for (tag, metadata, description, mismatch) in [
+        ("foreign", json!({"engine": "muse", "model": "birth-model", "effort": "high"}),
+            "agent-birth (created on muse / birth-model)", true),
+        ("foreign-no-model", json!({"engine": "muse"}), "agent-birth (created on muse)", true),
+        ("matching", json!({"engine": "codex", "model": "earlier-codex-model"}),
+            "agent-birth (created on codex / earlier-codex-model)", false),
+        ("empty", json!({"engine": "", "model": "unknown-model"}), "agent-birth", false),
+        ("legacy", json!({"task": "legacy task"}), "agent-birth", false),
+        ("missing", json!(null), "agent-birth", false),
+    ] {
+        let (mut app, prompts, transport, dir) = scripted_app(tag, &["NO_UPDATE"]);
+        app.tmux = install_fake_tmux(&dir);
+        {
+            let mut cfg = app.config();
+            // The front engine matches the foreign birth engine: comparison
+            // must use the current sub-agent slot, never the front slot.
+            cfg.front_engine = "muse".to_string();
+            cfg.sub_engine = "codex".to_string();
+            cfg.sub_model = "current-model".to_string();
+        }
+        if !metadata.is_null() {
+            std::fs::write(dir.join("state/tmux-sessions.json"),
+                json!({"agent-birth": metadata}).to_string()).expect("birth metadata");
+        }
+        fake_session(&dir, "agent-birth", "working\nstep 1\nclock\ncounter\nfooter");
+        app.supervise("dm:D1", "D1", vec!["agent-birth".to_string()], "watch birth provenance");
+        assert_eq!(app.heartbeat_cycle(20_000_000), vec![("dm:D1".to_string(), Decision::Skip)],
+            "{tag}: engine metadata alone must not force a heartbeat turn");
+        assert!(prompts.lock().expect("prompts lock").is_empty(), "{tag}: unchanged pane spends no turn");
+        std::fs::write(fake_state(&dir).join("agent-birth.pane"),
+            "new progress\nstep 2\nclock\ncounter\nfooter").expect("changed pane");
+        assert_eq!(app.heartbeat_cycle(20_300_000), vec![("dm:D1".to_string(), Decision::Turn)],
+            "{tag}: changed pane earns a turn");
+        let prompts = prompts.lock().expect("prompts lock");
+        assert_eq!(prompts.len(), 1, "{tag}: one heartbeat prompt");
+        let heartbeat = prompts[0].split_once("[Heartbeat]\n").expect("heartbeat prompt").1;
+        assert!(heartbeat.starts_with(&format!("Sessions still running for this task: {description}.")),
+            "{tag}: birth description: {heartbeat}");
+        assert_eq!(heartbeat.contains("your current sub-agent engine is codex"), mismatch,
+            "{tag}: mismatch annotation: {heartbeat}");
+        assert_eq!(heartbeat.contains("sessions keep the engine they were created with"), mismatch,
+            "{tag}: only known mismatches receive the warning: {heartbeat}");
+        if mismatch {
+            assert!(heartbeat.contains(&format!("Note: {description} —")),
+                "{tag}: warning identifies the foreign session: {heartbeat}");
+            assert!(heartbeat.contains("its own engine's limit"), "{tag}: limit attribution: {heartbeat}");
+        }
+        assert!(transport.posted().is_empty(), "{tag}: NO_UPDATE stays silent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

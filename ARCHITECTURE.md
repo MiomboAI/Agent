@@ -45,8 +45,10 @@ Every delegation is a brand-new tmux session named
 `runtime/sessions/<name>/` and cold context from its brief only.
 Child sessions run the sub-agent engine's TUI with its own
 pre-approvals, trust-dialog keys, and ready signal, then the shared
-bring-up. A session keeps its birth engine and model for its whole
-life; configuration changes affect only sessions created later.
+bring-up. A session keeps its birth engine, model, and effort for its
+whole life; `tmux_list` shows those recorded values even after a
+configuration change. New sessions carry the session-scoped tmux option
+`@fh-job`, whose value is the final sanitized, prefixed session name.
 Supervised sessions outlive the service and resume across restarts
 from `state/supervision.json`.
 
@@ -83,13 +85,22 @@ disk configuration and live configuration cannot drift apart.
   conversational configuration; hash-first heartbeat; empty reply
   is a failed turn, retried once; session naming carries the
   owning agent's id.
-- Known deviations, recorded here rather than hidden:
-  - **Birth-engine surfacing.** The birth engine, model, and
-    effort are recorded in per-session tmux metadata at creation,
-    but the session list does not yet display them and the
-    heartbeat does not yet annotate a session whose birth engine
-    differs from the current sub-agent engine (§9).
-  - **`@fh-job`.** New sessions do not yet carry the `@fh-job`
-    tmux option joining a session to its job (§19.5).
-  Both are small, well-scoped follow-ups: display + annotation +
-  one tmux option at creation. Neither blocks the service shape.
+- Known deviations and resolved follow-ups:
+  - **Birth-engine surfacing — implemented (§9).** `tmux_list`
+    exposes the recorded birth `engine`, `model`, and `effort`;
+    missing legacy metadata stays null. Heartbeat turns describe
+    birth engines and annotate mismatches against one snapshot of
+    the current sub-agent engine. Engine/model display and mismatch
+    annotation already existed; the follow-up adds effort, consistent
+    comparison/reporting, and regression coverage. A mismatch alone
+    does not bypass the unchanged-screen skip.
+  - **`@fh-job` — implemented for new sessions (§19.5).** Session
+    creation queues a session-local option assignment with the
+    final session name as the delegation job id. It joins directly
+    to the metadata key and supervision's session list. The existing
+    `<prefix>-<name>` naming is retained as required by this lane;
+    no new naming convention or job registry is introduced.
+  Existing sessions are not backfilled. Artifact-link enforcement,
+  closed-job detection, and harvest-before-close automation remain
+  outside this follow-up's scope; the option alone does not implement
+  the wider session lifecycle rules.
