@@ -28,6 +28,8 @@ pub struct Config {
     pub sub_model: String,
     /// Sub-agent reasoning effort (`SUBAGENT_EFFORT`); empty = engine default.
     pub sub_effort: String,
+    /// Fleet pool for birth registration (`SUBAGENT_POOL`); empty disables sidecars.
+    pub sub_pool: String,
     /// `BRIDGE_CHANNEL_ID`, when set: non-mention messages in this
     /// channel reach the agent (see the bridge rules in app.rs).
     pub bridge_channel_id: Option<String>,
@@ -95,6 +97,7 @@ impl Config {
             sub_engine,
             sub_model,
             sub_effort,
+            sub_pool: env("SUBAGENT_POOL", ""),
             front_engine,
             front_model,
             front_effort,

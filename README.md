@@ -165,6 +165,7 @@ reads no dotenv file itself. Services inject it: systemd via
 | `AGENT_ENGINE` | Required. `agy`, `kimi`, `pi`, `claude`, `codex`, `grok`, `muse`, `command`. Unset defaults to `mock`, which `--daemon` refuses — always set it explicitly. |
 | `AGENT_MODEL`, `AGENT_EFFORT` | Front-end model and effort. |
 | `SUBAGENT_ENGINE`, `SUBAGENT_MODEL`, `SUBAGENT_EFFORT` | Back-end engine, model, and effort. Only non-default overrides need setting; each engine ships a default pair. |
+| `SUBAGENT_POOL` | Optional deploy-time fleet pool. Required for birth-time sidecar registration; unset or empty leaves delegated sessions observed-only. |
 | `AGENT_SERVICE_TIER`, `<ENGINE>_BIN` | Service tier and CLI path overrides. |
 | `BRIDGE_CHANNEL_ID` | Bridge channel. Unset means mentions only; a reply of exactly `SILENCE` posts nothing. |
 | `AGENT_SESSION_PREFIX` | The id prefixing delegated session names (`<agent>-<project>-<lane>`); the agent's id, not a display name, never shared between agents. |

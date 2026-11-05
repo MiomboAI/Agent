@@ -13,6 +13,7 @@ pub mod heartbeat;
 pub mod render;
 pub mod rules;
 pub mod setup;
+mod sidecar;
 pub mod state;
 pub mod status;
 pub mod tmux;

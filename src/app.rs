@@ -11,6 +11,7 @@ use crate::state::{
     slot_summary, write_json_atomic, ChoiceRecord, Choices, Config, Conversations, Supervision,
     SupervisionEntry, TmuxMeta, TmuxMetaEntry,
 };
+use crate::sidecar::{birth_task_link, write_birth_sidecar, BirthSidecar};
 use crate::tools::{
     is_postable_ack, parse_tool_call, ToolCall, ToolParse, MAX_TOOL_CALLS_PER_TURN,
     TOOL_RESULT_CAP, TURN_SOFT_LIMIT_MS,
@@ -57,6 +58,8 @@ pub struct ToolLoopContext {
     pub reply_thread_ts: Option<String>,
     /// The thread root: thread-status target and choice routing.
     pub thread_root: Option<String>,
+    /// The spawning Slack event's own message timestamp.
+    pub message_ts: Option<String>,
     pub known_sessions: Vec<String>,
     pub prose_mode: ProseMode,
     /// Every turn in the loop uses this slot: the front end for
@@ -84,6 +87,8 @@ pub struct App<E: Engine, T: Transport> {
     pub conversations: std::sync::Mutex<Conversations>,
     pub supervision: std::sync::Mutex<Supervision>,
     pub tmux: Tmux,
+    /// Test seam: redirect birth sidecars away from the real home registry.
+    pub sidecar_dir: Option<std::path::PathBuf>,
     /// Presentation-only thread statuses, indexed by conversation key.
     pub thread_status: std::sync::Mutex<BTreeMap<String, ThreadStatusEntry>>,
     /// Engine-detection cache; `config_get` refreshes at most every 60s.
@@ -115,6 +120,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             conversations: std::sync::Mutex::new(conversations),
             supervision: std::sync::Mutex::new(supervision),
             tmux: Tmux::new(&prefix),
+            sidecar_dir: None,
             thread_status: std::sync::Mutex::new(BTreeMap::new()),
             detect_cache: std::sync::Mutex::new(None),
             detected_override: std::sync::Mutex::new(None),
@@ -656,7 +662,12 @@ impl<E: Engine, T: Transport> App<E, T> {
                 Err(e) => json!({ "error": e }),
             };
         }
-        self.execute_tool(call, ctx.user_id.as_deref(), Some(&ctx.channel))
+        self.execute_tool_with_turn(
+            call,
+            ctx.user_id.as_deref(),
+            Some(&ctx.channel),
+            ctx.message_ts.as_deref(),
+        )
     }
 
     fn load_choices(&self) -> Choices {
@@ -806,6 +817,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             channel: act.channel.clone(),
             reply_thread_ts,
             thread_root,
+            message_ts: Some(act.message_ts.clone()),
             user: act.user_id.clone(),
             user_name: Some(name),
             text: act.option.clone(),
@@ -826,8 +838,18 @@ impl<E: Engine, T: Transport> App<E, T> {
         user_id: Option<&str>,
         channel: Option<&str>,
     ) -> Value {
+        self.execute_tool_with_turn(call, user_id, channel, None)
+    }
+
+    fn execute_tool_with_turn(
+        &self,
+        call: &ToolCall,
+        user_id: Option<&str>,
+        channel: Option<&str>,
+        message_ts: Option<&str>,
+    ) -> Value {
         let result = match call.tool.as_str() {
-            "tmux_create" => self.tool_tmux_create(&call.args, user_id, channel),
+            "tmux_create" => self.tool_tmux_create(&call.args, user_id, channel, message_ts),
             "tmux_send" => self.tool_tmux_send(&call.args),
             "tmux_read" => self.tool_tmux_read(&call.args),
             "tmux_list" => Ok(self.tool_tmux_list()),
@@ -850,6 +872,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         args: &Value,
         user_id: Option<&str>,
         channel: Option<&str>,
+        message_ts: Option<&str>,
     ) -> Result<Value, String> {
         let cfg = self.config_snapshot();
         let name = self.tmux.sanitize_session_name(&arg_string(args, "name").unwrap_or_default());
@@ -889,6 +912,27 @@ impl<E: Engine, T: Transport> App<E, T> {
             });
         };
         let up = launch_child(&self.tmux, &name, &dir, &argv, &cfg.sub_engine)?;
+        if !cfg.sub_pool.trim().is_empty() {
+            if let Some(task_link) = birth_task_link(channel, message_ts, &task) {
+                let sidecar = BirthSidecar {
+                    session: name.clone(),
+                    task: task_link,
+                    checkpoint: dir.join("TASK.md").to_string_lossy().into_owned(),
+                    harness: cfg.sub_engine.clone(),
+                    model: cfg.sub_model.clone(),
+                    pool: cfg.sub_pool.clone(),
+                    effort: cfg.sub_effort.clone(),
+                };
+                self.birth_sidecar_dir()
+                    .and_then(|dir| write_birth_sidecar(&dir, &sidecar))
+                    .map_err(|e| {
+                        format!(
+                            "session {} was created but is unregistered (observed-only): sidecar write failed: {e}",
+                            up.session
+                        )
+                    })?;
+            }
+        }
         Ok(json!({
             "session": up.session,
             "workdir": up.workdir.to_string_lossy(),
@@ -900,6 +944,18 @@ impl<E: Engine, T: Transport> App<E, T> {
             "status": "task sent to the session",
             "pane_tail": up.pane_tail,
         }))
+    }
+
+    fn birth_sidecar_dir(&self) -> Result<std::path::PathBuf, String> {
+        if let Some(dir) = &self.sidecar_dir {
+            return Ok(dir.clone());
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .ok_or_else(|| "HOME is not set".to_string())?;
+        Ok(std::path::PathBuf::from(home)
+            .join(".tmux-registry")
+            .join("sidecars"))
     }
 
     fn tool_tmux_send(&self, args: &Value) -> Result<Value, String> {
@@ -1367,7 +1423,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         thread_ts: Option<&str>,
         text: &str,
     ) -> Result<(), String> {
-        self.handle_turn(key, channel, thread_ts, thread_ts, text, None, None, false)?;
+        self.handle_turn(key, channel, thread_ts, thread_ts, None, text, None, None, false)?;
         Ok(())
     }
 
@@ -1396,6 +1452,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             &msg.channel,
             msg.reply_thread_ts.as_deref(),
             Some(msg.thread_root.as_str()),
+            msg.message_ts.as_deref(),
             &msg.text,
             Some(speaker),
             Some(msg.user.as_str()),
@@ -1410,6 +1467,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         channel: &str,
         thread_ts: Option<&str>,
         thread_root: Option<&str>,
+        message_ts: Option<&str>,
         text: &str,
         speaker: Option<&str>,
         user_id: Option<&str>,
@@ -1449,6 +1507,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             channel: channel.to_string(),
             reply_thread_ts: thread_ts.map(str::to_string),
             thread_root: status_thread.map(str::to_string),
+            message_ts: message_ts.map(str::to_string),
             known_sessions: Vec::new(),
             prose_mode: ProseMode::PostImmediately,
             slot: TurnSlot::Conversation,
@@ -1836,6 +1895,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             channel: entry.channel.clone(),
             reply_thread_ts: entry.thread_ts.clone(),
             thread_root: status_thread.clone(),
+            message_ts: None,
             known_sessions: entry.sessions.clone(),
             prose_mode: ProseMode::CollectOnly,
             slot: TurnSlot::Heartbeat,

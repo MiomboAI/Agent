@@ -192,6 +192,8 @@ pub struct InboundMessage {
     pub channel: String,
     pub reply_thread_ts: Option<String>,
     pub thread_root: String,
+    /// The spawning event's own Slack message timestamp, when one exists.
+    pub message_ts: Option<String>,
     pub user: String,
     pub user_name: Option<String>,
     pub text: String,
@@ -271,6 +273,7 @@ pub fn route_event(event: &Value, bot_user_id: &str, bridge_channel_id: Option<&
         channel: channel.to_string(),
         reply_thread_ts,
         thread_root,
+        message_ts: (!ts.is_empty()).then(|| ts.to_string()),
         user: user.to_string(),
         user_name: None,
         text,

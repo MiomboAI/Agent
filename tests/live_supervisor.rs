@@ -247,6 +247,7 @@ fn inbound(text: &str, is_mention: bool, is_bridge: bool) -> rust_supervisor_pro
         channel: "CBR".to_string(),
         reply_thread_ts: None,
         thread_root: "20.1".to_string(),
+        message_ts: None,
         user: "U7".to_string(),
         user_name: Some("Derek".to_string()),
         text: text.to_string(),
