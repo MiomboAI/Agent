@@ -38,6 +38,8 @@ pub enum HandleOutcome {
     Silence,
     /// The reply rendered to nothing; nothing was posted.
     Empty,
+    /// A bridge message addressed only to another agent was ignored.
+    Skipped,
     /// A first-boot setup-conversation turn (or the pointer to it).
     Setup,
 }
@@ -824,6 +826,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             is_mention,
             is_bridge,
             is_dm,
+            is_addressed_to_other: false,
         };
         eprintln!("choice received key={key} choice={:?}", act.option);
         self.handle_inbound(&msg).map(Some)
@@ -1423,15 +1426,19 @@ impl<E: Engine, T: Transport> App<E, T> {
         thread_ts: Option<&str>,
         text: &str,
     ) -> Result<(), String> {
-        self.handle_turn(key, channel, thread_ts, thread_ts, None, text, None, None, false)?;
+        self.handle_turn(key, channel, thread_ts, thread_ts, None, text, None, None, false, false)?;
         Ok(())
     }
 
     /// Handle a routed message. Non-mention bridge messages carry
-    /// [`BRIDGE_NOTE`]; a final SILENCE skips posting and placeholders,
-    /// but still persists conversation and supervision. Routing filters
-    /// bot messages upstream, preventing chains of bridge replies.
+    /// [`BRIDGE_NOTE`]; a final SILENCE on any bridge turn skips posting
+    /// and placeholders, but still persists conversation and supervision.
+    /// Routing filters bot messages upstream, preventing reply chains.
     pub fn handle_inbound(&self, msg: &InboundMessage) -> Result<HandleOutcome, String> {
+        if msg.is_bridge && msg.is_addressed_to_other {
+            eprintln!("bridge skip addressed to another agent key={}", msg.key);
+            return Ok(HandleOutcome::Skipped);
+        }
         // First-boot setup belongs to DMs; a channel mention during
         // setup gets a pointer, not a half-finished flow.
         if self.setup_active() {
@@ -1456,6 +1463,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             &msg.text,
             Some(speaker),
             Some(msg.user.as_str()),
+            msg.is_bridge,
             msg.is_bridge && !msg.is_mention,
         )
     }
@@ -1471,6 +1479,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         text: &str,
         speaker: Option<&str>,
         user_id: Option<&str>,
+        is_bridge: bool,
         bridge_non_mention: bool,
     ) -> Result<HandleOutcome, String> {
         // Top-level bridge replies post to the channel, but status belongs
@@ -1558,7 +1567,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         );
         let raw_reply = out.response.trim().to_string();
         // Bridge silence skips posting, but created sessions stay supervised.
-        if bridge_non_mention && raw_reply.eq_ignore_ascii_case("SILENCE") {
+        if is_bridge && raw_reply.eq_ignore_ascii_case("SILENCE") {
             eprintln!("bridge silence key={key}");
             self.settle_thread_status_with_count(
                 key,

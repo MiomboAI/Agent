@@ -273,6 +273,7 @@ fn status_checks(dir: &std::path::Path) -> Result<(), String> {
         is_mention: false,
         is_bridge: false,
         is_dm: true,
+        is_addressed_to_other: false,
     })?;
     let calls = transport.status_calls();
     check(
@@ -476,6 +477,7 @@ fn setup_checks(dir: &std::path::Path) -> Result<(), String> {
         is_mention: false,
         is_bridge: false,
         is_dm: true,
+        is_addressed_to_other: false,
     };
     app.handle_inbound(&dm("hello"))?;
     app.handle_inbound(&dm("1"))?;
@@ -785,6 +787,7 @@ fn daemon_smoke(dir: &std::path::Path) -> Result<(), String> {
         is_mention: false,
         is_bridge: false,
         is_dm: true,
+        is_addressed_to_other: false,
     }))
     .map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
