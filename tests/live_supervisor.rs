@@ -247,13 +247,14 @@ fn inbound(text: &str, is_mention: bool, is_bridge: bool) -> rust_supervisor_pro
         channel: "CBR".to_string(),
         reply_thread_ts: None,
         thread_root: "20.1".to_string(),
-        message_ts: None,
+        message_ts: Some("20.1".to_string()),
         user: "U7".to_string(),
         user_name: Some("Derek".to_string()),
         text: text.to_string(),
         is_mention,
         is_bridge,
         is_dm: false,
+        is_addressed_to_other: false,
     }
 }
 
@@ -297,25 +298,63 @@ fn bridge_silence_is_deliberate_no_post_but_persists_conversation() {
 }
 
 #[test]
-fn bridge_speaking_reply_posts_and_mention_silence_is_not_special() {
+fn bridge_speaking_reply_posts_and_mention_silence_posts_nothing() {
     use rust_supervisor_prototype::app::HandleOutcome;
     let (app, prompts, transport, dir) = app_with("weighing in");
-    let outcome = app.handle_inbound(&inbound("Seven, your view?", false, true)).expect("handle");
+    let outcome = app.handle_inbound(&inbound("general chatter", false, true)).expect("handle");
     assert_eq!(outcome, HandleOutcome::Posted);
     assert_eq!(transport.posted().len(), 1);
+    assert_eq!(prompts.lock().expect("prompts lock").len(), 1, "unaddressed bridge messages keep model discretion");
     drop(app);
     drop(prompts);
     let _ = std::fs::remove_dir_all(&dir);
 
-    // A mention turn that answers "SILENCE" is ordinary text in the JS
-    // rules (the no-post path is bridge non-mention only), and no
-    // bridge note is appended to mention turns.
     let (app, prompts, transport, dir) = app_with("SILENCE");
     let outcome = app.handle_inbound(&inbound("ping", true, true)).expect("mention handle");
-    assert_eq!(outcome, HandleOutcome::Posted);
-    assert_eq!(transport.posted().len(), 1);
+    assert_eq!(outcome, HandleOutcome::Silence);
+    assert!(transport.posted().is_empty(), "SILENCE is never content in bridge");
     let prompts = prompts.lock().expect("prompts lock");
     assert!(!prompts[0].contains("Otherwise reply with exactly"), "no bridge note on mentions");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bridge_message_addressed_to_another_bot_skips_the_model() {
+    let (app, prompts, transport, dir) = app_with("I am at my station");
+    let event = serde_json::json!({
+        "type": "message",
+        "user": "U7",
+        "channel": "CBR",
+        "channel_type": "channel",
+        "text": "<@URIKER> what are you doing, why so quiet",
+        "ts": "20.1"
+    });
+    let msg = rust_supervisor_prototype::transport::route_event(&event, "UDATA", Some("CBR"))
+        .expect("bridge message routes");
+    app.handle_inbound(&msg).expect("other-agent message is ignored cleanly");
+    assert!(prompts.lock().expect("prompts lock").is_empty(), "no model call for another agent's question");
+    assert!(transport.posted().is_empty(), "no post for another agent's question");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bridge_message_mentioning_this_agent_is_handled() {
+    use rust_supervisor_prototype::app::HandleOutcome;
+    let (app, prompts, transport, dir) = app_with("on it");
+    let event = serde_json::json!({
+        "type": "app_mention",
+        "user": "U7",
+        "channel": "CBR",
+        "channel_type": "channel",
+        "text": "<@UDATA> <@URIKER> status please",
+        "ts": "20.1"
+    });
+    let msg = rust_supervisor_prototype::transport::route_event(&event, "UDATA", Some("CBR"))
+        .expect("bridge mention routes");
+    let outcome = app.handle_inbound(&msg).expect("own mention handles");
+    assert_eq!(outcome, HandleOutcome::Posted);
+    assert_eq!(prompts.lock().expect("prompts lock").len(), 1);
+    assert_eq!(transport.posted().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -373,6 +412,63 @@ fn daemon_loop_processes_inbound_and_stops_cleanly() {
     stop.store(true, Ordering::Relaxed);
     drop(tx);
     handle.join().expect("daemon thread joins").expect("daemon run ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn daemon_bridge_double_delivery_handles_only_the_mention() {
+    use rust_supervisor_prototype::daemon::{self, DaemonEvent};
+    use std::sync::mpsc;
+    let (app, prompts, transport, dir) = app_with("bridge reply");
+    let (tx, rx) = mpsc::channel::<DaemonEvent>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || daemon::run(app, rx, stop))
+    };
+    tx.send(DaemonEvent::Inbound(inbound("status please", false, true)))
+        .expect("send message delivery");
+    tx.send(DaemonEvent::Inbound(inbound("status please", true, true)))
+        .expect("send app_mention delivery");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while transport.posted().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(2300));
+    stop.store(true, Ordering::Relaxed);
+    drop(tx);
+    handle.join().expect("daemon thread joins").expect("daemon run ok");
+    let prompts = prompts.lock().expect("prompts lock");
+    assert_eq!(prompts.len(), 1, "one Slack message produces one model turn");
+    assert!(!prompts[0].contains("Otherwise reply with exactly"), "the app_mention delivery is preferred");
+    assert_eq!(transport.posted().len(), 1, "one Slack message produces one reply");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn daemon_bridge_unaddressed_message_still_reaches_the_model() {
+    use rust_supervisor_prototype::daemon::{self, DaemonEvent};
+    use std::sync::mpsc;
+    let (app, prompts, transport, dir) = app_with("weighing in");
+    let (tx, rx) = mpsc::channel::<DaemonEvent>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || daemon::run(app, rx, stop))
+    };
+    tx.send(DaemonEvent::Inbound(inbound("general chatter", false, true)))
+        .expect("send unaddressed bridge message");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while transport.posted().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::Relaxed);
+    drop(tx);
+    handle.join().expect("daemon thread joins").expect("daemon run ok");
+    let prompts = prompts.lock().expect("prompts lock");
+    assert_eq!(prompts.len(), 1, "the pending non-mention delivery reaches the model");
+    assert!(prompts[0].contains("Otherwise reply with exactly"), "bridge discretion note is preserved");
+    assert_eq!(transport.posted().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

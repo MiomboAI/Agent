@@ -11,10 +11,11 @@
 use crate::app::{App, HandleOutcome};
 use crate::engine::Engine;
 use crate::transport::{InboundMessage, Outgoing, Transport};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub enum DaemonEvent {
     Inbound(InboundMessage),
@@ -30,6 +31,72 @@ pub enum DaemonEvent {
 
 pub fn now_ms() -> u64 {
     crate::state::now_ms()
+}
+
+const BRIDGE_MENTION_GRACE: Duration = Duration::from_secs(2);
+const BRIDGE_DEDUP_RETENTION: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DeliveryKey {
+    channel: String,
+    message_ts: String,
+}
+
+impl DeliveryKey {
+    fn new(msg: &InboundMessage) -> Self {
+        Self { channel: msg.channel.clone(), message_ts: msg.message_ts.clone().unwrap_or_default() }
+    }
+}
+
+#[derive(Debug)]
+struct PendingDelivery {
+    key: DeliveryKey,
+    message: InboundMessage,
+    received_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct DeliveryDedup {
+    pending: Vec<PendingDelivery>,
+    handled: HashMap<DeliveryKey, Instant>,
+}
+
+impl DeliveryDedup {
+    fn route(&mut self, msg: InboundMessage, now: Instant) -> Option<InboundMessage> {
+        if !msg.is_bridge || msg.message_ts.as_deref().unwrap_or("").is_empty() {
+            return Some(msg);
+        }
+        self.handled
+            .retain(|_, handled_at| now.saturating_duration_since(*handled_at) < BRIDGE_DEDUP_RETENTION);
+        let key = DeliveryKey::new(&msg);
+        if self.handled.contains_key(&key) {
+            return None;
+        }
+        if msg.is_mention {
+            self.pending.retain(|pending| pending.key != key);
+            self.handled.insert(key, now);
+            return Some(msg);
+        }
+        // Waiting briefly lets the app_mention copy carry addressed intent.
+        if !self.pending.iter().any(|pending| pending.key == key) {
+            self.pending.push(PendingDelivery { key, message: msg, received_at: now });
+        }
+        None
+    }
+
+    fn due(&mut self, now: Instant) -> Vec<InboundMessage> {
+        let pending = std::mem::take(&mut self.pending);
+        let mut due = Vec::new();
+        for delivery in pending {
+            if now.saturating_duration_since(delivery.received_at) >= BRIDGE_MENTION_GRACE {
+                self.handled.insert(delivery.key, now);
+                due.push(delivery.message);
+            } else {
+                self.pending.push(delivery);
+            }
+        }
+        due
+    }
 }
 
 /// Arm SIGTERM/SIGINT to set `stop`. The loops all poll it, so
@@ -102,6 +169,7 @@ where
     type Queues = std::collections::HashMap<String, std::collections::VecDeque<Job>>;
     let mut queues: Queues = std::collections::HashMap::new();
     let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut deliveries = DeliveryDedup::default();
 
     fn spawn_job<E, T>(app: &Arc<App<E, T>>, done: &std::sync::mpsc::Sender<String>, key: String, job: Job)
     where
@@ -122,6 +190,9 @@ where
                         }
                         Ok(HandleOutcome::Empty) => {
                             eprintln!("daemon: empty reply key={}", msg.key)
+                        }
+                        Ok(HandleOutcome::Skipped) => {
+                            eprintln!("daemon: bridge turn skipped key={}", msg.key)
                         }
                         Ok(HandleOutcome::Setup) => {
                             eprintln!("daemon: setup turn key={}", msg.key)
@@ -175,8 +246,10 @@ where
         };
         match events.recv_timeout(Duration::from_millis(100)) {
             Ok(DaemonEvent::Inbound(msg)) => {
-                let key = msg.key.clone();
-                dispatch(key, Job::Inbound(msg), &mut queues, &mut active);
+                if let Some(msg) = deliveries.route(msg, Instant::now()) {
+                    let key = msg.key.clone();
+                    dispatch(key, Job::Inbound(msg), &mut queues, &mut active);
+                }
             }
             Ok(DaemonEvent::BlockAction { payload, bot_user_id, user_name }) => {
                 // Queue behind the conversation the button encodes,
@@ -207,6 +280,10 @@ where
                     spawn_job(&app, &done_tx, key, job);
                 }
             }
+        }
+        for msg in deliveries.due(Instant::now()) {
+            let key = msg.key.clone();
+            dispatch(key, Job::Inbound(msg), &mut queues, &mut active);
         }
     }
     eprintln!("daemon: stopping");

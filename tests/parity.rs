@@ -48,6 +48,7 @@ fn inbound_dm(text: &str) -> InboundMessage {
         is_mention: false,
         is_bridge: false,
         is_dm: true,
+        is_addressed_to_other: false,
     }
 }
 
@@ -1431,6 +1432,7 @@ fn queue_inbound(key: &str, channel: &str, text: &str) -> InboundMessage {
         is_mention: false,
         is_bridge: false,
         is_dm: true,
+        is_addressed_to_other: false,
     }
 }
 

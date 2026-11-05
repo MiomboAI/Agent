@@ -200,10 +200,30 @@ pub struct InboundMessage {
     pub is_mention: bool,
     pub is_bridge: bool,
     pub is_dm: bool,
+    /// The raw bridge text mentions another Slack ID and not this agent.
+    pub is_addressed_to_other: bool,
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
+}
+
+fn addressed_to_another_bot(text: &str, bot_user_id: &str, is_mention: bool) -> bool {
+    static MENTION_ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let mention_id = MENTION_ID.get_or_init(|| {
+        regex::Regex::new(r"<@(U[A-Z0-9]+)(?:\|[^>]*)?>").expect("valid Slack mention regex")
+    });
+    let mut addresses_self = is_mention;
+    let mut addresses_other = false;
+    for captures in mention_id.captures_iter(text) {
+        let Some(id) = captures.get(1).map(|m| m.as_str()) else { continue };
+        if id == bot_user_id {
+            addresses_self = true;
+        } else {
+            addresses_other = true;
+        }
+    }
+    addresses_other && !addresses_self
 }
 
 /// Route one Slack event object, mirroring the JavaScript
@@ -263,11 +283,9 @@ pub fn route_event(event: &Value, bot_user_id: &str, bridge_channel_id: Option<&
     } else {
         format!("{channel}:{thread_root}")
     };
-    let text = str_field(event, "text")
-        .unwrap_or("")
-        .replace(&format!("<@{bot_user_id}>"), "")
-        .trim()
-        .to_string();
+    let raw_text = str_field(event, "text").unwrap_or("");
+    let is_addressed_to_other = is_bridge && addressed_to_another_bot(raw_text, bot_user_id, is_mention);
+    let text = raw_text.replace(&format!("<@{bot_user_id}>"), "").trim().to_string();
     Some(InboundMessage {
         key,
         channel: channel.to_string(),
@@ -280,6 +298,7 @@ pub fn route_event(event: &Value, bot_user_id: &str, bridge_channel_id: Option<&
         is_mention,
         is_bridge,
         is_dm,
+        is_addressed_to_other,
     })
 }
 
