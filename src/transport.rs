@@ -904,9 +904,10 @@ impl SocketModeClient {
         }
     }
 
-    /// Serve a single websocket connection until it closes, Slack asks
-    /// for a disconnect, or `stop` is set. Public so local fake-server
-    /// tests can drive one round-trip without the reconnect loop.
+    /// Serve one websocket until it closes, misses the read deadline,
+    /// Slack requests a disconnect, the watchdog forces a reconnect, or
+    /// `stop` is set. Public so local fake-server tests can drive one
+    /// round-trip without the reconnect loop.
     pub fn serve_ws_url(
         &self,
         url: &str,
@@ -977,8 +978,8 @@ impl SocketModeClient {
             let idle = now.saturating_duration_since(last_frame);
             if idle >= policy.read_deadline {
                 return Err(format!(
-                    "websocket liveness: no frame received within {}s read deadline",
-                    policy.read_deadline.as_secs()
+                    "websocket liveness: no frame received within {:?} read deadline",
+                    policy.read_deadline
                 ));
             }
             if now >= next_ping {
@@ -1201,5 +1202,146 @@ mod tests {
         });
         assert_eq!(md["thread_ts"], json!("9.9"));
         assert_eq!(md["blocks"], json!([{"type":"markdown","text":"| a |"}]));
+    }
+
+    fn test_policy() -> SocketPolicy {
+        SocketPolicy {
+            ping_interval: Duration::from_millis(25),
+            read_deadline: Duration::from_millis(120),
+            read_poll: Duration::from_millis(10),
+            initial_backoff: Duration::from_millis(10),
+        }
+    }
+
+    #[test]
+    fn silent_socket_reconnects_after_read_deadline() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+
+        fn read_control_opcode(stream: &mut TcpStream) -> std::io::Result<u8> {
+            let mut header = [0u8; 2];
+            stream.read_exact(&mut header)?;
+            let payload_len = usize::from(header[1] & 0x7f);
+            if payload_len > 125 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "control frame used an extended payload length",
+                ));
+            }
+            let mut mask = [0u8; 4];
+            if header[1] & 0x80 != 0 {
+                stream.read_exact(&mut mask)?;
+            }
+            let mut payload = vec![0u8; payload_len];
+            stream.read_exact(&mut payload)?;
+            Ok(header[0] & 0x0f)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent fake ws");
+        let addr = listener.local_addr().expect("silent fake ws addr");
+        let saw_ping = Arc::new(AtomicBool::new(false));
+        let server_ping = Arc::clone(&saw_ping);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let server_connections = Arc::clone(&connections);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept silent socket");
+            stream.set_read_timeout(Some(Duration::from_secs(3))).expect("old socket read timeout");
+            let mut ws = tungstenite::accept(stream).expect("silent ws handshake");
+            server_connections.fetch_add(1, Ordering::Relaxed);
+            loop {
+                match read_control_opcode(ws.get_mut()).expect("old socket control frame") {
+                    0x9 => server_ping.store(true, Ordering::Relaxed),
+                    0x8 => {
+                        ws.get_mut().write_all(&[0x88, 0]).expect("reply with close frame");
+                        break;
+                    }
+                    opcode => panic!("unexpected frame from silent client: {opcode:#x}"),
+                }
+            }
+
+            let (stream, _) = listener.accept().expect("accept reconnected socket");
+            stream.set_read_timeout(Some(Duration::from_secs(3))).expect("new socket read timeout");
+            let mut ws = tungstenite::accept(stream).expect("reconnected ws handshake");
+            server_connections.fetch_add(1, Ordering::Relaxed);
+            let event = r#"{"envelope_id":"reconnected","type":"events_api","payload":{"event":{"type":"app_mention","user":"U1","channel":"C1","channel_type":"channel","text":"<@UBOT> live","ts":"6.6"}}}"#;
+            ws.send(tungstenite::Message::Text(event.into())).expect("send reconnected event");
+            match ws.read().expect("reconnected ack") {
+                tungstenite::Message::Text(text) => assert!(text.contains("reconnected")),
+                other => panic!("expected reconnected ack, got {other:?}"),
+            }
+        });
+
+        mod http {
+            include!("../tests/support/http.rs");
+        }
+        let body = json!({"ok":true,"url":format!("ws://{addr}/")}).to_string();
+        let (base, captured) = http::fake_http::<4096>(vec![(200, String::new(), body); 2]);
+        let api = SlackApi::with_base_url("fake".to_string(), base);
+        let client = SocketModeClient::new(api, "test-app-token".to_string(), BOT.to_string(), None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let handler_stop = Arc::clone(&stop);
+        let mut handler = move |_msg: InboundMessage| {
+            handler_stop.store(true, Ordering::Relaxed);
+        };
+        client.run_with_policy(&stop, &mut handler, &mut |_| {}, test_policy());
+        server.join().expect("silent fake ws thread");
+        assert!(saw_ping.load(Ordering::Relaxed), "client pinged the silent socket");
+        assert_eq!(connections.load(Ordering::Relaxed), 2, "silent socket was replaced");
+        let captured = captured.lock().expect("captured API requests");
+        assert_eq!(captured.len(), 2, "reconnect requested a fresh URL");
+        for request in captured.iter() {
+            assert!(request.request_line.starts_with("POST /apps.connections.open"));
+            assert!(request.headers.to_lowercase().contains("authorization: bearer test-app-token"));
+            assert_eq!(request.body, "{}");
+        }
+    }
+
+    #[test]
+    fn forced_reconnect_closes_old_stream_without_close_wait() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind forced fake ws");
+        let addr = listener.local_addr().expect("forced fake ws addr");
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept forced socket");
+            stream.set_read_timeout(Some(Duration::from_secs(3))).expect("forced socket read timeout");
+            let mut ws = tungstenite::accept(stream).expect("forced ws handshake");
+            let event = r#"{"envelope_id":"before-force","type":"events_api","payload":{"event":{"type":"app_mention","user":"U1","channel":"C1","channel_type":"channel","text":"<@UBOT> live","ts":"6.6"}}}"#;
+            ws.send(tungstenite::Message::Text(event.into())).expect("send pre-force event");
+            match ws.read().expect("pre-force ack") {
+                tungstenite::Message::Text(_) => {}
+                other => panic!("expected pre-force ack, got {other:?}"),
+            }
+            match ws.read().expect("forced reconnect close frame") {
+                tungstenite::Message::Close(_) => {
+                    let _ = ws.close(None);
+                }
+                other => panic!("old stream was not closed on forced reconnect: {other:?}"),
+            }
+        });
+
+        let api = SlackApi::with_base_url("fake".to_string(), "http://127.0.0.1:1".to_string());
+        let client = SocketModeClient::new(api, "test-app-token".to_string(), BOT.to_string(), None);
+        let liveness = client.liveness();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let socket = std::thread::spawn(move || {
+            let mut handler = move |_msg: InboundMessage| {
+                let _ = seen_tx.send(());
+            };
+            client.serve_ws_url_with_policy(
+                &format!("ws://{addr}/"),
+                &stop,
+                &mut handler,
+                &mut |_| {},
+                test_policy(),
+            )
+        });
+        seen_rx.recv_timeout(Duration::from_secs(2)).expect("client active before force");
+        assert!(liveness.request_reconnect(), "first watchdog request takes effect");
+        let error = socket.join().expect("forced client thread").expect_err("watchdog ends connection");
+        assert!(error.contains("reconnect requested by daemon watchdog"), "{error}");
+        server.join().expect("forced fake ws thread");
     }
 }

@@ -152,9 +152,7 @@ fn check_socket_liveness(
     let idle = liveness.idle_at(now);
     if idle > threshold && liveness.request_reconnect() {
         eprintln!(
-            "daemon: WARNING socket liveness: no inbound frame for {}s exceeds {}s threshold; forcing reconnect",
-            idle.as_secs(),
-            threshold.as_secs()
+            "daemon: WARNING socket liveness: no inbound frame for {idle:?} exceeds {threshold:?} threshold; forcing reconnect"
         );
     }
 }
@@ -322,4 +320,24 @@ where
     }
     eprintln!("daemon: stopping");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_forces_reconnect_after_threshold() {
+        let liveness = crate::transport::SocketLiveness::new();
+        let last_io = Instant::now();
+        liveness.note_io_at(last_io);
+        check_socket_liveness(&liveness, last_io + SOCKET_WATCHDOG_THRESHOLD, SOCKET_WATCHDOG_THRESHOLD);
+        assert!(!liveness.reconnect_requested(), "the idle time must exceed the threshold");
+        check_socket_liveness(
+            &liveness,
+            last_io + SOCKET_WATCHDOG_THRESHOLD + Duration::from_millis(1),
+            SOCKET_WATCHDOG_THRESHOLD,
+        );
+        assert!(liveness.reconnect_requested(), "stale socket is forcibly reconnected");
+    }
 }
