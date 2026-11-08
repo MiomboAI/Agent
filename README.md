@@ -154,10 +154,19 @@ and other bots' messages are dropped.
 
 ## Configuration
 
-Configuration comes from the process environment only — the binary
-reads no dotenv file itself. Services inject it: systemd via
-`EnvironmentFile=`, a LaunchAgent via a shell wrapper that sources
-`.env` (see `agent.service`, `agent.plist`).
+Configuration comes from the process environment; startup also loads
+the native `.env` file without overriding existing environment values.
+Services can inject it via systemd `EnvironmentFile=` or a LaunchAgent
+shell wrapper (see `agent.service`, `agent.plist`). Setup and `config_set`
+persist to `AGENT_ENV_FILE`, or `<root>/.env` when unset.
+
+Configuration and JSON state writes use an exclusive temporary file in
+the destination directory, mode `0600`, then atomic replacement. Rewriting
+an older file also tightens its mode to `0600`. New state/runtime directories
+are private (`0700`); existing directory permissions stay unchanged.
+Symlink or non-regular destinations are rejected, and an unreadable `.env`
+is never silently replaced with partial configuration. Keep the runtime
+directory owner-only; these protections do not replace directory ownership.
 
 | Key | Meaning |
 | --- | --- |
