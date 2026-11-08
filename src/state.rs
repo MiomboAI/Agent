@@ -6,7 +6,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -127,9 +132,9 @@ impl Config {
         env_file_path(&self.root)
     }
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        fs::create_dir_all(self.state_dir())?;
-        fs::create_dir_all(self.sessions_dir())?;
-        fs::create_dir_all(self.runtime_dir().join("threads"))?;
+        create_private_dirs(&self.state_dir())?;
+        create_private_dirs(&self.sessions_dir())?;
+        create_private_dirs(&self.runtime_dir().join("threads"))?;
         Ok(())
     }
 }
@@ -309,10 +314,16 @@ pub fn env_file_path(root: &Path) -> PathBuf {
 /// else, in update order for appended keys. This is the single
 /// write path — the setup flows and the agent's `config_set` tool
 /// both go through it (the JS `persistEnv`). Values are never
-/// logged by this function.
+/// logged by this function. Creates and replaces the file with mode 0600;
+/// unreadable or non-regular existing files are left untouched.
 pub fn persist_env(path: &Path, updates: &[(String, Option<String>)]) -> std::io::Result<()> {
+    require_regular_or_missing(path)?;
     // JS: a missing file starts from zero lines (not one empty line).
-    let existing = fs::read_to_string(path).ok();
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let lines: Vec<&str> = match &existing {
         Some(text) => text.split('\n').collect(),
         None => Vec::new(),
@@ -338,18 +349,12 @@ pub fn persist_env(path: &Path, updates: &[(String, Option<String>)]) -> std::io
             }
         }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     let mut text = out.join("\n");
     while text.ends_with('\n') {
         text.pop();
     }
     text.push('\n');
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_private_atomic(path, text.as_bytes())
 }
 
 fn parse_env_key(line: &str) -> Option<&str> {
@@ -393,15 +398,67 @@ pub fn load_env_file(path: &Path) {
     }
 }
 
-/// Atomic write: temp file in the same directory, then rename.
+/// Atomic, owner-only JSON replacement, including files with older wider modes.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    write_private_atomic(path, serde_json::to_string_pretty(value)?.as_bytes())
+}
+
+fn create_private_dirs(path: &Path) -> io::Result<()> {
+    // Existing directories retain the operator's policy. Only new directories
+    // receive 0700, including missing intermediate directories.
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+fn require_regular_or_missing(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configuration/state destination must be a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    require_regular_or_missing(path)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    create_private_dirs(parent)?;
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "destination has no filename")
+    })?;
+
+    // Exclusive creation avoids both collisions and following pre-existing
+    // temporary-file symlinks. Never truncate another writer's temporary file.
+    let (temporary, mut file) = loop {
+        let mut temporary_name = std::ffi::OsString::from(".");
+        temporary_name.push(name);
+        temporary_name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temporary = parent.join(temporary_name);
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        // An unusually restrictive umask must not make the replacement unreadable
+        // to its owner. No group/other access is ever granted, even temporarily.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[cfg(test)]

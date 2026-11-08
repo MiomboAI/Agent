@@ -1,0 +1,22 @@
+name: Private state regression tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  private-state:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test with local fixtures
+        run: cargo test --locked --lib --test private_state
+      - name: Compile all test targets
+        run: cargo test --locked --all-targets --no-run
+      - name: Check documentation
+        run: cargo doc --locked --no-deps
