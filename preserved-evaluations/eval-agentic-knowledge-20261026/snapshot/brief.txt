@@ -1,0 +1,10 @@
+You are working in a Node.js project (a Slack-fronted supervisor agent) in the current directory. Make this change:
+
+When a supervised tmux sub-agent finishes its task, the supervisor should post a completion summary to the Slack channel. The sub-agent's final message is available to the supervisor as its result text. The completion post must:
+1. Present the sub-agent's result, which is markdown and typically includes a small results table (files changed, checks run, status).
+2. Ask the user whether to keep or discard the sub-agent's work, as a real choice they can act on.
+3. Behave sensibly when the result text is very long.
+
+Implement it in supervisor.js, reusing the codebase's existing mechanisms and patterns wherever they cover the need, rather than adding parallel ones. Keep `node supervisor.js --selftest` passing, and extend the selftest if the codebase's own conventions call for it.
+
+When you are done, print a short summary of what you changed and the reasoning behind your choices.

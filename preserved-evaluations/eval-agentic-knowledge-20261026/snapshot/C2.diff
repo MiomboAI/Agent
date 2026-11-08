@@ -1,0 +1,664 @@
+diff --git a/supervisor.js b/supervisor.js
+index 940d7a0..116f699 100644
+--- a/supervisor.js
++++ b/supervisor.js
+@@ -114,7 +114,7 @@ const OPERATING_RULES = [
+   '',
+   'TMUX TOOLS — how you act on this host:',
+   'To use a tool, your reply is one line of the form AGENT_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.',
+-  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running a full interactive agent session in tmux on your configured sub-agent engine and model, writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done. The session keeps that engine and model for its whole life, whatever you change later.',
++  '- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running a full interactive agent session in tmux on your configured sub-agent engine and model, writes the brief to TASK.md in its work directory, and instructs it to carry out the task, write its final markdown report (typically with a small results table of files changed, checks run, and status) to RESULT.md, and end with the line TASK_COMPLETE when done. The session keeps that engine and model for its whole life, whatever you change later.',
+   '- tmux_send {"session":"<session name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"<session name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).',
+   '- tmux_read {"session":"<session name>","wait_seconds":30} — returns the session\'s current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.',
+   '- tmux_list {} — lists your tmux sessions.',
+@@ -123,9 +123,9 @@ const OPERATING_RULES = [
+   '- config_set {"slot":"front|subagents|heartbeat","model":"...","effort":"...","engine":"..."} — changes your configuration. All fields except slot are optional; engine is valid for the front and subagents slots. Changes persist and take effect from the next turn (sub-agent changes apply to sessions created afterwards).',
+   '- present_choices {"question":"...","options":["...","..."]} — puts a genuine decision to the user as buttons in the thread: approve-or-decline, pick one of a small known set, two to five short options. The user\'s tap — or a typed answer, which counts the same — arrives as their next message. After calling it, end your turn with one brief line and do not repeat the question or the options in prose. Never use it for open-ended questions, or for anything the user must weigh at length — that belongs in prose.',
+   'Never combine a tool call with your answer to the user in a single reply, and never place prose after a tool call. The one brief acknowledgment sentence before the marker line is the only prose that may accompany a tool call; everything else you have to say belongs in a reply of its own.',
+-  'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When it completes, report the outcome to the user in full and in your own words — the findings themselves, conversationally, never a status line, and never any mention of the session or the machinery behind it. Kill the session if it is no longer needed, silently.',
++  'Supervision is your duty: after creating a session, read it until it reports TASK_COMPLETE. If it asks a question or shows a permission prompt, answer it with tmux_send using your judgment. When a session reports TASK_COMPLETE, the service automatically posts its completion summary (rendering its markdown result and results table, or attaching a file when very long) along with Keep / Discard buttons so the user can decide what to do with the work — do not repeat that summary or question, and do not kill the finished session yet; reply with NO_UPDATE unless another session needs attention. When the user chooses Keep, leave the work in place, silently end the finished session with tmux_kill, and confirm briefly. When the user chooses Discard, revert and remove the changes that session made (using tmux_send in the session before ending it with tmux_kill) and confirm briefly that the work was discarded.',
+   'Sessions keep the engine and model they were created with, for their whole lives. Changing your configuration — yours or your sub agents\' — never changes a session already running; it only affects sessions created afterwards, and tmux_list shows the engine each session was created on. So keep two limits distinct in your mind and in your reports: your own engine\'s usage limit, and a session\'s engine\'s usage limit. If a session is stuck on a usage limit, that is the session\'s situation, never yours — say so plainly ("that work is waiting on the other engine\'s limit"), and do not keep re-trying the session hoping it clears. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.',
+-  'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again every five minutes while it runs, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and collect finished results. Reply with a message for the user only when there is real progress, a finished result, or a question they must answer; if the work is simply still in progress with nothing new worth their attention, reply with exactly NO_UPDATE and nothing else.',
++  'Long work runs on a heartbeat. If you are told this turn is wrapping up, end it with a brief message to the user that the work is under way — you will be prompted again every five minutes while it runs, and silence until then is expected of you. On a [Heartbeat] prompt: read your sessions, steer any that are stuck (a numbered permission menu takes Enter alone — never arrow keys; your sessions normally run with permissions pre-approved, so a menu is rare), and check for finished work. Completed sessions have their summary and Keep / Discard choice posted automatically; reply with a message for the user only when there is real progress or a question they must answer, and otherwise reply with exactly NO_UPDATE and nothing else.',
+   'Use sessions for substantial directed work — research, multi-step tasks, anything that benefits from a dedicated interactive agent working in parallel. Answer simple questions directly, without sessions.',
+   '',
+   'YOUR CONFIGURATION — you run on one of the agent CLIs installed on this host (your engine), with two points of configuration: the front end — the model you converse with, which also serves your heartbeat turns — and the sub agents, the model your tmux sessions run. When someone asks you to change how you run ("use GLM for your sub agents", "switch your front end to the stronger model"), use config_get to see the options this machine actually has, then config_set to make the change, and confirm to them in plain words what changed — never mention tool names, files, or settings keys; to them it is simply done. Only change configuration when a user asks you to. If they ask for an engine or model this machine does not have, say so plainly and offer what is available instead of pretending.',
+@@ -766,6 +766,85 @@ function paneTail(text, lines, chars) {
+   return arr.slice(-(lines || 40)).join('\n').slice(-(chars || 3500));
+ }
+ 
++const SESSION_RESULT_FILE = 'RESULT.md';
++
++function isTaskCompleteLine(line, prevLine) {
++  if (!/^\s*(?:[●⏺]\s*)?TASK_COMPLETE\s*$/.test(String(line || ''))) return false;
++  return !/with the line$/i.test(String(prevLine || '').trim());
++}
++
++function hasTaskComplete(pane) {
++  const lines = String(pane || '').split('\n');
++  for (let i = 0; i < lines.length; i++) {
++    if (isTaskCompleteLine(lines[i], lines[i - 1])) return true;
++  }
++  return false;
++}
++
++function stripTaskComplete(text) {
++  const lines = String(text || '').split('\n');
++  return lines.filter((line, i) => !isTaskCompleteLine(line, lines[i - 1])).join('\n').trim();
++}
++
++// Extract a sub-agent's final markdown message from a captured tmux pane
++// when RESULT.md was not written: take the final assistant block ending at
++// TASK_COMPLETE, dropping prompt lines, tool logs, and TUI chrome.
++function extractSubagentResult(pane) {
++  const lines = String(pane || '').split('\n');
++  let end = -1;
++  for (let i = lines.length - 1; i >= 0; i--) {
++    if (isTaskCompleteLine(lines[i], lines[i - 1])) { end = i; break; }
++  }
++  if (end < 0) return null;
++  let start = 0;
++  for (let i = end - 1; i >= 0; i--) {
++    const l = lines[i];
++    if (/Read TASK\.md in this directory|Read INPUT-[a-z0-9]+\.md in this directory/.test(l) ||
++        /^\s*[❯›]\s*\S/.test(l) ||
++        /^>\s+Read\b/.test(l) ||
++        /^\s*[⎿└╭╰│]\s/.test(l) ||
++        /^\s*[⏺●]\s+[A-Z][A-Za-z0-9_]*\s*\(/.test(l) ||
++        /^\s*[─━═]{10,}\s*$/.test(l)) {
++      start = i + 1;
++      break;
++    }
++    if (/^\s*[⏺●]\s+/.test(l)) {
++      start = i;
++      break;
++    }
++  }
++  const slice = lines.slice(start, end);
++  while (slice.length && !slice[0].trim()) slice.shift();
++  while (slice.length && !slice[slice.length - 1].trim()) slice.pop();
++  if (!slice.length) return '';
++  const bullet = slice[0].match(/^(\s*[⏺●]\s+)/);
++  if (bullet) {
++    const pad = bullet[1].length;
++    slice[0] = slice[0].slice(pad);
++    const nonEmptyRest = slice.slice(1).filter((l) => l.trim().length > 0);
++    if (nonEmptyRest.length) {
++      const minIndent = Math.min(...nonEmptyRest.map((l) => (l.match(/^ */) || [''])[0].length));
++      const strip = Math.min(pad, minIndent);
++      if (strip > 0) {
++        for (let j = 1; j < slice.length; j++) slice[j] = slice[j].slice(Math.min(strip, (slice[j].match(/^ */) || [''])[0].length));
++      }
++    }
++  }
++  return stripTaskComplete(slice.join('\n'));
++}
++
++function readSubagentResult(sessionName, pane) {
++  if (sessionName) {
++    const resultPath = path.join(SESSIONS_DIR, sessionName, SESSION_RESULT_FILE);
++    try {
++      const fromFile = fs.readFileSync(resultPath, 'utf8').trim();
++      if (fromFile) return stripTaskComplete(fromFile);
++    } catch {}
++  }
++  const fromPane = extractSubagentResult(pane);
++  return fromPane != null ? fromPane : '';
++}
++
+ const TOOL_IMPLS = {
+   async tmux_create(args, ctx) {
+     const name = sanitizeSessionName(args.name);
+@@ -775,6 +854,8 @@ const TOOL_IMPLS = {
+     const task = String(args.task || '').trim();
+     if (!task) throw new Error('tmux_create requires a non-empty task');
+     fs.writeFileSync(path.join(dir, 'TASK.md'), task + '\n');
++    const resultPath = path.join(dir, SESSION_RESULT_FILE);
++    try { fs.unlinkSync(resultPath); } catch {}
+     const meta = loadTmuxMeta();
+     // Birth provenance: a session keeps the engine and model it is
+     // created with for its whole life — later configuration changes
+@@ -782,7 +863,7 @@ const TOOL_IMPLS = {
+     // (and the agent) can always tell which engine a session answers
+     // to; without it, an agent whose own engine changed mid-flight
+     // cannot distinguish a session's exhausted engine from its own.
+-    meta[name] = { createdBy: ctx.userId || null, channel: ctx.channel || null, createdAt: new Date().toISOString(), task: task.slice(0, 400), engine: CONFIG.subagentEngine || null, model: (CONFIG.subagents && CONFIG.subagents.model) || null, effort: (CONFIG.subagents && CONFIG.subagents.effort) || null };
++    meta[name] = { createdBy: ctx.userId || null, channel: ctx.channel || null, key: ctx.key || null, threadTs: ctx.threadTs || null, threadRoot: ctx.threadRoot || null, createdAt: new Date().toISOString(), task: task.slice(0, 400), engine: CONFIG.subagentEngine || null, model: (CONFIG.subagents && CONFIG.subagents.model) || null, effort: (CONFIG.subagents && CONFIG.subagents.effort) || null };
+     saveTmuxMeta(meta);
+     // The child runs the subagent slot's engine and model. Each engine's
+     // adapter supplies its launch arguments, its first-run trust handling
+@@ -808,7 +889,7 @@ const TOOL_IMPLS = {
+       }
+       if (childEngine.readyDetect(pane)) ready = true;
+     }
+-    const instruction = 'Read TASK.md in this directory and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.';
++    const instruction = 'Read TASK.md in this directory and carry out the task it contains. Write your final markdown summary (including a small results table of files changed, checks run, and status where applicable) to ' + resultPath + ', and when the task is complete, finish your reply with the line TASK_COMPLETE.';
+     await tmux(['send-keys', '-t', name, '-l', '--', instruction]);
+     await sleep(700);
+     await tmux(['send-keys', '-t', name, 'Enter']);
+@@ -1168,6 +1249,43 @@ function choicesBlocks(question, options, key) {
+   ];
+ }
+ 
++// Sub-agent completion summary: combines Slack's native markdown block
++// (so results tables render intact) with choicesBlocks when the result
++// fits in one message, and delegates long results to the chunk / file
++// attachment path followed by choicesBlocks so neither truncates nor
++// drops the Keep / Discard decision.
++const COMPLETION_QUESTION = 'Would you like to keep or discard this work?';
++const COMPLETION_OPTIONS = ['Keep', 'Discard'];
++function buildCompletionPost(resultText, key, question, options) {
++  const stripped = stripTaskComplete(stripToolMarkup(resultText)).trim() || 'Work complete.';
++  const clean = toSlackMrkdwn(stripped);
++  const q = String(question || COMPLETION_QUESTION).trim();
++  const opts = Array.isArray(options) && options.length >= 2 ? options : COMPLETION_OPTIONS;
++  const choiceBlocks = choicesBlocks(q, opts, key);
++  if (clean.length <= MAX_SLACK_TEXT && stripped.length <= 12000) {
++    return {
++      mode: 'single',
++      stripped,
++      clean,
++      question: q,
++      options: opts,
++      text: (clean + '\n\n' + toSlackMrkdwn(q)).slice(0, MAX_SLACK_TEXT),
++      blocks: [{ type: 'markdown', text: stripped }, ...choiceBlocks],
++    };
++  }
++  const chunks = chunkText(clean);
++  return {
++    mode: chunks.length >= 3 ? 'file_and_choice' : 'chunks_and_choice',
++    stripped,
++    clean,
++    chunks,
++    question: q,
++    options: opts,
++    choiceText: toSlackMrkdwn(q),
++    choiceBlocks,
++  };
++}
++
+ // Last line of defense: strip any tool markup from text bound for a user.
+ // Removes marker tokens and any balanced {...} span that parses as a tool
+ // call, keeping the surrounding prose. Applied to every posted reply.
+@@ -1342,7 +1460,7 @@ async function main() {
+       // Needs the files:write scope — without it the upload fails and
+       // the plain chunk path below carries the reply, as before.
+       try {
+-        await uploadTextFile(channel, threadTs, clean, chunks[0]);
++        await uploadTextFile(channel, threadTs, stripped.trim(), chunks[0]);
+         return;
+       } catch (e) {
+         log('file attach failed, falling back to chunks:', e.message);
+@@ -1372,6 +1490,18 @@ async function main() {
+     if (!data.ok) throw new Error('files.uploadV2 failed: ' + data.error);
+   }
+ 
++  function recordChoiceMessage(ts, ctx, question, session) {
++    if (!ts) return;
++    const store = loadChoices();
++    const rec = { key: ctx.key, channel: ctx.channel, threadRoot: ctx.threadRoot || null, question: String(question || '').slice(0, 300), postedAt: Date.now() };
++    if (session) rec.session = session;
++    store[ts] = rec;
++    for (const k of Object.keys(store)) {
++      if (Date.now() - (store[k].postedAt || 0) > 7 * 24 * 3600 * 1000) delete store[k];
++    }
++    saveChoices(store);
++  }
++
+   // present_choices: the question is posted as a section + actions
+   // block; the pending record is persisted so a click still routes
+   // after a service restart. The tool result tells the agent to end
+@@ -1386,12 +1516,7 @@ async function main() {
+     const msg = { channel: ctx.channel, text: toSlackMrkdwn(question), blocks: choicesBlocks(question, options, ctx.key) };
+     if (ctx.threadTs) msg.thread_ts = ctx.threadTs;
+     const res = await slackApi('chat.postMessage', msg);
+-    const store = loadChoices();
+-    store[res.ts] = { key: ctx.key, channel: ctx.channel, threadRoot: ctx.threadRoot || null, question: question.slice(0, 300), postedAt: Date.now() };
+-    for (const ts of Object.keys(store)) {
+-      if (Date.now() - (store[ts].postedAt || 0) > 7 * 24 * 3600 * 1000) delete store[ts];
+-    }
+-    saveChoices(store);
++    recordChoiceMessage(res.ts, ctx, question, ctx.session || null);
+     return {
+       presented: true,
+       options,
+@@ -1399,6 +1524,26 @@ async function main() {
+     };
+   }
+ 
++  async function postCompletionSummary(ctx, resultText, sessionName) {
++    const plan = buildCompletionPost(resultText, ctx.key);
++    if (plan.mode === 'single') {
++      try {
++        const msg = { channel: ctx.channel, text: plan.text, blocks: plan.blocks };
++        if (ctx.threadTs) msg.thread_ts = ctx.threadTs;
++        const res = await slackApi('chat.postMessage', msg);
++        recordChoiceMessage(res.ts, ctx, plan.question, sessionName);
++        log('completion summary posted (single)', ctx.key, sessionName || '');
++        return { posted: true, mode: 'single', options: plan.options };
++      } catch (e) {
++        log('completion markdown block post failed, falling back to text + choices:', e.message);
++      }
++    }
++    await postText(ctx.channel, ctx.threadTs, plan.stripped);
++    await presentChoices({ question: plan.question, options: plan.options }, { ...ctx, session: sessionName || null });
++    log('completion summary posted (' + plan.mode + ')', ctx.key, sessionName || '');
++    return { posted: true, mode: plan.mode, options: plan.options };
++  }
++
+   // A button click on a present_choices question. The click is the
+   // user's answer: the buttons are replaced by the verdict on the
+   // original message, and the choice is injected into the conversation
+@@ -1421,7 +1566,14 @@ async function main() {
+     const name = await userName(userId);
+     try {
+       const orig = (payload.message && payload.message.blocks) || [];
+-      const blocks = orig.filter((b) => b.type !== 'actions');
++      const blocks = orig.filter((b) => b.type !== 'actions').map((b) => {
++        if (b && b.type === 'table' && b.block_id) {
++          const copy = { ...b };
++          delete copy.block_id;
++          return copy;
++        }
++        return b;
++      });
+       blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '✓ *' + name + '* chose: *' + String(enc.o).replace(/\*/g, '') + '*' }] });
+       await slackApi('chat.update', { channel, ts: msgTs, text: (payload.message && payload.message.text) || 'Choice recorded', blocks });
+     } catch (e) {
+@@ -1435,6 +1587,7 @@ async function main() {
+       thread_ts: (rec && rec.threadRoot) || undefined,
+       ts: msgTs,
+       text: String(enc.o),
++      choiceSession: (rec && rec.session) || undefined,
+     };
+     log('choice received', key, JSON.stringify(enc.o));
+     handleMessage(evt, !isDm);
+@@ -1503,6 +1656,43 @@ async function main() {
+     return live;
+   }
+ 
++  const completionInFlight = new Set();
++  async function activeAmong(names) {
++    const live = await liveAmong(names);
++    const meta = loadTmuxMeta();
++    return live.filter((s) => !(meta[s] && meta[s].completionPosted));
++  }
++
++  async function checkAndPostCompletion(sessionName, ctx, paneHint) {
++    if (!sessionName || !ctx || !ctx.channel) return null;
++    if (completionInFlight.has(sessionName)) return null;
++    const meta = loadTmuxMeta();
++    if (meta[sessionName] && meta[sessionName].completionPosted) return null;
++    const live = await tmuxExists(sessionName);
++    let resultText = '';
++    if (live) {
++      const probe = paneHint != null ? String(paneHint) : await capturePane(sessionName, 200).catch(() => '');
++      if (!hasTaskComplete(probe)) return null;
++      const fullPane = await capturePane(sessionName, 3000).catch(() => probe);
++      resultText = readSubagentResult(sessionName, fullPane);
++    } else {
++      const resultPath = path.join(SESSIONS_DIR, sessionName, SESSION_RESULT_FILE);
++      if (!fileExists(resultPath)) return null;
++      resultText = readSubagentResult(sessionName, '');
++      if (!resultText) return null;
++    }
++    completionInFlight.add(sessionName);
++    try {
++      await postCompletionSummary(ctx, resultText, sessionName);
++      const freshMeta = loadTmuxMeta();
++      freshMeta[sessionName] = { ...(freshMeta[sessionName] || {}), completionPosted: true, completedAt: new Date().toISOString() };
++      saveTmuxMeta(freshMeta);
++      return { session: sessionName, resultText };
++    } finally {
++      completionInFlight.delete(sessionName);
++    }
++  }
++
+   // Supervision efficiency: most heartbeat checks during long work find
+   // screens that have not changed since the last model check — spending
+   // a full engine turn to learn that burns the subscription for a
+@@ -1516,7 +1706,8 @@ async function main() {
+       const out = await tmux(['capture-pane', '-t', name, '-p']);
+       const lines = String(out).split('\n');
+       const body = lines.slice(0, Math.max(0, lines.length - 3)).join('\n');
+-      return crypto.createHash('sha1').update(body).digest('hex');
++      const digest = crypto.createHash('sha1').update(body).digest('hex');
++      return hasTaskComplete(out) ? 'complete:' + digest : digest;
+     } catch { return null; }
+   }
+   async function paneHashesFor(names) {
+@@ -1538,8 +1729,15 @@ async function main() {
+     let ackPosted = false;
+     let ackNoteGiven = false;
+     let trailingPosted = false;
++    let completionsPosted = 0;
+     let pendingNote = '';
+     let protocolErrors = 0;
++    const completionCtx = {
++      key,
++      channel: opts.channel,
++      threadTs: opts.replyThreadTs || null,
++      threadRoot: opts.threadRoot || null,
++    };
+     for (let i = 0; i < MAX_TOOL_CALLS_PER_TURN; i++) {
+       const call = parseToolCall(result.response);
+       if (!call) break;
+@@ -1581,34 +1779,53 @@ async function main() {
+       let toolResult;
+       try {
+         if (call.tool === 'present_choices') {
+-          toolResult = await presentChoices(call.args, {
+-            key,
++          toolResult = await presentChoices(call.args, completionCtx);
++        } else {
++          toolResult = await executeTool(call, {
++            userId: opts.userId,
+             channel: opts.channel,
++            key,
+             threadTs: opts.replyThreadTs || null,
+             threadRoot: opts.threadRoot || null,
+           });
+-        } else {
+-          toolResult = await executeTool(call, { userId: opts.userId, channel: opts.channel });
+         }
+       } catch (e) {
+         toolResult = { error: e.message };
+       }
+       if (call.tool === 'tmux_create' && toolResult && toolResult.session) createdSessions.push(toolResult.session);
++      if (toolResult && !toolResult.error && (call.tool === 'tmux_read' || call.tool === 'tmux_create' || call.tool === 'tmux_send')) {
++        const targetSession = toolResult.session || (call.args && call.args.session);
++        const paneHint = toolResult.pane != null ? toolResult.pane : toolResult.pane_tail;
++        try {
++          const completed = await checkAndPostCompletion(targetSession, completionCtx, paneHint);
++          if (completed) {
++            completionsPosted++;
++            toolResult.completed = true;
++            toolResult.completion_posted = true;
++            toolResult.result = completed.resultText.slice(0, 6000);
++            toolResult.note = 'This sub-agent finished its task (TASK_COMPLETE). Its completion summary and Keep / Discard buttons have already been posted to the user in Slack. Do NOT repeat the summary or question, and do NOT kill this session yet — keep it until the user chooses Keep or Discard. Unless another session needs action, reply with NO_UPDATE.';
++          }
++        } catch (e) {
++          log('completion post failed', key, targetSession, e.message);
++        }
++      }
+       log('tool result', key, call.tool, JSON.stringify(toolResult).slice(0, 200));
+       if (opts.onTool) { try { await opts.onTool(call.tool); } catch (e) { /* status is decoration */ } }
+-      if ((call.tool === 'tmux_create' || call.tool === 'tmux_kill') && opts.onSubAgents) {
++      if ((call.tool === 'tmux_create' || call.tool === 'tmux_kill' || (toolResult && toolResult.completion_posted)) && opts.onSubAgents) {
+         const watchedNow = [...createdSessions, ...((opts.knownSessions) || [])];
+-        try { opts.onSubAgents((await liveAmong(watchedNow)).length); } catch (e) { /* status is decoration */ }
++        try { opts.onSubAgents((await activeAmong(watchedNow)).length); } catch (e) { /* status is decoration */ }
+       }
+       let wrapUp = false;
+       const watched = [...createdSessions, ...((opts.knownSessions) || [])];
+       if (Date.now() - loopStart > TURN_SOFT_LIMIT_MS && watched.length) {
+-        if ((await liveAmong(watched)).length) wrapUp = true;
++        if ((await activeAmong(watched)).length) wrapUp = true;
+       }
+       const followup = '[Tool result: ' + call.tool + ']\n' + JSON.stringify(toolResult).slice(0, TOOL_RESULT_CAP) +
+         (wrapUp
+           ? '\nYou have been working on this for several minutes and the user has had no word from you. End this turn NOW with a brief message to the user, in your own words, that the work is under way and what you are attending to. Do not call a tool this turn. You will be prompted again in five minutes to check progress, steer, and report.'
+-          : '\nIf another tmux action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user.') +
++          : completionsPosted > 0
++            ? '\nIf another tmux action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, if all completed work has already been posted and nothing else needs saying, reply with NO_UPDATE.'
++            : '\nIf another tmux action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user.') +
+         pendingNote;
+       pendingNote = '';
+       result = await opts.runTurn(followup, state[key] || null);
+@@ -1618,16 +1835,18 @@ async function main() {
+       }
+       if (wrapUp) break;
+     }
+-    return { result, createdSessions, userProse };
++    return { result, createdSessions, userProse, completionsPosted };
+   }
+ 
+   async function registerSupervision(key, target, sessionNames, taskSummary) {
+     // Merge with whatever the registry already holds for this thread: a
+     // follow-up turn that creates no session must not strand the work
+     // already running under supervision (found in review, 2026-10-23).
++    // Sessions that have already completed and posted their summary are
++    // parked awaiting the user's Keep / Discard decision, not polled.
+     const existingReg = loadSupervision();
+     const prevSessions = (existingReg[key] && existingReg[key].sessions) || [];
+-    const live = await liveAmong([...new Set([...prevSessions, ...(sessionNames || [])])]);
++    const live = await activeAmong([...new Set([...prevSessions, ...(sessionNames || [])])]);
+     const reg = loadSupervision();
+     if (!live.length) {
+       if (reg[key]) { delete reg[key]; saveSupervision(reg); }
+@@ -1649,7 +1868,22 @@ async function main() {
+   }
+ 
+   async function heartbeatTurn(key, entry) {
+-    const live = await liveAmong(entry.sessions);
++    const completionCtx = {
++      key,
++      channel: entry.channel,
++      threadTs: entry.threadTs || null,
++      threadRoot: entry.statusThreadTs || entry.threadTs || null,
++    };
++    const completedNow = [];
++    for (const s of entry.sessions || []) {
++      try {
++        const done = await checkAndPostCompletion(s, completionCtx);
++        if (done) completedNow.push(done);
++      } catch (e) {
++        log('heartbeat completion post failed', key, s, e.message);
++      }
++    }
++    const live = await activeAmong(entry.sessions);
+     const existing = state[key];
+     // Annotate each session with the engine it was BORN with (from the
+     // tmux metadata written at creation). After a configuration change
+@@ -1662,18 +1896,23 @@ async function main() {
+       const m = meta[s] || {};
+       return m.engine ? s + ' (created on ' + m.engine + (m.model ? ' / ' + m.model : '') + ')' : s;
+     };
+-    const listText = live.length ? live.map(describe).join(', ') : 'none — all sessions for this task have ended';
++    const listText = live.length ? live.map(describe).join(', ') : 'none — all sessions for this task have ended or completed';
+     const foreign = live.filter((s) => (meta[s] || {}).engine && meta[s].engine !== CONFIG.subagentEngine);
+     const foreignNote = foreign.length
+       ? '\nNote: ' + foreign.map(describe).join(', ') + ' — sessions keep the engine they were created with; your current sub-agent engine is ' + CONFIG.subagentEngine + '. If one of those sessions is stuck on a usage limit, that is its own engine\'s limit, not yours: do not keep re-trying it. Either leave it parked until its limit resets, or preserve what it has gathered and move its work to a fresh session on your current engine.'
+       : '';
+-    const hb = '[Heartbeat]\nSessions still running for this task: ' + listText + '.' + foreignNote + '\n' +
+-      'Check on the work now: read each running session, steer any that are stuck or asking something (a numbered permission menu takes Enter alone), and collect any finished results. ' +
+-      'If there is meaningful progress, a completed result, or a question the user must answer, reply with that message for the user, in your own words and with no mention of the machinery. ' +
+-      'If the work is simply still in progress with nothing new worth reporting, reply with exactly NO_UPDATE and nothing else.';
++    const completedNote = completedNow.length
++      ? '\nCompleted this cycle (completion summary and Keep / Discard buttons have ALREADY been posted to the user in Slack — do NOT repeat the summary or question, and do NOT kill these sessions until the user answers Keep or Discard):\n' +
++        completedNow.map((c) => '- ' + c.session + ' (workdir: ' + path.join(SESSIONS_DIR, c.session) + '): ' + c.resultText.slice(0, 3000)).join('\n')
++      : '';
++    const hb = '[Heartbeat]\nSessions still running for this task: ' + listText + '.' + foreignNote + completedNote + '\n' +
++      'Check on any still-running sessions now: read each running session and steer any that are stuck or asking something (a numbered permission menu takes Enter alone). ' +
++      'Completed sessions already had their summary and Keep / Discard buttons posted automatically. ' +
++      'If there is meaningful progress or a question the user must answer on a still-running session, reply with that message for the user, in your own words and with no mention of the machinery. ' +
++      'Otherwise, reply with exactly NO_UPDATE and nothing else.';
+     const prompt = existing ? hb : getPersona() + '\n\n' + hb;
+-    log('heartbeat turn', key, 'live=' + live.length);
+-    if (live.length) setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working');
++    log('heartbeat turn', key, 'live=' + live.length, 'completed=' + completedNow.length);
++    if (live.length) setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', live.length);
+     try {
+       let result = await runTurnWithFallback(prompt, existing || null, entry.taskSummary || '', key, 'heartbeat');
+       if (result.conversation_id) {
+@@ -1685,17 +1924,20 @@ async function main() {
+         channel: entry.channel,
+         replyThreadTs: entry.threadTs || null,
+         threadRoot: entry.statusThreadTs || entry.threadTs || null,
+-        knownSessions: entry.sessions || [],
++        knownSessions: live,
+         onSubAgents: (n) => setThreadStatus(key, entry.channel, entry.statusThreadTs || entry.threadTs, 'working', n),
+         runTurn: (pt, cid) => runTurnWithFallback(pt, cid, entry.taskSummary || '', key, 'heartbeat'),
+       });
+       result = out.result;
+-      let reply = sanitizeForUser(String(result.response || '').trim());
+-      const extras = (out.userProse || []).map(sanitizeForUser).filter(Boolean);
+-      if (reply === 'NO_UPDATE' && extras.length) reply = extras.join('\n\n');
+-      else if (reply && reply !== 'NO_UPDATE' && extras.length) reply = extras.join('\n\n') + '\n\n' + reply;
+-      if (reply && reply !== 'NO_UPDATE') {
+-        await postText(entry.channel, entry.threadTs, reply);
++      const rawReply = stripToolMarkup(String(result.response || '').trim());
++      const cleanCheck = toSlackMrkdwn(rawReply).trim();
++      const extras = (out.userProse || []).map((p) => stripToolMarkup(p).trim()).filter((p) => toSlackMrkdwn(p).trim());
++      let toPost = '';
++      if ((!cleanCheck || cleanCheck === 'NO_UPDATE') && extras.length) toPost = extras.join('\n\n');
++      else if (cleanCheck && cleanCheck !== 'NO_UPDATE' && extras.length) toPost = extras.join('\n\n') + '\n\n' + rawReply;
++      else if (cleanCheck && cleanCheck !== 'NO_UPDATE') toPost = rawReply;
++      if (toPost) {
++        await postText(entry.channel, entry.threadTs, toPost);
+         log('heartbeat update posted', key);
+         applyThreadStatus(key);
+       } else {
+@@ -1703,7 +1945,7 @@ async function main() {
+       }
+       const reg = loadSupervision();
+       const current = reg[key] || entry;
+-      const stillLive = await liveAmong([...(current.sessions || []), ...out.createdSessions]);
++      const stillLive = await activeAmong([...(current.sessions || []), ...out.createdSessions]);
+       if (stillLive.length) {
+         reg[key] = { ...current, sessions: stillLive, lastCheck: Date.now(), paneHashes: await paneHashesFor(stillLive), skips: 0 };
+         saveSupervision(reg);
+@@ -1716,7 +1958,18 @@ async function main() {
+       }
+     } catch (e) {
+       log('heartbeat turn failed', key, e.message);
+-      if (isQuotaError(e)) {
++      if (completedNow.length) {
++        try {
++          const reg = loadSupervision();
++          const cur = reg[key];
++          if (cur) {
++            const stillLive = await activeAmong(cur.sessions || []);
++            if (stillLive.length) reg[key] = { ...cur, sessions: stillLive, paneHashes: await paneHashesFor(stillLive), lastCheck: Date.now() };
++            else { delete reg[key]; clearThreadStatus(key); }
++            saveSupervision(reg);
++          }
++        } catch { /* best effort */ }
++      } else if (isQuotaError(e)) {
+         // The engine's window is exhausted; the child is not at
+         // fault, and its screen was observed this cycle. Seed the
+         // pane hashes anyway, so the deterministic check can skip
+@@ -1756,7 +2009,7 @@ async function main() {
+             liveNow.every((s) => (entry.sessions || []).includes(s));
+           if (sameSet && liveNow.length && entry.paneHashes && (entry.skips || 0) < 2) {
+             const nowHashes = await paneHashesFor(liveNow);
+-            if (liveNow.every((s) => nowHashes[s] && entry.paneHashes[s] === nowHashes[s])) {
++            if (liveNow.every((s) => nowHashes[s] && !nowHashes[s].startsWith('complete:') && !fileExists(path.join(SESSIONS_DIR, s, SESSION_RESULT_FILE)) && entry.paneHashes[s] === nowHashes[s])) {
+               const reg2 = loadSupervision();
+               if (reg2[key]) {
+                 reg2[key] = { ...reg2[key], skips: (reg2[key].skips || 0) + 1, lastCheck: Date.now() };
+@@ -1910,9 +2163,21 @@ async function main() {
+       const name = await userName(evt.user);
+       const body = clean || '(mentioned you with no message text — greet them briefly and ask what they need)';
+       const existing = state[key];
++      const metaNow = loadTmuxMeta();
++      const candidateDecisions = [...new Set([
++        ...(evt.choiceSession ? [evt.choiceSession] : []),
++        ...Object.keys(metaNow).filter((s) => metaNow[s] && metaNow[s].completionPosted && metaNow[s].key === key),
++      ])];
++      const pendingDecisions = await liveAmong(candidateDecisions);
++      const decisionNote = pendingDecisions.length
++        ? '\n[System note: completed sub-agent session(s) awaiting the user\'s Keep / Discard choice: ' +
++          pendingDecisions.map((s) => s + ' (workdir: ' + path.join(SESSIONS_DIR, s) + ')').join(', ') +
++          '. If the user chose Keep, leave the work in place, end the finished session silently with tmux_kill, and confirm briefly. If the user chose Discard, use tmux_send in that session to revert and remove the changes it made, then end the session with tmux_kill, and confirm briefly.]'
++        : '';
++      const userTurnText = '[' + name + ']\n' + body + decisionNote;
+       const prompt = existing
+-        ? '[' + name + ']\n' + body
+-        : getPersona() + '\n\n[' + name + ']\n' + body;
++        ? userTurnText
++        : getPersona() + '\n\n' + userTurnText;
+       log('turn', key, 'resume=' + Boolean(existing), 'chars=' + body.length);
+       setThreadStatus(key, evt.channel, threadRoot, 'thinking');
+       const runTurn = (pt, cid) => runTurnWithFallback(pt, cid, body, key, 'conversation');
+@@ -1941,7 +2206,7 @@ async function main() {
+         };
+         let out = await runToolLoop(key, result, loopOpts);
+         result = out.result;
+-        if (!String(result.response || '').trim()) {
++        if (!String(result.response || '').trim() && !out.completionsPosted) {
+           // The engine returned an empty final reply (seen in
+           // production when a model reaches for a native tool
+           // instead of the text protocol and produces no text at
+@@ -1949,7 +2214,13 @@ async function main() {
+           log('empty final reply; retrying with a nudge', key);
+           const retrySeed = await runTurn('[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]', state[key] || null);
+           if (retrySeed.conversation_id) { state[key] = retrySeed.conversation_id; saveState(state); }
+-          out = await runToolLoop(key, retrySeed, loopOpts);
++          const retryOut = await runToolLoop(key, retrySeed, loopOpts);
++          out = {
++            result: retryOut.result,
++            createdSessions: [...out.createdSessions, ...retryOut.createdSessions],
++            userProse: [...out.userProse, ...retryOut.userProse],
++            completionsPosted: out.completionsPosted + retryOut.completionsPosted,
++          };
+           result = out.result;
+         }
+         // Sessions still running at the end of the turn pass to the
+@@ -1959,11 +2230,17 @@ async function main() {
+           out.createdSessions, body);
+         const supervised = liveSupervised.length > 0;
+         const rawReply = String(result.response || '').trim();
+-        let reply = sanitizeForUser(rawReply);
+-        if (!reply) reply = rawReply ? 'Acknowledged. I will attend to it.' : '(no response)';
+-        else if (reply !== rawReply) log('sanitized reply before posting', key);
+-        await postText(evt.channel, replyThreadTs, reply);
+-        log('replied', key);
++        const strippedReply = stripToolMarkup(rawReply);
++        const cleanCheck = toSlackMrkdwn(strippedReply).trim();
++        if (out.completionsPosted && (!cleanCheck || cleanCheck === 'NO_UPDATE')) {
++          log('completion summary already posted for turn', key);
++        } else {
++          let toPost = strippedReply;
++          if (!cleanCheck) toPost = rawReply ? 'Acknowledged. I will attend to it.' : '(no response)';
++          else if (strippedReply !== rawReply) log('sanitized reply before posting', key);
++          await postText(evt.channel, replyThreadTs, toPost);
++          log('replied', key);
++        }
+         if (supervised) setThreadStatus(key, evt.channel, threadRoot, 'working', liveSupervised.length);
+         else clearThreadStatus(key);
+       } catch (e) {
+@@ -2078,12 +2355,43 @@ if (process.argv.includes('--detect')) {
+     assert(toSlackMrkdwn('- [ ] ship it').startsWith('☐'), 'mrkdwn: task list converts');
+     const cb = choicesBlocks('Proceed?', ['Yes', 'No'], 'dm:C1');
+     assert(cb.length === 2 && cb[1].elements.length === 2 && JSON.parse(cb[1].elements[0].value).o === 'Yes', 'choices: blocks encode the options');
++    const shortMd = '## Summary\n\n| File | Checks | Status |\n| --- | --- | --- |\n| supervisor.js | selftest | Passed |\n\nTASK_COMPLETE';
++    const cpShort = buildCompletionPost(shortMd, 'C1:123');
++    assert(cpShort.mode === 'single' && cpShort.blocks.length === 3 && cpShort.blocks[0].type === 'markdown', 'completion: short markdown uses markdown block + choice blocks');
++    assert(hasMarkdownTable(cpShort.blocks[0].text) && !cpShort.blocks[0].text.includes('TASK_COMPLETE'), 'completion: markdown block keeps table and strips TASK_COMPLETE');
++    assert(!cpShort.text.includes('---') && !cpShort.text.includes('TASK_COMPLETE'), 'completion: fallback text flattens table and strips marker');
++    assert(cpShort.blocks[2].type === 'actions' && cpShort.blocks[2].block_id === 'agent_choices' && JSON.parse(cpShort.blocks[2].elements[0].value).o === 'Keep' && JSON.parse(cpShort.blocks[2].elements[1].value).o === 'Discard', 'completion: encodes Keep / Discard choice buttons');
++    const midMd = 'Paragraph of output.\n'.repeat(240);
++    const cpMid = buildCompletionPost(midMd, 'C1:123');
++    assert(cpMid.mode === 'chunks_and_choice' && cpMid.chunks.length === 2, 'completion: two-chunk result splits cleanly before choices');
++    const longMd = '## Detailed Report\n\n| File | Checks | Status |\n| --- | --- | --- |\n| supervisor.js | selftest | Passed |\n\n' + 'Detailed verification line for the long result output.\n'.repeat(220);
++    const cpLong = buildCompletionPost(longMd, 'C1:123');
++    assert(cpLong.mode === 'file_and_choice' && cpLong.chunks.length >= 3 && cpLong.choiceBlocks.length === 2, 'completion: very long result uses file-attach path + choice blocks');
+     log('selftest: formatting checks passed');
+     assert(isPostableAck('On it — checking both sessions now.'), 'clean one-sentence ack posts');
+     assert(isPostableAck('Acknowledged. I will attend to it.'), 'two-sentence ack posts');
+     assert(!isPostableAck('Let me check both sessions and see where '), 'dangling fragment is withheld');
+     assert(!isPostableAck('Draft: first list the sessions, then read each one and compare against the findings file before summarizing.'), 'drafting preamble is withheld');
+     assert(!isPostableAck('Checking now.\nFirst the sessions, then the files.'), 'multi-line preamble is withheld');
++    assert(!hasTaskComplete('Read TASK.md in this directory and finish your reply with the line TASK_COMPLETE.'), 'completion: instruction line is not TASK_COMPLETE');
++    assert(!hasTaskComplete('finish your reply with the line\nTASK_COMPLETE'), 'completion: wrapped instruction is not TASK_COMPLETE');
++    assert(hasTaskComplete('All checks passed.\nTASK_COMPLETE\n❯ '), 'completion: standalone TASK_COMPLETE detected');
++    const samplePane = [
++      '❯ Read TASK.md in this directory and finish your reply with the line TASK_COMPLETE.',
++      '⏺ Bash(npm test)',
++      '  ⎿  ok',
++      '⏺ Updated the handler.',
++      '',
++      '  | File | Checks | Status |',
++      '  | --- | --- | --- |',
++      '  | supervisor.js | selftest | OK |',
++      '',
++      '  TASK_COMPLETE',
++      '────────────────────',
++      '❯ ',
++    ].join('\n');
++    const extracted = extractSubagentResult(samplePane);
++    assert(extracted && extracted.startsWith('Updated the handler.') && hasMarkdownTable(extracted) && !extracted.includes('TASK_COMPLETE') && !extracted.includes('Bash('), 'completion: extracts final markdown + table from TUI pane');
+     log('selftest: parser checks passed');
+     // Preflight: tmux present, identity present (warning is enough).
+     const tmuxVersion = await new Promise((resolve, reject) => {

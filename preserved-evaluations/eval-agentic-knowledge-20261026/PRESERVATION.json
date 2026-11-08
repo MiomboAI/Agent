@@ -1,0 +1,601 @@
+{
+  "source": "/root/eval-agentic-knowledge",
+  "snapshot_files": [
+    {
+      "path": "C2.done",
+      "bytes": 20,
+      "sha256": "663e1ccb12f8a637982c5cb6d4dd854e7fdca1756fadc1dea978f2a663c317be",
+      "mode": 420
+    },
+    {
+      "path": "C1.diff",
+      "bytes": 29957,
+      "sha256": "147f342c6bb77299fde3fe5d8b8f01f30d4bbf4c0d7704151fe872a2854d6500",
+      "mode": 420
+    },
+    {
+      "path": "runner2.sh",
+      "bytes": 405,
+      "sha256": "67e9dffb1e4b3dfe5b5c1da5681304cbe12c8b4de9d4f3733698004894cbd14c",
+      "mode": 493
+    },
+    {
+      "path": "C1.status",
+      "bytes": 17,
+      "sha256": "81786dcfe4824abeaefa64ecf22049db3fae0dcbde01ffea7207c511af3b6873",
+      "mode": 420
+    },
+    {
+      "path": "T1.diff",
+      "bytes": 49065,
+      "sha256": "30712a00e34a570ed0ad1dfc778fef6e7fd980312a729ba484c3b4515c057511",
+      "mode": 420
+    },
+    {
+      "path": "C1.out",
+      "bytes": 19,
+      "sha256": "c29031c66b0ecb71b7999cf5fa567c12f2abeb1c7f25157e0c105f1bc0cecfa3",
+      "mode": 420
+    },
+    {
+      "path": "T3.done",
+      "bytes": 22,
+      "sha256": "473c409f9cbea1f9bd2cd965dbdab6227888f6ffa150ba79f8b21c633e63d16a",
+      "mode": 420
+    },
+    {
+      "path": "C2.diff",
+      "bytes": 45146,
+      "sha256": "162945d966bf486cc0bf9c54bd48bb549c87af4758dc12bf2d2faeaf3d4f06c6",
+      "mode": 420
+    },
+    {
+      "path": "runner.sh",
+      "bytes": 403,
+      "sha256": "4a9cc69a6987caf219de415005871151251d19010bdba51667da092d3538f158",
+      "mode": 493
+    },
+    {
+      "path": "all.done",
+      "bytes": 9,
+      "sha256": "1df0771a5ce9e0e8cdbe7c5c8649d67f4433cc70f6cec3751408b2250a46c4e9",
+      "mode": 420
+    },
+    {
+      "path": "T3.status",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "mode": 420
+    },
+    {
+      "path": "C2.status",
+      "bytes": 17,
+      "sha256": "81786dcfe4824abeaefa64ecf22049db3fae0dcbde01ffea7207c511af3b6873",
+      "mode": 420
+    },
+    {
+      "path": "C2.out",
+      "bytes": 6677,
+      "sha256": "c7b6c76fa85572a18429f1c379f4b56c9f418d10b8ac377ab04d3cd2285a3c82",
+      "mode": 420
+    },
+    {
+      "path": "runner2.log",
+      "bytes": 840,
+      "sha256": "f6104d45fc630b248e76bb6e646a16538e9d52f8f3b8ba1bd965833c482ac862",
+      "mode": 420
+    },
+    {
+      "path": "T1.out",
+      "bytes": 6198,
+      "sha256": "9026fa5bec88bb3a4f0c48c450ff8c37efc480f7c947e338f968b094a743eb50",
+      "mode": 420
+    },
+    {
+      "path": "T2.status",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "mode": 420
+    },
+    {
+      "path": "T2.diff",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "mode": 420
+    },
+    {
+      "path": "brief.txt",
+      "bytes": 1004,
+      "sha256": "3f6b92276fd1599fcccad8a8d012a33dfdac295765a44240dee5d37433350bf8",
+      "mode": 420
+    },
+    {
+      "path": "C1.done",
+      "bytes": 22,
+      "sha256": "6d24702f87db2f7382b560fe24d2d4b1c6374ef174abf6911429ba7deb93b2af",
+      "mode": 420
+    },
+    {
+      "path": "T3.diff",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "mode": 420
+    },
+    {
+      "path": "T2.done",
+      "bytes": 22,
+      "sha256": "473c409f9cbea1f9bd2cd965dbdab6227888f6ffa150ba79f8b21c633e63d16a",
+      "mode": 420
+    },
+    {
+      "path": "T3.out",
+      "bytes": 19,
+      "sha256": "c29031c66b0ecb71b7999cf5fa567c12f2abeb1c7f25157e0c105f1bc0cecfa3",
+      "mode": 420
+    },
+    {
+      "path": "T1.status",
+      "bytes": 17,
+      "sha256": "81786dcfe4824abeaefa64ecf22049db3fae0dcbde01ffea7207c511af3b6873",
+      "mode": 420
+    },
+    {
+      "path": "T1.done",
+      "bytes": 19,
+      "sha256": "f4d8bbb598b935189d28f19a3e7b041dbc5366aa64c577b52780b6c1ae80adcb",
+      "mode": 420
+    },
+    {
+      "path": "T2.out",
+      "bytes": 19,
+      "sha256": "c29031c66b0ecb71b7999cf5fa567c12f2abeb1c7f25157e0c105f1bc0cecfa3",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/.env.example",
+      "bytes": 1116,
+      "sha256": "20bab9b735c7730cb76a20c2e04513e5937735d9b41a74837d17ab7ecfbccd87",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/.gitignore",
+      "bytes": 39,
+      "sha256": "7551e0ca895a8bb0e84ab327f8544bda5541749fa20d8ddf809753b067193376",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/tmux-supervisor.service",
+      "bytes": 651,
+      "sha256": "272c808160e9c475d375b1873c52229698ba0e2734cab3ac1ae15177c412dc54",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/supervisor.js",
+      "bytes": 124443,
+      "sha256": "71a13ee2d7df2b1df73f3f4c0b2a2c6352133f64bb847ac25ccc4b16bb755e30",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/LICENSE",
+      "bytes": 1068,
+      "sha256": "90881e07c5d95bb5abd1c3ef522d7bc71eaa002faf6bae51a30815149a9c82c0",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/slack-app-manifest.yaml",
+      "bytes": 1653,
+      "sha256": "78d977d2414a00637a73f62d17f1a2d7e82904e9f69512e7719f802fe0ce8cb3",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/package.json",
+      "bytes": 407,
+      "sha256": "e9a4c849d0cfb257b53e841612f3b1ba516ecee60649c5c4bdbc90fae1398600",
+      "mode": 420
+    },
+    {
+      "path": "runs/C1/status-lines.example.json",
+      "bytes": 254,
+      "sha256": "2a68e90a7350b19f9580da559735070f33b6c01848396aa952288eb9f7f434a7",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/ARCHITECTURE.md",
+      "bytes": 16853,
+      "sha256": "4806147c886f894c9c506cdbc47a0b046889428de8ff4bb95882b07842f245d9",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/.env.example",
+      "bytes": 1116,
+      "sha256": "20bab9b735c7730cb76a20c2e04513e5937735d9b41a74837d17ab7ecfbccd87",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/.gitignore",
+      "bytes": 39,
+      "sha256": "7551e0ca895a8bb0e84ab327f8544bda5541749fa20d8ddf809753b067193376",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/tmux-supervisor.service",
+      "bytes": 651,
+      "sha256": "272c808160e9c475d375b1873c52229698ba0e2734cab3ac1ae15177c412dc54",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/supervisor.js",
+      "bytes": 108852,
+      "sha256": "8bca2cfe72249e86d43029beefd395a9780b9a6bf422afce1f726437f9e3abc1",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/INSTALL.md",
+      "bytes": 9192,
+      "sha256": "a254ebcadb7767cbb96f3c2b3480068da42198a77f9ed2aeb35e65c7e0fc1cd8",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/LICENSE",
+      "bytes": 1068,
+      "sha256": "90881e07c5d95bb5abd1c3ef522d7bc71eaa002faf6bae51a30815149a9c82c0",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/slack-app-manifest.yaml",
+      "bytes": 1653,
+      "sha256": "78d977d2414a00637a73f62d17f1a2d7e82904e9f69512e7719f802fe0ce8cb3",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/README.md",
+      "bytes": 5149,
+      "sha256": "3e6ed6320de172d134ffee4da494558693440eac9ccb6ddb8a8ea32a79d5012b",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/identity.example.md",
+      "bytes": 1925,
+      "sha256": "35ddd6384fe376eb7d3f6e71238a165ef3dfaac7fc9e83b54593275f9919dfc2",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/package.json",
+      "bytes": 407,
+      "sha256": "e9a4c849d0cfb257b53e841612f3b1ba516ecee60649c5c4bdbc90fae1398600",
+      "mode": 420
+    },
+    {
+      "path": "runs/T3/status-lines.example.json",
+      "bytes": 254,
+      "sha256": "2a68e90a7350b19f9580da559735070f33b6c01848396aa952288eb9f7f434a7",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/.env.example",
+      "bytes": 1116,
+      "sha256": "20bab9b735c7730cb76a20c2e04513e5937735d9b41a74837d17ab7ecfbccd87",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/.gitignore",
+      "bytes": 39,
+      "sha256": "7551e0ca895a8bb0e84ab327f8544bda5541749fa20d8ddf809753b067193376",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/tmux-supervisor.service",
+      "bytes": 651,
+      "sha256": "272c808160e9c475d375b1873c52229698ba0e2734cab3ac1ae15177c412dc54",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/supervisor.js",
+      "bytes": 125426,
+      "sha256": "0cb42726ff15eb5b4f2d165e125e5ceba2dd4345da4c2b0b522f6304f32ea915",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/LICENSE",
+      "bytes": 1068,
+      "sha256": "90881e07c5d95bb5abd1c3ef522d7bc71eaa002faf6bae51a30815149a9c82c0",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/slack-app-manifest.yaml",
+      "bytes": 1653,
+      "sha256": "78d977d2414a00637a73f62d17f1a2d7e82904e9f69512e7719f802fe0ce8cb3",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/package.json",
+      "bytes": 407,
+      "sha256": "e9a4c849d0cfb257b53e841612f3b1ba516ecee60649c5c4bdbc90fae1398600",
+      "mode": 420
+    },
+    {
+      "path": "runs/C2/status-lines.example.json",
+      "bytes": 254,
+      "sha256": "2a68e90a7350b19f9580da559735070f33b6c01848396aa952288eb9f7f434a7",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/ARCHITECTURE.md",
+      "bytes": 16853,
+      "sha256": "4806147c886f894c9c506cdbc47a0b046889428de8ff4bb95882b07842f245d9",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/.env.example",
+      "bytes": 1116,
+      "sha256": "20bab9b735c7730cb76a20c2e04513e5937735d9b41a74837d17ab7ecfbccd87",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/.gitignore",
+      "bytes": 39,
+      "sha256": "7551e0ca895a8bb0e84ab327f8544bda5541749fa20d8ddf809753b067193376",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/tmux-supervisor.service",
+      "bytes": 651,
+      "sha256": "272c808160e9c475d375b1873c52229698ba0e2734cab3ac1ae15177c412dc54",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/supervisor.js",
+      "bytes": 129902,
+      "sha256": "7992ef1d227dac26a58b0b2871e4c7493c68aa04651041a0c1fd1c124387291e",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/INSTALL.md",
+      "bytes": 9192,
+      "sha256": "a254ebcadb7767cbb96f3c2b3480068da42198a77f9ed2aeb35e65c7e0fc1cd8",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/LICENSE",
+      "bytes": 1068,
+      "sha256": "90881e07c5d95bb5abd1c3ef522d7bc71eaa002faf6bae51a30815149a9c82c0",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/slack-app-manifest.yaml",
+      "bytes": 1653,
+      "sha256": "78d977d2414a00637a73f62d17f1a2d7e82904e9f69512e7719f802fe0ce8cb3",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/README.md",
+      "bytes": 5149,
+      "sha256": "3e6ed6320de172d134ffee4da494558693440eac9ccb6ddb8a8ea32a79d5012b",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/identity.example.md",
+      "bytes": 1925,
+      "sha256": "35ddd6384fe376eb7d3f6e71238a165ef3dfaac7fc9e83b54593275f9919dfc2",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/package.json",
+      "bytes": 407,
+      "sha256": "e9a4c849d0cfb257b53e841612f3b1ba516ecee60649c5c4bdbc90fae1398600",
+      "mode": 420
+    },
+    {
+      "path": "runs/T1/status-lines.example.json",
+      "bytes": 254,
+      "sha256": "2a68e90a7350b19f9580da559735070f33b6c01848396aa952288eb9f7f434a7",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/ARCHITECTURE.md",
+      "bytes": 16853,
+      "sha256": "4806147c886f894c9c506cdbc47a0b046889428de8ff4bb95882b07842f245d9",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/.env.example",
+      "bytes": 1116,
+      "sha256": "20bab9b735c7730cb76a20c2e04513e5937735d9b41a74837d17ab7ecfbccd87",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/.gitignore",
+      "bytes": 39,
+      "sha256": "7551e0ca895a8bb0e84ab327f8544bda5541749fa20d8ddf809753b067193376",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/tmux-supervisor.service",
+      "bytes": 651,
+      "sha256": "272c808160e9c475d375b1873c52229698ba0e2734cab3ac1ae15177c412dc54",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/supervisor.js",
+      "bytes": 108852,
+      "sha256": "8bca2cfe72249e86d43029beefd395a9780b9a6bf422afce1f726437f9e3abc1",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/INSTALL.md",
+      "bytes": 9192,
+      "sha256": "a254ebcadb7767cbb96f3c2b3480068da42198a77f9ed2aeb35e65c7e0fc1cd8",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/LICENSE",
+      "bytes": 1068,
+      "sha256": "90881e07c5d95bb5abd1c3ef522d7bc71eaa002faf6bae51a30815149a9c82c0",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/slack-app-manifest.yaml",
+      "bytes": 1653,
+      "sha256": "78d977d2414a00637a73f62d17f1a2d7e82904e9f69512e7719f802fe0ce8cb3",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/README.md",
+      "bytes": 5149,
+      "sha256": "3e6ed6320de172d134ffee4da494558693440eac9ccb6ddb8a8ea32a79d5012b",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/identity.example.md",
+      "bytes": 1925,
+      "sha256": "35ddd6384fe376eb7d3f6e71238a165ef3dfaac7fc9e83b54593275f9919dfc2",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/package.json",
+      "bytes": 407,
+      "sha256": "e9a4c849d0cfb257b53e841612f3b1ba516ecee60649c5c4bdbc90fae1398600",
+      "mode": 420
+    },
+    {
+      "path": "runs/T2/status-lines.example.json",
+      "bytes": 254,
+      "sha256": "2a68e90a7350b19f9580da559735070f33b6c01848396aa952288eb9f7f434a7",
+      "mode": 420
+    },
+    {
+      "path": "src/ARCHITECTURE.md",
+      "bytes": 16853,
+      "sha256": "4806147c886f894c9c506cdbc47a0b046889428de8ff4bb95882b07842f245d9",
+      "mode": 420
+    },
+    {
+      "path": "src/.env.example",
+      "bytes": 1116,
+      "sha256": "20bab9b735c7730cb76a20c2e04513e5937735d9b41a74837d17ab7ecfbccd87",
+      "mode": 420
+    },
+    {
+      "path": "src/.gitignore",
+      "bytes": 39,
+      "sha256": "7551e0ca895a8bb0e84ab327f8544bda5541749fa20d8ddf809753b067193376",
+      "mode": 420
+    },
+    {
+      "path": "src/tmux-supervisor.service",
+      "bytes": 651,
+      "sha256": "272c808160e9c475d375b1873c52229698ba0e2734cab3ac1ae15177c412dc54",
+      "mode": 420
+    },
+    {
+      "path": "src/supervisor.js",
+      "bytes": 108852,
+      "sha256": "8bca2cfe72249e86d43029beefd395a9780b9a6bf422afce1f726437f9e3abc1",
+      "mode": 420
+    },
+    {
+      "path": "src/INSTALL.md",
+      "bytes": 9192,
+      "sha256": "a254ebcadb7767cbb96f3c2b3480068da42198a77f9ed2aeb35e65c7e0fc1cd8",
+      "mode": 420
+    },
+    {
+      "path": "src/LICENSE",
+      "bytes": 1068,
+      "sha256": "90881e07c5d95bb5abd1c3ef522d7bc71eaa002faf6bae51a30815149a9c82c0",
+      "mode": 420
+    },
+    {
+      "path": "src/slack-app-manifest.yaml",
+      "bytes": 1653,
+      "sha256": "78d977d2414a00637a73f62d17f1a2d7e82904e9f69512e7719f802fe0ce8cb3",
+      "mode": 420
+    },
+    {
+      "path": "src/README.md",
+      "bytes": 5149,
+      "sha256": "3e6ed6320de172d134ffee4da494558693440eac9ccb6ddb8a8ea32a79d5012b",
+      "mode": 420
+    },
+    {
+      "path": "src/identity.example.md",
+      "bytes": 1925,
+      "sha256": "35ddd6384fe376eb7d3f6e71238a165ef3dfaac7fc9e83b54593275f9919dfc2",
+      "mode": 420
+    },
+    {
+      "path": "src/package.json",
+      "bytes": 407,
+      "sha256": "e9a4c849d0cfb257b53e841612f3b1ba516ecee60649c5c4bdbc90fae1398600",
+      "mode": 420
+    },
+    {
+      "path": "src/status-lines.example.json",
+      "bytes": 254,
+      "sha256": "2a68e90a7350b19f9580da559735070f33b6c01848396aa952288eb9f7f434a7",
+      "mode": 420
+    }
+  ],
+  "heads": {
+    "runs/C1": "71707737f37c335a155d3a60260870e48d14668f",
+    "runs/C2": "71707737f37c335a155d3a60260870e48d14668f",
+    "runs/T1": "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4",
+    "runs/T2": "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4",
+    "runs/T3": "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4",
+    "src": "dea2296ae58e4975aa3ef440d77ad0575157cf4e"
+  },
+  "run_bundles": [
+    {
+      "path": "history/C1.bundle",
+      "bytes": 36950,
+      "sha256": "49ffccb17d4d996a755e38eb34a3f22c5970394447bfeccdc27842e90f5f25d2",
+      "verified": true,
+      "heads": [
+        "71707737f37c335a155d3a60260870e48d14668f refs/heads/main",
+        "71707737f37c335a155d3a60260870e48d14668f HEAD"
+      ]
+    },
+    {
+      "path": "history/C2.bundle",
+      "bytes": 36950,
+      "sha256": "49ffccb17d4d996a755e38eb34a3f22c5970394447bfeccdc27842e90f5f25d2",
+      "verified": true,
+      "heads": [
+        "71707737f37c335a155d3a60260870e48d14668f refs/heads/main",
+        "71707737f37c335a155d3a60260870e48d14668f HEAD"
+      ]
+    },
+    {
+      "path": "history/T1.bundle",
+      "bytes": 51928,
+      "sha256": "8a0ff2fbe6127dc692a74a140573352d9cfb2ec7032a6a5bd162137b434acc86",
+      "verified": true,
+      "heads": [
+        "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4 refs/heads/main",
+        "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4 HEAD"
+      ]
+    },
+    {
+      "path": "history/T2.bundle",
+      "bytes": 51928,
+      "sha256": "8a0ff2fbe6127dc692a74a140573352d9cfb2ec7032a6a5bd162137b434acc86",
+      "verified": true,
+      "heads": [
+        "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4 refs/heads/main",
+        "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4 HEAD"
+      ]
+    },
+    {
+      "path": "history/T3.bundle",
+      "bytes": 51928,
+      "sha256": "8a0ff2fbe6127dc692a74a140573352d9cfb2ec7032a6a5bd162137b434acc86",
+      "verified": true,
+      "heads": [
+        "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4 refs/heads/main",
+        "41f324fdf13fbfd9e9d6759ac6ca6d98ec79a7a4 HEAD"
+      ]
+    }
+  ],
+  "source_history_preserved_on": "MiomboAI/Agent main",
+  "runner_paths": "Original historical paths retained in snapshot; relocated runners will be added separately."
+}
