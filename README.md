@@ -233,10 +233,13 @@ owner, model, effort and pool must satisfy the canonical lane/project checks.
 Validation runs before a brief is written or a worker starts. The canonical
 gate alone creates/registers/releases the worker; this service never falls
 back to its legacy direct-launch path. It verifies the owner-only sidecar
-matches the request, uses the registered socket/session id, and rechecks the
-full incarnation before each bring-up input. Failed or unknown readiness keeps
-the registered session visible and sends no task. Existing child sessions and
-their birth metadata stay unchanged.
+matches the request, persists the registered socket/session and birth pane (id, PID and start ticks),
+and rechecks incarnation, job and cwd before each read/send/close operation.
+Long follow-ups use private absolute files in the registered project cwd.
+Failed or unknown readiness blocks submission; once Enter succeeds the result
+remains submitted even if later observation fails. Closed bindings remain recorded
+so name reuse cannot fall back to legacy control. Existing legacy children retain
+their prior path; corrupt or missing gated provenance blocks actions.
 
 Supported gate adapters currently cover Claude, Codex, Kimi, Muse and Pi.
 Agy/Grok require verified canonical adapters before this launch path can use
@@ -244,7 +247,9 @@ them. Missing metadata is an actionable prerequisite, not permission to create
 fake tickets, jobs, status events or output artifacts. Historical post-launch
 sidecars remain historical; the new path does not upgrade them to tracked.
 
-The tests use local fake gates, tmux scripts and fixtures only. Deploying a new
+The tests use local fake gates, tmux scripts and fixtures only. `--selftest` also
+uses a local tmux fixture; its native tmux check is version-only and never opens
+a live server session. Deploying a new
 binary is a separate coordinated service operation; source/CI changes do not
 restart the daemon or change active child engines.
 

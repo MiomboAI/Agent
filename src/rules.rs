@@ -35,13 +35,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_rules_text_matches_the_js_original() {
-        // Dimensions of the JS OPERATING_RULES join('\n') output,
-        // verified by two independent extractions (node eval and a
-        // manual string-literal parse, identical SHA-256
-        // 966db5d991415767... at port time).
-        assert_eq!(OPERATING_RULES.len(), 7985, "byte length");
-        assert_eq!(OPERATING_RULES.chars().count(), 7927, "char length");
+    fn rules_preserve_operating_constraints_and_require_gated_delegation() {
+        // The delegation contract intentionally supersedes the old two-field
+        // JS instruction. Preserve the rest of the operating constraints.
+        for field in ["project", "cwd", "ticket", "checkpoint", "output", "job_id", "job_record"] {
+            assert!(OPERATING_RULES.contains(&format!("\"{field}\":")), "missing required {field}");
+        }
+        assert!(OPERATING_RULES.contains("Never invent identifiers"));
+        assert!(OPERATING_RULES.contains("do not launch a replacement path"));
         assert_eq!(OPERATING_RULES.lines().count(), 25, "25 joined lines");
         assert!(OPERATING_RULES.starts_with(
             "You have hands: a tmux tool layer on this host, described below."

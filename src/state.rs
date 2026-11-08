@@ -206,6 +206,10 @@ pub struct TmuxMetaEntry {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<crate::gate::GateBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
 }
 
 pub type TmuxMeta = BTreeMap<String, TmuxMetaEntry>;
@@ -421,7 +425,7 @@ fn require_regular_or_missing(path: &Path) -> io::Result<()> {
     }
 }
 
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     require_regular_or_missing(path)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     create_private_dirs(parent)?;

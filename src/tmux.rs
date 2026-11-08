@@ -7,6 +7,7 @@
 
 use std::process::Command;
 
+#[derive(Clone)]
 pub struct Tmux {
     pub prefix: String,
     /// The tmux binary (PATH name or absolute path). Test harnesses

@@ -390,6 +390,21 @@ pub struct ChildBringUp {
     pub pane_tail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeliveryState { NotSent, Uncertain, Submitted }
+
+#[derive(Debug)]
+pub struct ChildBringUpFailure {
+    pub message: String,
+    pub delivery: DeliveryState,
+}
+
+impl std::fmt::Display for ChildBringUpFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.message.fmt(formatter) }
+}
+impl std::error::Error for ChildBringUpFailure {}
+
 /// Launch the muse TUI in an existing work directory (TASK.md
 /// already written). See [`launch_child`].
 pub fn launch_muse_child(
@@ -412,7 +427,7 @@ pub fn launch_child(
     engine: &str,
 ) -> Result<ChildBringUp, String> {
     tmux.create(name, &workdir.to_string_lossy(), &child_command(argv))?;
-    drive_child(tmux, name, workdir, engine, None, None)
+    drive_child(tmux, name, workdir, engine, None, None, None)
 }
 
 /// Drive only a session already released by the canonical registration gate.
@@ -424,8 +439,10 @@ pub fn drive_registered_child(
     engine: &str,
     brief: &Path,
     confirm: &dyn Fn() -> Result<(), String>,
-) -> Result<ChildBringUp, String> {
-    drive_child(tmux, name, workdir, engine, Some(brief), Some(confirm))
+) -> Result<ChildBringUp, ChildBringUpFailure> {
+    let delivery = std::cell::Cell::new(DeliveryState::NotSent);
+    drive_child(tmux, name, workdir, engine, Some(brief), Some(confirm), Some(&delivery))
+        .map_err(|message| ChildBringUpFailure { message, delivery: delivery.get() })
 }
 
 fn drive_child(
@@ -435,6 +452,7 @@ fn drive_child(
     engine: &str,
     brief: Option<&Path>,
     confirm: Option<&dyn Fn() -> Result<(), String>>,
+    delivery: Option<&std::cell::Cell<DeliveryState>>,
 ) -> Result<ChildBringUp, String> {
     if let Some(confirm) = confirm { confirm()?; }
     let mut trust_accepted = false;
@@ -444,6 +462,7 @@ fn drive_child(
             break;
         }
         std::thread::sleep(Duration::from_secs(1));
+        if let Some(confirm) = confirm { confirm()?; }
         let pane = tmux.capture(name, 40).unwrap_or_default();
         if let Some(keys) = child_trust_keys(engine, &pane) {
             for k in keys {
@@ -461,16 +480,19 @@ fn drive_child(
         return Err(format!("session {name} is registered but its TUI is not ready; task was not sent"));
     }
     let instruction = match brief {
-        Some(path) => format!("Read the task brief at {} and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.", path.display()),
+        Some(path) => format!("Read the task brief at {:?} and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.", path),
         None => "Read TASK.md in this directory and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.".to_string(),
     };
     if let Some(confirm) = confirm { confirm()?; }
+    if let Some(delivery) = delivery { delivery.set(DeliveryState::Uncertain); }
     tmux.send_literal(name, &instruction)?;
     std::thread::sleep(Duration::from_millis(700));
     if let Some(confirm) = confirm { confirm()?; }
     tmux.send_key(name, "Enter")?;
+    if let Some(delivery) = delivery { delivery.set(DeliveryState::Submitted); }
     std::thread::sleep(Duration::from_millis(2500));
     let mut nudged = false;
+    if let Some(confirm) = confirm { confirm()?; }
     let bottom = tmux.capture(name, 14).unwrap_or_default();
     if bottom.contains(&instruction) {
         if let Some(confirm) = confirm { confirm()?; }
@@ -478,6 +500,7 @@ fn drive_child(
         nudged = true;
         std::thread::sleep(Duration::from_millis(2500));
     }
+    if let Some(confirm) = confirm { confirm()?; }
     let pane = tmux.capture(name, 80).unwrap_or_default();
     Ok(ChildBringUp {
         session: name.to_string(),

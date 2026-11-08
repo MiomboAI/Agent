@@ -19,7 +19,13 @@ with (home/'calls').open('a') as f:f.write(a.action+'\n')
 if a.action=='census':
     record=json.loads((home/'registration.json').read_text())
     if (home/'stale').exists():record['identity']['server_pid']=999
-    print(json.dumps({'complete':True,'sessions':[{'identity':record['identity'],'details_complete':True}]}));sys.exit(0)
+    pane=dict(record['target'],cwd=record['cwd'])
+    if (home/'respawn').exists():pane['start_ticks']+=1
+    if (home/'wrong-cwd').exists():pane['cwd']=str(home)
+    panes=[pane]
+    if (home/'split').exists():panes.append(dict(pane,pane_id='%99',pid=999,primary=True))
+    job='wrong-job' if (home/'wrong-job').exists() else record['job_id']
+    print(json.dumps({'complete':True,'sessions':[{'session':record['session'],'identity':record['identity'],'details_complete':True,'job':job,'panes':panes}]}));sys.exit(0)
 request=json.loads(pathlib.Path(a.request).read_text())
 if a.action=='validate':
     valid=not (home/'reject').exists()
@@ -27,31 +33,36 @@ if a.action=='validate':
     sys.exit(0)
 assert list(pathlib.Path(request['cwd']).joinpath('.agent-briefs').glob('*.md')), 'brief must exist before release'
 state=home/'fake-tmux-state';state.mkdir(exist_ok=True)
-identity={'machine':'fixture','uid':os.getuid(),'socket_path':str(home/'socket'),'boot_id':'fixture-boot','server_pid':123,'server_start_ticks':'456','session_id':'$1','session_created':'123456'}
-record=dict(request,schema='fleet-session-registration/v2',identity=identity,registration={'mode':'launch','gate_id':'fixture','recorded_at':'2026-11-07T00:00:00+00:00'},tier='tracked')
+identity={'machine':'fixture','uid':os.getuid(),'socket_path':str(home/'socket'),'boot_id':'fixture-boot','server_pid':123,'server_start_ticks':456,'session_id':'$1','session_created':123456}
+target={'pane_id':'%7','pid':456,'start_ticks':789}
+record=dict(request,schema='fleet-session-registration/v2',identity=identity,target=target,registration={'mode':'launch','gate_id':'fixture','recorded_at':'2026-11-07T00:00:00+00:00'},tier='tracked')
 if (home/'forged').exists():record['model']='wrong-model'
 registration=home/'registration.json';registration.write_text(json.dumps(record));registration.chmod(0o600)
 (state/(request['session']+'.session')).write_text('started after registration')
 (state/(request['session']+'.pane')).write_text('fake tui ready\n❯ type here')
 (state/(request['session']+'.job')).write_text(request['job_id'])
-print(json.dumps({'status':'registered-and-released','identity':identity,'registration':str(registration)}))
+if (home/'block-meta').exists():(home/'supervisor/state/tmux-sessions.json').mkdir()
+print(json.dumps({'status':'registered-and-released','identity':identity,'target':target,'registration':str(registration)}))
 "#;
 
 const FAKE_TMUX: &str = r#"#!/bin/sh
 root="$(dirname "$0")"
+printf '%s\n' "$*" >> "$root/tmux-calls"
 d="$root/fake-tmux-state"
 if [ "$1" = "-S" ]; then shift 2; fi
 target="$3"
-if [ "$target" = '$1' ]; then target=agent-demo-lane; fi
+if [ "$target" = '%7' ] || [ "$target" = '$1' ]; then target=agent-demo-lane; fi
 case "$1" in
+  -V) echo 'tmux fixture (read-only)' ;;
   has-session) [ -f "$d/$3.session" ] ;;
   new-session) echo forbidden-direct-launch >> "$root/forbidden"; exit 1 ;;
   capture-pane) cat "$d/$target.pane" ;;
   send-keys)
     test -f "$root/registration.json" || exit 1
     printf '%s\n' "$*" >> "$root/sent"
+    if [ "$4" = Enter ] && [ -f "$root/stale-after-enter" ]; then touch "$root/stale"; fi
     ;;
-  kill-session) echo forbidden-kill >> "$root/forbidden"; exit 1 ;;
+  kill-session) test "$3" = '$1' || exit 1; rm -f "$d/$target.session"; echo "$*" >> "$root/killed" ;;
   *) echo "unexpected fake tmux command" >&2; exit 1 ;;
 esac
 "#;
@@ -178,6 +189,7 @@ fn successful_gate_precedes_brief_delivery_and_preserves_existing_state() {
     assert_eq!(fs::read_to_string(f.root.join("fake-tmux-state/agent-demo-lane.job")).unwrap(), "real-job");
     let sent = fs::read_to_string(f.root.join("sent")).unwrap();
     assert!(sent.contains(".agent-briefs"));
+    assert!(sent.contains("-t %7"), "drive the birth pane, never the active pane: {sent}");
     assert!(!f.root.join("forbidden").exists(), "no direct creation or session termination");
     let meta_path = f.app.config().state_dir().join("tmux-sessions.json");
     let meta_before = fs::read(&meta_path).unwrap();
@@ -232,5 +244,119 @@ fn reused_session_name_with_different_incarnation_never_receives_the_brief() {
     assert_eq!(result["task_sent"], false, "{result}");
     assert!(result["error"].as_str().unwrap().contains("incarnation"));
     assert!(!f.root.join("sent").exists());
+    assert!(!f.root.join("forbidden").exists());
+}
+
+#[test]
+fn submitted_task_stays_submitted_if_identity_changes_after_enter() {
+    let f = Fixture::new();
+    fs::write(f.root.join("stale-after-enter"), "fixture").unwrap();
+    let result = f.create(f.args.clone());
+    assert_eq!(result["task_sent"], true, "do not invite duplicate work: {result}");
+    assert_eq!(result["delivery"], "submitted");
+    assert!(result["error"].is_string());
+}
+
+fn call_tool(f: &Fixture, tool: &str, args: Value) -> Value {
+    f.app.execute_tool(&ToolCall { tool:tool.into(),args,prose:String::new(),trailing_prose:String::new() },None,None)
+}
+
+#[test]
+fn long_followup_uses_registered_project_path_and_private_file() {
+    let f = Fixture::new();
+    assert_eq!(f.create(f.args.clone())["task_sent"], true);
+    let result=call_tool(&f,"tmux_send",json!({"session":"agent-demo-lane","text":"x".repeat(1900)}));
+    assert_eq!(result["sent"],true,"{result}");
+    let inputs:Vec<_>=fs::read_dir(f.cwd().join(".agent-briefs")).unwrap()
+        .map(|p|p.unwrap().path()).filter(|p|p.file_name().unwrap().to_string_lossy().starts_with("INPUT-")).collect();
+    assert_eq!(inputs.len(),1);
+    assert_eq!(fs::read_to_string(&inputs[0]).unwrap().trim().len(),1900);
+    assert_eq!(inputs[0].metadata().unwrap().permissions().mode() & 0o777,0o600);
+    let sent=fs::read_to_string(f.root.join("sent")).unwrap();
+    assert!(sent.contains(inputs[0].to_str().unwrap()),"absolute pointer matches file: {sent}");
+    assert!(!f.app.config().sessions_dir().join("agent-demo-lane").exists());
+}
+
+#[test]
+fn lifecycle_actions_reject_changed_incarnation_pane_job_and_cwd() {
+    let f = Fixture::new();
+    assert_eq!(f.create(f.args.clone())["task_sent"], true);
+    for marker in ["stale","respawn","wrong-job","wrong-cwd"] {
+        fs::write(f.root.join(marker),"fixture").unwrap();
+        let before=fs::read(f.root.join("tmux-calls")).unwrap();
+        for tool in ["tmux_send","tmux_read","tmux_kill"] {
+            let result=call_tool(&f,tool,json!({"session":"agent-demo-lane","text":"do not send"}));
+            assert!(result["error"].is_string(),"{marker} {tool}: {result}");
+        }
+        assert_eq!(fs::read(f.root.join("tmux-calls")).unwrap(),before,"no native action after {marker}");
+        f.app.supervise("fixture","C1",vec!["agent-demo-lane".into()],"registered work");
+        assert_eq!(fs::read(f.root.join("tmux-calls")).unwrap(),before,"supervision must not capture a replacement");
+        fs::remove_file(f.root.join(marker)).unwrap();
+    }
+}
+
+#[test]
+fn active_pane_change_does_not_redirect_input_and_close_retains_birth_binding() {
+    let f = Fixture::new();
+    assert_eq!(f.create(f.args.clone())["task_sent"], true);
+    fs::write(f.root.join("split"),"different active pane").unwrap();
+    assert_eq!(call_tool(&f,"tmux_send",json!({"session":"agent-demo-lane","text":"followup"}))["sent"],true);
+    assert!(!fs::read_to_string(f.root.join("sent")).unwrap().contains("-t %99"));
+    let result=call_tool(&f,"tmux_kill",json!({"session":"agent-demo-lane"}));
+    assert_eq!(result["killed"],true,"{result}");
+    assert!(fs::read_to_string(f.root.join("killed")).unwrap().contains("-t $1"));
+    let result=call_tool(&f,"tmux_send",json!({"session":"agent-demo-lane","text":"never reuse"}));
+    assert!(result["error"].as_str().unwrap().contains("closed"));
+}
+
+#[test]
+fn birth_metadata_failure_blocks_delivery_and_lost_binding_never_falls_back() {
+    let f = Fixture::new();
+    fs::write(f.root.join("block-meta"),"fixture").unwrap();
+    let result=f.create(f.args.clone());
+    assert!(result["error"].as_str().unwrap().contains("birth metadata"),"{result}");
+    assert!(!f.root.join("sent").exists());
+    fs::remove_dir(f.app.config().state_dir().join("tmux-sessions.json")).unwrap();
+    let result=call_tool(&f,"tmux_send",json!({"session":"agent-demo-lane","text":"never fallback"}));
+    assert!(result["error"].as_str().unwrap().contains("no legacy fallback"),"{result}");
+}
+
+#[test]
+fn existing_brief_directory_is_tightened_before_use() {
+    let f=Fixture::new();
+    let dir=f.cwd().join(".agent-briefs");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir,fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(f.create(f.args.clone())["task_sent"],true);
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777,0o700);
+}
+
+#[test]
+fn restarted_supervisor_restores_the_exact_gate_binding() {
+    let f=Fixture::new();
+    assert_eq!(f.create(f.args.clone())["task_sent"],true);
+    let mut app=App::new(f.app.config_snapshot(),MockEngine{reply:"fixture".into()},MockTransport::default()).unwrap();
+    app.gate=f.app.gate.clone();
+    app.tmux=f.app.tmux.clone();
+    let result=app.execute_tool(&ToolCall{tool:"tmux_read".into(),args:json!({"session":"agent-demo-lane"}),
+        prose:String::new(),trailing_prose:String::new()},None,None);
+    assert!(result["pane"].as_str().unwrap().contains("fake tui ready"),"{result}");
+    assert!(fs::read_to_string(f.root.join("tmux-calls")).unwrap().contains("-S"));
+    fs::write(f.app.config().state_dir().join("tmux-sessions.json"),"corrupt").unwrap();
+    let result=call_tool(&f,"tmux_send",json!({"session":"agent-demo-lane","text":"must not send"}));
+    assert!(result["error"].as_str().unwrap().contains("metadata is invalid"));
+}
+
+#[test]
+fn selftest_uses_no_native_tmux_server_actions() {
+    let f=Fixture::new();
+    let path=format!("{}:{}",f.root.display(),std::env::var("PATH").unwrap_or_default());
+    let result=std::process::Command::new(env!("CARGO_BIN_EXE_rust-supervisor-prototype"))
+        .arg("--selftest").current_dir(&f.root).env("PATH",path).env("HOME",&f.root)
+        .env("TMPDIR",&f.root).env("AGENT_ENGINE","mock").env("AGENT_ENV_FILE",f.root.join("absent.env"))
+        .output().unwrap();
+    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("SELFTEST_OK"));
+    assert_eq!(fs::read_to_string(f.root.join("tmux-calls")).unwrap(),"-V\n");
     assert!(!f.root.join("forbidden").exists());
 }

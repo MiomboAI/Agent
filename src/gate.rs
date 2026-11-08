@@ -4,7 +4,7 @@
 use crate::engine::run_engine_cli;
 use crate::state::{now_ms, write_json_atomic, Config};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -15,7 +15,8 @@ use std::time::Duration;
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchRequest {
     pub session: String,
     pub owner: String,
@@ -32,6 +33,12 @@ pub struct LaunchRequest {
     pub supervised: bool,
     pub job_id: String,
     pub job_record: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GateBinding {
+    pub request: LaunchRequest,
+    pub release: Value,
 }
 
 fn required(args: &Value, key: &str) -> Result<String, String> {
@@ -109,7 +116,7 @@ impl GateClient {
         serde_json::from_str(&stdout).map_err(|_| "canonical session gate returned invalid JSON".into())
     }
 
-    pub fn launch(&self, config: &Config, request: &LaunchRequest, brief: &str) -> Result<(PathBuf, Value), String> {
+    pub fn launch(&self, config: &Config, request: &LaunchRequest, brief: &str) -> Result<(PathBuf, GateBinding), String> {
         let sequence = REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{}-{}-{}", request.session, now_ms(), std::process::id(), sequence);
         let request_path = config.state_dir().join("launch-requests").join(format!("{id}.json"));
@@ -126,6 +133,8 @@ impl GateClient {
         }
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&brief_dir)
             .map_err(|e| format!("create task brief directory: {e}"))?;
+        fs::set_permissions(&brief_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("protect task brief directory: {e}"))?;
         let brief_path = brief_dir.join(format!("{id}.md"));
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&brief_path)
             .map_err(|e| format!("create task brief: {e}"))?;
@@ -136,6 +145,14 @@ impl GateClient {
             || !released.get("registration").and_then(Value::as_str).is_some_and(|p| Path::new(p).is_absolute() && Path::new(p).is_file()) {
             return Err("gate did not confirm incarnation registration/release; task was not sent".into());
         }
+        let binding = GateBinding { request: request.clone(), release: released };
+        self.validate_registration(&binding)?;
+        Ok((brief_path, binding))
+    }
+
+    fn validate_registration(&self, binding: &GateBinding) -> Result<(), String> {
+        let released = &binding.release;
+        let request = &binding.request;
         let registration = Path::new(released["registration"].as_str().ok_or("missing registration")?);
         let metadata = fs::symlink_metadata(registration).map_err(|e| e.to_string())?;
         if !metadata.file_type().is_file() || metadata.permissions().mode() & 0o777 != 0o600
@@ -150,27 +167,55 @@ impl GateClient {
             || identity_keys.iter().any(|key| record["identity"].get(*key).is_none_or(Value::is_null))
             || expected.as_object().ok_or("invalid request")?.iter().any(|(key, value)| record.get(key) != Some(value))
             || record.get("identity") != released.get("identity")
+            || !released["target"]["pane_id"].as_str().is_some_and(|id| id.starts_with('%') && id.len()>1 && id[1..].bytes().all(|b| b.is_ascii_digit()))
+            || !released["target"]["pid"].as_u64().is_some_and(|pid| pid>0)
+            || !released["target"]["start_ticks"].as_u64().is_some_and(|ticks| ticks>0)
+            || record.get("target") != released.get("target")
             || record["registration"]["mode"] != "launch"
             || !record["registration"]["gate_id"].as_str().is_some_and(|s| !s.is_empty())
             || record["tier"] != "tracked" {
             return Err("gate registration does not match the supervised launch request".into());
         }
-        Ok((brief_path, released))
+        Ok(())
     }
 
     /// Check the full incarnation again before driving the native TUI. Session
     /// names alone can be reused; a different server/boot/session is not ours.
-    pub fn confirm_identity(&self, release: &Value) -> Result<(), String> {
+    fn census(&self, release: &Value) -> Result<Value, String> {
         let socket = release["identity"]["socket_path"].as_str().ok_or("gate identity has no socket")?;
         let args = vec![self.script.to_string_lossy().into_owned(), "--home".into(),
             self.home.to_string_lossy().into_owned(), "--socket".into(), socket.into(), "census".into()];
         let stdout = run_engine_cli(&self.python.to_string_lossy(), &args, &self.home, Duration::from_secs(30))
             .map_err(|e| format!("gate identity census failed: {e}"))?;
         let census: Value = serde_json::from_str(&stdout).map_err(|_| "gate census returned invalid JSON")?;
-        let matching = census["sessions"].as_array().map(|sessions| sessions.iter().filter(|session|
-            session.get("identity") == release.get("identity") && session["details_complete"] == true).count()).unwrap_or(0);
+        if census["complete"] != true { return Err("gate census is incomplete".into()); }
+        Ok(census)
+    }
+
+    pub fn session_present(&self, binding: &GateBinding) -> Result<bool, String> {
+        self.validate_registration(binding)?;
+        let census = self.census(&binding.release)?;
+        let sessions = census["sessions"].as_array().ok_or("gate census has no session list")?;
+        Ok(sessions.iter().any(|session| session.get("identity") == binding.release.get("identity")))
+    }
+
+    pub fn confirm_binding(&self, binding: &GateBinding) -> Result<(), String> {
+        self.validate_registration(binding)?;
+        let release = &binding.release;
+        let census = self.census(release)?;
+        let expected_cwd = Path::new(&binding.request.cwd).canonicalize().map_err(|_| "registered cwd is unavailable")?;
+        let matching = census["sessions"].as_array().map(|sessions| sessions.iter().filter(|session| {
+            if session.get("identity") != release.get("identity") || session["details_complete"] != true
+                || session["session"] != binding.request.session || session["job"] != binding.request.job_id { return false; }
+            let panes = session["panes"].as_array();
+            panes.is_some_and(|panes| panes.iter().filter(|pane|
+                pane["pane_id"] == release["target"]["pane_id"] && pane["pid"] == release["target"]["pid"]
+                && pane["start_ticks"] == release["target"]["start_ticks"]
+                && pane["cwd"].as_str().and_then(|cwd| Path::new(cwd).canonicalize().ok()).as_ref() == Some(&expected_cwd)
+            ).count() == 1)
+        }).count()).unwrap_or(0);
         if census["complete"] != true || matching != 1 {
-            return Err("registered session incarnation changed or could not be verified; task was not sent".into());
+            return Err("registered session/pane incarnation, job or cwd changed or could not be verified; action blocked".into());
         }
         Ok(())
     }
