@@ -2,7 +2,8 @@
 //! through the single rendering boundary, heartbeat decisions per entry.
 
 use crate::detect::{detect_engines, DetectedEngine, ENGINE_NAMES};
-use crate::engine::{child_argv_from_config, launch_child, Engine, Turn, TurnSlot};
+use crate::engine::{drive_registered_child, Engine, Turn, TurnSlot};
+use crate::gate::{request_from_args, GateClient};
 use crate::heartbeat::{heartbeat_decision, Decision, HEARTBEAT_MS};
 use crate::render::{chunk_text, plan_post, strip_tool_markup, to_slack_mrkdwn, PostPlan};
 use crate::rules::OPERATING_RULES;
@@ -11,7 +12,6 @@ use crate::state::{
     slot_summary, write_json_atomic, ChoiceRecord, Choices, Config, Conversations, Supervision,
     SupervisionEntry, TmuxMeta, TmuxMetaEntry,
 };
-use crate::sidecar::{birth_task_link, write_birth_sidecar, BirthSidecar};
 use crate::tools::{
     is_postable_ack, parse_tool_call, ToolCall, ToolParse, MAX_TOOL_CALLS_PER_TURN,
     TOOL_RESULT_CAP, TURN_SOFT_LIMIT_MS,
@@ -89,8 +89,8 @@ pub struct App<E: Engine, T: Transport> {
     pub conversations: std::sync::Mutex<Conversations>,
     pub supervision: std::sync::Mutex<Supervision>,
     pub tmux: Tmux,
-    /// Test seam: redirect birth sidecars away from the real home registry.
-    pub sidecar_dir: Option<std::path::PathBuf>,
+    /// Canonical launch gate. Tests use a local fake with the same closed contract.
+    pub gate: GateClient,
     /// Presentation-only thread statuses, indexed by conversation key.
     pub thread_status: std::sync::Mutex<BTreeMap<String, ThreadStatusEntry>>,
     /// Engine-detection cache; `config_get` refreshes at most every 60s.
@@ -122,7 +122,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             conversations: std::sync::Mutex::new(conversations),
             supervision: std::sync::Mutex::new(supervision),
             tmux: Tmux::new(&prefix),
-            sidecar_dir: None,
+            gate: GateClient::from_env(),
             thread_status: std::sync::Mutex::new(BTreeMap::new()),
             detect_cache: std::sync::Mutex::new(None),
             detected_override: std::sync::Mutex::new(None),
@@ -875,90 +875,62 @@ impl<E: Engine, T: Transport> App<E, T> {
         args: &Value,
         user_id: Option<&str>,
         channel: Option<&str>,
-        message_ts: Option<&str>,
+        _message_ts: Option<&str>,
     ) -> Result<Value, String> {
         let cfg = self.config_snapshot();
-        let name = self.tmux.sanitize_session_name(&arg_string(args, "name").unwrap_or_default());
-        if self.tmux.exists(&name) {
-            return Err(format!("session already exists: {name}"));
+        let (request, brief) = request_from_args(&cfg, args)?;
+        if self.tmux.exists(&request.session) {
+            return Err(format!("session already exists: {}", request.session));
         }
-        let dir = cfg.sessions_dir().join(&name);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let task = arg_string(args, "task").unwrap_or_default().trim().to_string();
-        if task.is_empty() {
-            return Err("tmux_create requires a non-empty task".to_string());
-        }
-        std::fs::write(dir.join("TASK.md"), format!("{task}\n")).map_err(|e| e.to_string())?;
-        // Birth provenance: a session keeps the engine and model it
-        // is created with for its whole life.
+        let (brief_path, release) = self.gate.launch(&cfg, &request, &brief)?;
+        // Persist birth metadata only after the gate confirms a matching,
+        // incarnation-bound registration. Existing children are never rewritten.
         let mut meta = self.load_tmux_meta();
         meta.insert(
-            name.clone(),
+            request.session.clone(),
             TmuxMetaEntry {
                 created_by: user_id.map(str::to_string),
                 channel: channel.map(str::to_string),
                 created_at: iso_utc(now_ms()),
-                task: task.chars().take(400).collect(),
+                task: brief.chars().take(400).collect(),
                 engine: Some(cfg.sub_engine.clone()),
-                model: Some(cfg.sub_model.clone()).filter(|m| !m.is_empty()),
-                effort: Some(cfg.sub_effort.clone()).filter(|m| !m.is_empty()),
+                model: Some(request.model.clone()),
+                effort: Some(request.effort.clone()),
             },
         );
         self.save_tmux_meta(&meta);
-        // Each sub-agent adapter supplies its launch argv, trust handling,
-        // and ready signal using the configured engine and model.
-        let Some(argv) = child_argv_from_config(&cfg) else {
-            return Err(if ENGINE_NAMES.contains(&cfg.sub_engine.as_str()) {
-                format!("subagent engine not supported by this build: {}", cfg.sub_engine)
-            } else {
-                format!("unknown subagent engine: {}", cfg.sub_engine)
-            });
+        // The gate alone creates and registers the worker. This phase only
+        // waits for its native TUI and sends the persisted brief when ready.
+        let socket = release["identity"]["socket_path"].as_str().ok_or("gate identity lacks socket")?;
+        let session_id = release["identity"]["session_id"].as_str().ok_or("gate identity lacks session id")?;
+        let pinned_tmux = self.tmux.on_socket(socket);
+        let up = match drive_registered_child(
+            &pinned_tmux, session_id, std::path::Path::new(&request.cwd),
+            &cfg.sub_engine, &brief_path, &|| self.gate.confirm_identity(&release),
+        ) {
+            Ok(up) => up,
+            Err(error) => return Ok(json!({
+                "session": request.session, "workdir": request.cwd,
+                "engine": cfg.sub_engine, "model": request.model, "effort": request.effort,
+                "registration": release["registration"], "task_sent": false,
+                "tui_ready": false, "status": "registered; task was not sent", "error": error,
+            })),
         };
-        let up = launch_child(&self.tmux, &name, &dir, &argv, &cfg.sub_engine)?;
-        if !cfg.sub_pool.trim().is_empty() {
-            if let Some(task_link) = birth_task_link(channel, message_ts, &task) {
-                let sidecar = BirthSidecar {
-                    session: name.clone(),
-                    task: task_link,
-                    checkpoint: dir.join("TASK.md").to_string_lossy().into_owned(),
-                    harness: cfg.sub_engine.clone(),
-                    model: cfg.sub_model.clone(),
-                    pool: cfg.sub_pool.clone(),
-                    effort: cfg.sub_effort.clone(),
-                };
-                self.birth_sidecar_dir()
-                    .and_then(|dir| write_birth_sidecar(&dir, &sidecar))
-                    .map_err(|e| {
-                        format!(
-                            "session {} was created but is unregistered (observed-only): sidecar write failed: {e}",
-                            up.session
-                        )
-                    })?;
-            }
-        }
         Ok(json!({
-            "session": up.session,
+            "session": request.session,
             "workdir": up.workdir.to_string_lossy(),
-            "engine": cfg.sub_engine.clone(),
-            "model": Some(cfg.sub_model.clone()).filter(|m| !m.is_empty()),
+            "engine": cfg.sub_engine,
+            "model": request.model,
+            "effort": request.effort,
+            "registration": release["registration"],
+            "identity": release["identity"],
             "trust_prompt_accepted": up.trust_prompt_accepted,
             "tui_ready": up.tui_ready,
             "enter_nudged": up.enter_nudged,
+            "task_sent": true,
             "status": "task sent to the session",
             "pane_tail": up.pane_tail,
         }))
-    }
-
-    fn birth_sidecar_dir(&self) -> Result<std::path::PathBuf, String> {
-        if let Some(dir) = &self.sidecar_dir {
-            return Ok(dir.clone());
-        }
-        let home = std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .ok_or_else(|| "HOME is not set".to_string())?;
-        Ok(std::path::PathBuf::from(home)
-            .join(".tmux-registry")
-            .join("sidecars"))
     }
 
     fn tool_tmux_send(&self, args: &Value) -> Result<Value, String> {

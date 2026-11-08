@@ -1,4 +1,4 @@
-name: Private state regression tests
+name: Supervisor regression tests
 
 on:
   pull_request:
@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compile and test with local fixtures
-        run: cargo test --locked --lib --test private_state
+        run: cargo test --locked
       - name: Compile all test targets
         run: cargo test --locked --all-targets --no-run
       - name: Check documentation

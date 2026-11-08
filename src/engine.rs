@@ -412,6 +412,31 @@ pub fn launch_child(
     engine: &str,
 ) -> Result<ChildBringUp, String> {
     tmux.create(name, &workdir.to_string_lossy(), &child_command(argv))?;
+    drive_child(tmux, name, workdir, engine, None, None)
+}
+
+/// Drive only a session already released by the canonical registration gate.
+/// This path never creates a tmux session and sends nothing before TUI readiness.
+pub fn drive_registered_child(
+    tmux: &Tmux,
+    name: &str,
+    workdir: &Path,
+    engine: &str,
+    brief: &Path,
+    confirm: &dyn Fn() -> Result<(), String>,
+) -> Result<ChildBringUp, String> {
+    drive_child(tmux, name, workdir, engine, Some(brief), Some(confirm))
+}
+
+fn drive_child(
+    tmux: &Tmux,
+    name: &str,
+    workdir: &Path,
+    engine: &str,
+    brief: Option<&Path>,
+    confirm: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<ChildBringUp, String> {
+    if let Some(confirm) = confirm { confirm()?; }
     let mut trust_accepted = false;
     let mut ready = false;
     for _ in 0..25 {
@@ -422,6 +447,7 @@ pub fn launch_child(
         let pane = tmux.capture(name, 40).unwrap_or_default();
         if let Some(keys) = child_trust_keys(engine, &pane) {
             for k in keys {
+                if let Some(confirm) = confirm { confirm()?; }
                 tmux.send_key(name, k)?;
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -431,14 +457,23 @@ pub fn launch_child(
         }
         ready = child_ready(engine, &pane);
     }
-    let instruction = "Read TASK.md in this directory and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.";
-    tmux.send_literal(name, instruction)?;
+    if brief.is_some() && !ready {
+        return Err(format!("session {name} is registered but its TUI is not ready; task was not sent"));
+    }
+    let instruction = match brief {
+        Some(path) => format!("Read the task brief at {} and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.", path.display()),
+        None => "Read TASK.md in this directory and carry out the task it contains. When the task is complete, finish your reply with the line TASK_COMPLETE.".to_string(),
+    };
+    if let Some(confirm) = confirm { confirm()?; }
+    tmux.send_literal(name, &instruction)?;
     std::thread::sleep(Duration::from_millis(700));
+    if let Some(confirm) = confirm { confirm()?; }
     tmux.send_key(name, "Enter")?;
     std::thread::sleep(Duration::from_millis(2500));
     let mut nudged = false;
     let bottom = tmux.capture(name, 14).unwrap_or_default();
-    if bottom.contains("Read TASK.md in this directory") {
+    if bottom.contains(&instruction) {
+        if let Some(confirm) = confirm { confirm()?; }
         tmux.send_key(name, "Enter")?;
         nudged = true;
         std::thread::sleep(Duration::from_millis(2500));
