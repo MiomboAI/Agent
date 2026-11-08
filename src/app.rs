@@ -24,7 +24,7 @@ use crate::status::{
 use crate::tmux::{pane_screen_hash, Tmux};
 use crate::tools::choices_blocks;
 use crate::transport::{parse_block_action, InboundMessage, Outgoing, Transport};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Appended verbatim to turns for non-mention bridge messages.
 pub const BRIDGE_NOTE: &str = "[System note: this message arrived in #bridge and was not addressed to you. Reply only if it addresses you by name or role, or you have something genuinely worth adding as your character. Otherwise reply with exactly: SILENCE. Never post filler, acknowledgements, or greetings here.]";
@@ -273,23 +273,34 @@ impl<E: Engine, T: Transport> App<E, T> {
                 });
             }
         }
-        // A persisted gate request is authoritative launcher provenance. If its
-        // birth record is lost, never reinterpret that worker as a legacy one.
-        let requests = self.config().state_dir().join("launch-requests");
-        if requests.exists() {
-            for path in std::fs::read_dir(requests).map_err(|e| e.to_string())? {
-                let path = path.map_err(|e| e.to_string())?.path();
-                if !path.file_name().is_some_and(|file| file.to_string_lossy().starts_with(&format!("{name}-"))) { continue; }
-                let request: Value = serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
-                    .map_err(|_| "launch request provenance is invalid; no legacy fallback")?;
-                if request["session"] == name {
-                    return Err("gated session birth metadata is unavailable; no legacy fallback".into());
-                }
-            }
+        if self.gated_session_names()?.contains(name) {
+            return Err("gated session birth metadata is unavailable; no legacy fallback".into());
         }
         if !self.tmux.exists(name) { return Err(format!("no such session: {name}")); }
         Ok(SessionTarget { tmux: self.tmux.clone(), pane: name.into(), session: name.into(),
             cwd: self.config().sessions_dir().join(name), gated: false })
+    }
+
+    /// Persisted requests retain launcher provenance even when birth metadata is lost.
+    /// An unreadable inventory is unknown, never evidence for legacy fallback or exit.
+    fn gated_session_names(&self) -> Result<BTreeSet<String>, String> {
+        let requests = self.config().state_dir().join("launch-requests");
+        let entries = match std::fs::read_dir(requests) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(error) => return Err(format!("launch request provenance is unreadable: {error}")),
+        };
+        let mut names = BTreeSet::new();
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let text = std::fs::read_to_string(path).map_err(|e| format!("launch request provenance is unreadable: {e}"))?;
+            let request: Value = serde_json::from_str(&text)
+                .map_err(|_| "launch request provenance is invalid; no legacy fallback")?;
+            let name = request["session"].as_str().filter(|name| !name.is_empty())
+                .ok_or("launch request provenance lacks session; no legacy fallback")?;
+            names.insert(name.to_string());
+        }
+        Ok(names)
     }
 
     /// Use the detection override when set, otherwise a 60s host cache.
@@ -320,10 +331,14 @@ impl<E: Engine, T: Transport> App<E, T> {
     /// unverified/reused name as successful termination or drive its replacement.
     fn live_among(&self, names: &[String]) -> Vec<String> {
         let meta = match self.checked_tmux_meta() { Ok(meta) => meta, Err(_) => return names.to_vec() };
+        let provenance = self.gated_session_names();
         names.iter().filter(|name| match meta.get(*name) {
             Some(entry) if entry.closed == Some(true) => false,
             Some(entry) if entry.gate.is_some() => entry.gate.as_ref().map(|binding| self.gate.session_present(binding).unwrap_or(true)).unwrap_or(true),
-            _ => self.tmux.exists(name),
+            _ => match &provenance {
+                Ok(names) if !names.contains(*name) => self.tmux.exists(name),
+                _ => true, // Missing binding or incomplete provenance: retain supervision.
+            },
         }).cloned().collect()
     }
 
@@ -1088,11 +1103,15 @@ impl<E: Engine, T: Transport> App<E, T> {
             Err(error) => return json!({"sessions":[],"complete":false,"error":error}),
         };
         let prefix = format!("{}-", self.config().session_prefix);
+        let provenance = match self.gated_session_names() {
+            Ok(names) => names,
+            Err(error) => return json!({"sessions":[],"complete":false,"error":error}),
+        };
         let listed = self.tmux.list_sessions();
-        let complete = listed.is_ok();
+        let mut complete = listed.is_ok();
         let mut rows = BTreeMap::new();
         for (name,created,windows) in listed.unwrap_or_default() {
-            if name.starts_with(&prefix) && !meta.get(&name).is_some_and(|entry| entry.gate.is_some()) {
+            if name.starts_with(&prefix) && !provenance.contains(&name) && !meta.get(&name).is_some_and(|entry| entry.gate.is_some()) {
                 let m=meta.get(&name);
                 rows.insert(name.clone(),json!({"name":name,"created":created,"windows":windows,
                     "task":m.map(|m|m.task.clone()).filter(|t|!t.is_empty()),
@@ -1103,9 +1122,16 @@ impl<E: Engine, T: Transport> App<E, T> {
         for (name,entry) in &meta {
             if entry.gate.is_none() { continue; }
             let verified = self.session_target(name);
+            if entry.closed != Some(true) && verified.is_err() { complete = false; }
             rows.insert(name.clone(),json!({"name":name,"created":entry.created_at,"task":entry.task,
                 "createdBy":entry.created_by,"engine":entry.engine,"model":entry.model,"effort":entry.effort,
                 "closed":entry.closed==Some(true),"identity_verified":verified.is_ok(),"error":verified.err()}));
+        }
+        for name in provenance {
+            if meta.get(&name).is_some_and(|entry| entry.gate.is_some()) { continue; }
+            complete = false;
+            rows.insert(name.clone(), json!({"name":name,"identity_verified":false,
+                "status":"unknown","error":"gated session birth metadata is unavailable; no legacy fallback"}));
         }
         json!({"sessions":rows.into_values().collect::<Vec<_>>(),"complete":complete})
     }

@@ -239,7 +239,8 @@ Long follow-ups use private absolute files in the registered project cwd.
 Failed or unknown readiness blocks submission; once Enter succeeds the result
 remains submitted even if later observation fails. Closed bindings remain recorded
 so name reuse cannot fall back to legacy control. Existing legacy children retain
-their prior path; corrupt or missing gated provenance blocks actions.
+their prior path; corrupt or missing gated provenance blocks actions. Missing
+birth bindings retain supervision as unknown and make session listings incomplete.
 
 Supported gate adapters currently cover Claude, Codex, Kimi, Muse and Pi.
 Agy/Grok require verified canonical adapters before this launch path can use
@@ -248,8 +249,9 @@ fake tickets, jobs, status events or output artifacts. Historical post-launch
 sidecars remain historical; the new path does not upgrade them to tracked.
 
 The tests use local fake gates, tmux scripts and fixtures only. `--selftest` also
-uses a local tmux fixture; its native tmux check is version-only and never opens
-a live server session. Deploying a new
+uses local tmux and provider fixtures with synthetic engine discovery; its native
+tmux check is version-only and never opens a live server session. It does not
+load native configuration, verify credentials or make a real provider turn. Deploying a new
 binary is a separate coordinated service operation; source/CI changes do not
 restart the daemon or change active child engines.
 
@@ -271,3 +273,7 @@ are admitted by probing, then self-test — never by reading alone.
 ## License
 
 MIT, Copyright (c) 2026 Miombo Inc. See `LICENSE`.
+
+CI tests and builds the exact pull-request head, then publishes only the release
+binary and `build-proof.json` (source commit, run, target and SHA-256). Downloaded
+artifacts are candidates for a coordinated handoff; CI does not deploy them.

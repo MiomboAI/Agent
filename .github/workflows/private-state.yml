@@ -14,9 +14,37 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Compile and test with local fixtures
         run: cargo test --locked
       - name: Compile all test targets
         run: cargo test --locked --all-targets --no-run
       - name: Check documentation
         run: cargo doc --locked --no-deps
+      - name: Build reviewed-head release candidate
+        run: |
+          cargo build --locked --release
+          mkdir release-artifact
+          cp target/release/rust-supervisor-prototype release-artifact/
+          python3 - <<'PYPROOF'
+          import hashlib, json, os, pathlib, subprocess
+          binary = pathlib.Path("release-artifact/rust-supervisor-prototype")
+          proof = {
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "target": subprocess.check_output(["rustc", "-vV"], text=True),
+              "binary": binary.name,
+              "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+              "deployment": "staged-only; no native credentials or state included",
+          }
+          pathlib.Path("release-artifact/build-proof.json").write_text(json.dumps(proof, indent=2) + "\n")
+          PYPROOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-release-${{ github.event.pull_request.head.sha || github.sha }}
+          path: release-artifact/
+          if-no-files-found: error
+          retention-days: 30

@@ -55,6 +55,7 @@ if [ "$target" = '%7' ] || [ "$target" = '$1' ]; then target=agent-demo-lane; fi
 case "$1" in
   -V) echo 'tmux fixture (read-only)' ;;
   has-session) [ -f "$d/$3.session" ] ;;
+  list-sessions) exit 0 ;;
   new-session) echo forbidden-direct-launch >> "$root/forbidden"; exit 1 ;;
   capture-pane) cat "$d/$target.pane" ;;
   send-keys)
@@ -348,15 +349,52 @@ fn restarted_supervisor_restores_the_exact_gate_binding() {
 }
 
 #[test]
-fn selftest_uses_no_native_tmux_server_actions() {
+fn missing_birth_binding_retains_supervision_and_marks_listing_incomplete() {
+    let f=Fixture::new();
+    assert_eq!(f.create(f.args.clone())["task_sent"],true);
+    f.app.supervise("task:bound","C1",vec!["agent-demo-lane".into()],"fixture");
+    fs::remove_file(f.app.config().state_dir().join("tmux-sessions.json")).unwrap();
+    // Default-server lookup is negative while the registered nondefault worker
+    // remains in the gate's census. Missing metadata must not declare it ended.
+    fs::remove_file(f.root.join("fake-tmux-state/agent-demo-lane.session")).unwrap();
+    let before=fs::read(f.root.join("tmux-calls")).unwrap();
+    f.app.heartbeat_tick(1);
+    assert!(f.app.supervision().contains_key("task:bound"));
+    assert_eq!(fs::read(f.root.join("tmux-calls")).unwrap(),before,
+        "unknown gated work must not fall back to default-server observation");
+    let result=call_tool(&f,"tmux_list",json!({}));
+    assert_eq!(result["complete"],false,"{result}");
+    assert_eq!(result["sessions"][0]["name"],"agent-demo-lane");
+    assert_eq!(result["sessions"][0]["status"],"unknown");
+    assert_eq!(result["sessions"][0]["identity_verified"],false);
+    let request_dir=f.app.config().state_dir().join("launch-requests");
+    let request=fs::read_dir(request_dir).unwrap().next().unwrap().unwrap().path();
+    fs::write(request,"invalid").unwrap();
+    f.app.heartbeat_tick(2);
+    assert!(f.app.supervision().contains_key("task:bound"));
+    assert_eq!(call_tool(&f,"tmux_list",json!({}))["complete"],false);
+}
+
+#[test]
+fn selftest_is_offline_and_does_not_read_or_rewrite_native_config() {
     let f=Fixture::new();
     let path=format!("{}:{}",f.root.display(),std::env::var("PATH").unwrap_or_default());
-    let result=std::process::Command::new(env!("CARGO_BIN_EXE_rust-supervisor-prototype"))
-        .arg("--selftest").current_dir(&f.root).env("PATH",path).env("HOME",&f.root)
-        .env("TMPDIR",&f.root).env("AGENT_ENGINE","mock").env("AGENT_ENV_FILE",f.root.join("absent.env"))
-        .output().unwrap();
-    assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    let native_config=f.root.join("native.env");
+    fs::write(&native_config,"sentinel: selftest must not load or persist this file\n").unwrap();
+    let provider=f.root.join("forbidden-provider");
+    fs::write(&provider,"#!/bin/sh\nprintf '%s\n' unexpected-provider-call >> \"$(dirname \"$0\")/provider-calls\"\nexit 99\n").unwrap();
+    fs::set_permissions(&provider,fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command=std::process::Command::new(env!("CARGO_BIN_EXE_rust-supervisor-prototype"));
+    command.arg("--selftest").current_dir(&f.root).env("PATH",path).env("HOME",&f.root)
+        .env("TMPDIR",&f.root).env("AGENT_ENGINE","muse").env("AGENT_ENV_FILE",&native_config);
+    for engine in ["MUSE","CODEX","CLAUDE","KIMI","PI","AGY","GROK"] {
+        command.env(format!("{engine}_BIN"),&provider);
+    }
+    let result=command.output().unwrap();
+    assert!(result.status.success(),"{}\n{}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
     assert!(String::from_utf8_lossy(&result.stdout).contains("SELFTEST_OK"));
     assert_eq!(fs::read_to_string(f.root.join("tmux-calls")).unwrap(),"-V\n");
     assert!(!f.root.join("forbidden").exists());
+    assert!(!f.root.join("provider-calls").exists());
+    assert_eq!(fs::read_to_string(native_config).unwrap(),"sentinel: selftest must not load or persist this file\n");
 }
