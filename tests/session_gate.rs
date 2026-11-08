@@ -39,7 +39,7 @@ record=dict(request,schema='fleet-session-registration/v2',identity=identity,tar
 if (home/'forged').exists():record['model']='wrong-model'
 registration=home/'registration.json';registration.write_text(json.dumps(record));registration.chmod(0o600)
 (state/(request['session']+'.session')).write_text('started after registration')
-(state/(request['session']+'.pane')).write_text('fake tui ready\n❯ type here')
+(state/(request['session']+'.pane')).write_text('fake tui ready\n'+('? for shortcuts' if request['harness']=='agy' else '❯ type here'))
 (state/(request['session']+'.job')).write_text(request['job_id'])
 if (home/'block-meta').exists():(home/'supervisor/state/tmux-sessions.json').mkdir()
 print(json.dumps({'status':'registered-and-released','identity':identity,'target':target,'registration':str(registration)}))
@@ -158,12 +158,61 @@ fn missing_metadata_and_command_injection_never_reach_the_gate() {
 #[test]
 fn unsupported_engine_and_missing_pool_cannot_fall_back() {
     let f = Fixture::new();
-    f.app.config().sub_engine = "grok".into();
+    f.app.config().sub_engine = "unknown-engine".into();
     assert!(f.create(f.args.clone())["error"].as_str().unwrap().contains("no verified"));
     f.app.config().sub_engine = "muse".into();
     f.app.config().sub_pool.clear();
     assert!(f.create(f.args.clone())["error"].as_str().unwrap().contains("pool"));
     assert!(!f.root.join("calls").exists());
+}
+
+#[test]
+fn grok_and_agy_mapping_preserves_configured_birth_fields_and_requires_a_pool() {
+    for (engine, harness) in [("grok", "grok-build"), ("agy", "agy")] {
+        let f = Fixture::new();
+        let mut config = f.app.config_snapshot();
+        config.sub_engine = engine.into();
+        config.sub_model = "fixture-model".into();
+        config.sub_effort = "fixture-effort".into();
+        config.sub_pool = "fixture-pool".into();
+        let (request, _) = request_from_args(&config, &f.args).unwrap();
+        assert_eq!(request.harness, harness);
+        assert_eq!(request.model, config.sub_model);
+        assert_eq!(request.effort, config.sub_effort);
+        assert_eq!(request.pool, config.sub_pool);
+        config.sub_pool.clear();
+        assert!(request_from_args(&config, &f.args).unwrap_err().contains("pool"));
+        assert!(!f.root.join("calls").exists(), "mapping does not run a gate or provider");
+    }
+}
+
+#[test]
+fn grok_and_agy_delivery_still_requires_gate_release_and_registered_tui() {
+    for (engine, harness) in [("grok", "grok-build"), ("agy", "agy")] {
+        let f = Fixture::new();
+        {
+            let mut config = f.app.config();
+            config.sub_engine = engine.into();
+            // These values exist only in the synthetic gate; no native billing
+            // pool, model capability or availability is inferred from this test.
+            config.sub_model = "fixture-model".into();
+            config.sub_effort = "fixture-effort".into();
+            config.sub_pool = "fixture-pool".into();
+        }
+        fs::write(f.root.join("reject"), "fixture provider/role rejection").unwrap();
+        assert!(f.create(f.args.clone())["error"].as_str().unwrap().contains("rejected"));
+        assert!(!f.root.join("fake-tmux-state").exists());
+        assert!(!f.root.join("sent").exists());
+        fs::remove_file(f.root.join("reject")).unwrap();
+        let result = f.create(f.args.clone());
+        assert_eq!(result["task_sent"], true, "{engine}: {result}");
+        assert_eq!(result["tui_ready"], true, "{engine}: {result}");
+        let registration: Value = serde_json::from_str(&fs::read_to_string(f.root.join("registration.json")).unwrap()).unwrap();
+        assert_eq!(registration["harness"], harness);
+        assert_eq!(registration["pool"], "fixture-pool");
+        assert!(fs::read_to_string(f.root.join("sent")).unwrap().contains("-t %7"));
+        assert!(!f.root.join("forbidden").exists(), "no direct session creation");
+    }
 }
 
 #[test]

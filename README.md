@@ -242,9 +242,14 @@ so name reuse cannot fall back to legacy control. Existing legacy children retai
 their prior path; corrupt or missing gated provenance blocks actions. Missing
 birth bindings retain supervision as unknown and make session listings incomplete.
 
-Supported gate adapters currently cover Claude, Codex, Kimi, Muse and Pi.
-Agy/Grok require verified canonical adapters before this launch path can use
-them. Missing metadata is an actionable prerequisite, not permission to create
+The closed request map covers Claude, Codex, Kimi, Muse, Pi, Grok and AGY.
+Grok maps to `grok-build`; AGY maps to `agy`. Those two adapters require canonical
+Fleet Harness tools 1.2.2 and matching native versions. Their real billing pools
+must be explicitly bound and verified by the coordinator; authentication alone
+is insufficient. An unbound pool or a gate/provider rejection still blocks launch.
+The canonical gate owns native argv and AGY's child-only SSH environment cleanup;
+the supervisor does not change its environment or call a direct-launch fallback.
+Missing metadata is an actionable prerequisite, not permission to create
 fake tickets, jobs, status events or output artifacts. Historical post-launch
 sidecars remain historical; the new path does not upgrade them to tracked.
 
