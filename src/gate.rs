@@ -65,6 +65,8 @@ pub fn request_from_args(config: &Config, args: &Value) -> Result<(LaunchRequest
         "codex" => "codex",
         "kimi" => "kimi",
         "pi" => "pi",
+        "grok" => "grok-build",
+        "agy" => "agy",
         _ => return Err("configured sub-agent engine has no verified canonical gate adapter".into()),
     };
     for (key, value) in [("model", &config.sub_model), ("effort", &config.sub_effort), ("pool", &config.sub_pool)] {
