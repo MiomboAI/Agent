@@ -40,10 +40,13 @@ fn selftest() -> Result<(), String> {
     // 2. Full mock loop: user message in, table reply out, state saved.
     let dir = std::env::temp_dir().join(format!("rs-proto-selftest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    // This single-purpose process must never read or rewrite the operator's native config.
+    std::env::set_var("AGENT_ENV_FILE", dir.join("fixture.env"));
+    std::env::set_var("AGENT_ENGINE", "mock");
     let cfg = Config::from_env(dir.clone());
     let engine = MockEngine { reply: table_reply.to_string() };
     let transport = MockTransport::default();
-    let app = App::new(cfg, engine, transport.clone())?;
+    let app = selftest_app(cfg, engine, transport.clone())?;
     app.handle_user_message("dm:TEST", "C0TEST", None, "show me a table")?;
     let posted = transport.posted();
     check(
@@ -58,18 +61,10 @@ fn selftest() -> Result<(), String> {
             .contains("dm:TEST"),
     )?;
 
-    // Skip the tmux smoke test when the binary or socket is unavailable.
-    let t = rust_supervisor_prototype::tmux::Tmux::new("rsproto");
-    if t.probe() {
-        let session = t.sanitize_session_name("selftest");
-        let _ = t.kill(&session);
-        t.create(&session, "/tmp", "sleep 30")?;
-        check("tmux session exists after create", t.exists(&session))?;
-        check("tmux pane captures", t.capture(&session, 10).is_ok())?;
-        t.kill(&session)?;
-        check("tmux session gone after kill", !t.exists(&session))?;
-    } else {
-        println!("SKIP: tmux smoke test (tmux unavailable or socket blocked)");
+    // Version-only native observation. No server connection, creation or kill.
+    match std::process::Command::new("tmux").arg("-V").output() {
+        Ok(output) if output.status.success() => println!("OK: native tmux version probe (read-only; launch behavior covered by fixtures)"),
+        _ => println!("SKIP: native tmux executable unavailable; no live launch attempted"),
     }
 
     // Ended sessions remove the heartbeat entry and earn a turn.
@@ -93,7 +88,7 @@ fn selftest() -> Result<(), String> {
     slice7_checks()?;
 
     // Check each engine's parsing, child argv/trust, and fake subprocess.
-    // The optional live Muse probe skips unavailable engines without re-login.
+    // Native provider probes are deliberately excluded from --selftest.
     muse_mock_checks(&dir)?;
     codex_mock_checks(&dir)?;
     claude_mock_checks(&dir)?;
@@ -101,51 +96,25 @@ fn selftest() -> Result<(), String> {
     grok_mock_checks(&dir)?;
     kimi_mock_checks(&dir)?;
     agy_mock_checks(&dir)?;
-    let probe_cfg = Config::from_env(dir.clone());
-    let mut probe_engine = MuseEngine::from_config(&probe_cfg);
-    probe_engine.timeout = Duration::from_secs(60);
-    match probe_engine.probe() {
-        Ok(turn) => check(
-            "real muse probe replies MUSE_PROBE_OK",
-            turn.response.trim() == rust_supervisor_prototype::engine::MUSE_PROBE_EXPECTED,
-        )?,
-        Err(e) => {
-            let first = e.lines().next().unwrap_or("").chars().take(160).collect::<String>();
-            println!("SKIP: real muse probe unavailable: {first}");
-        }
-    }
-
     // 7. Daemon start/stop smoke: the real service loop plus the
     // heartbeat thread, offline against mocks.
     daemon_smoke(&dir)?;
 
-    // Finally probe the configured non-Muse engine: exact reply = PASS,
-    // unavailable = SKIP, without re-login. Load .env only after mock checks.
-    let root = root_dir();
-    rust_supervisor_prototype::state::load_env_file(
-        &rust_supervisor_prototype::state::env_file_path(&root),
-    );
-    let live_cfg = Config::from_env(root);
-    if live_cfg.front_engine != "muse"
-        && rust_supervisor_prototype::detect::ENGINE_NAMES.contains(&live_cfg.front_engine.as_str())
-    {
-        let mut engine = CliEngine::from_config(&live_cfg);
-        engine.timeout = Duration::from_secs(60);
-        match engine.probe() {
-            Ok(turn) => check(
-                &format!("real {} probe replies AGENT_SELFTEST_OK", live_cfg.front_engine),
-                turn.response.trim() == "AGENT_SELFTEST_OK",
-            )?,
-            Err(e) => {
-                let first = e.lines().next().unwrap_or("").chars().take(160).collect::<String>();
-                println!("SKIP: real {} probe unavailable: {first}", live_cfg.front_engine);
-            }
-        }
-    }
-
     let _ = std::fs::remove_dir_all(&dir);
     println!("SELFTEST_OK");
     Ok(())
+}
+
+/// Keep all selftest helper Apps on fixture tmux and synthetic engine discovery.
+fn selftest_app<E: Engine>(config: Config, engine: E, transport: MockTransport) -> Result<App<E, MockTransport>, String> {
+    let fixture_dir = config.runtime_dir().join("selftest-fixtures");
+    let prefix = config.session_prefix.clone();
+    let mut app = App::new(config, engine, transport)?;
+    let fake_tmux = write_fake_cli(&fixture_dir, "tmux",
+        "#!/bin/sh\ncase \"$1\" in list-sessions) exit 0;; *) exit 1;; esac\n")?;
+    app.tmux = rust_supervisor_prototype::tmux::Tmux::with_bin(&prefix, &fake_tmux.to_string_lossy());
+    app.set_detected_override(Some(Vec::new()));
+    Ok(app)
 }
 
 fn slack_round_trip_checks(dir: &std::path::Path) -> Result<(), String> {
@@ -173,7 +142,7 @@ fn slack_round_trip_checks(dir: &std::path::Path) -> Result<(), String> {
         body["channel"] == "C5" && body["thread_ts"] == "7.7" && body["text"] == "pong",
     )?;
     let transport = MockTransport::default();
-    let app = App::new(
+    let app = selftest_app(
         Config::from_env(dir.join("slack")),
         MockEngine { reply: "pong".to_string() },
         transport.clone(),
@@ -196,7 +165,7 @@ fn bridge_checks(dir: &std::path::Path) -> Result<(), String> {
     };
     check("bridge top-level gets a channel reply target", msg.is_bridge && msg.reply_thread_ts.is_none())?;
     let transport = MockTransport::default();
-    let app = App::new(
+    let app = selftest_app(
         Config::from_env(dir.join("bridge")),
         MockEngine { reply: "SILENCE".to_string() },
         transport.clone(),
@@ -256,7 +225,7 @@ fn status_checks(dir: &std::path::Path) -> Result<(), String> {
     )?;
     // App-level: a turn sets thinking, then clears after the reply.
     let transport = MockTransport::default();
-    let app = App::new(
+    let app = selftest_app(
         Config::from_env(dir.join("status")),
         MockEngine { reply: "status ok".to_string() },
         transport.clone(),
@@ -331,7 +300,7 @@ fn tool_loop_checks(dir: &std::path::Path) -> Result<(), String> {
         .collect(),
     ));
     let transport = MockTransport::default();
-    let app = App::new(Config::from_env(dir.join("tooloop")), engine, transport.clone())?;
+    let app = selftest_app(Config::from_env(dir.join("tooloop")), engine, transport.clone())?;
     app.handle_user_message("dm:TL", "D1", None, "what is running?")?;
     let texts: Vec<String> = transport
         .posted()
@@ -378,7 +347,7 @@ fn choices_checks(dir: &std::path::Path) -> Result<(), String> {
     ));
     let root = dir.join("choices");
     let transport = MockTransport::default();
-    let app = App::new(Config::from_env(root.clone()), engine, transport.clone())?;
+    let app = selftest_app(Config::from_env(root.clone()), engine, transport.clone())?;
     app.handle_user_message("dm:CH", "D1", None, "should we?")?;
     let store: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("state/choices.json")).unwrap_or_default(),
@@ -432,7 +401,7 @@ fn file_attach_checks(dir: &std::path::Path) -> Result<(), String> {
     )?;
     // And through the app: one FileUpload post, lead as the comment.
     let transport = MockTransport::default();
-    let app = App::new(
+    let app = selftest_app(
         Config::from_env(dir.join("attach")),
         MockEngine { reply: three },
         transport.clone(),
@@ -459,7 +428,7 @@ fn setup_checks(dir: &std::path::Path) -> Result<(), String> {
     cfg.front_engine = "muse".to_string();
     cfg.sub_engine = "muse".to_string();
     let transport = MockTransport::default();
-    let app = App::new(
+    let app = selftest_app(
         cfg,
         MockEngine { reply: "bootstrapped".to_string() },
         transport.clone(),
@@ -505,8 +474,11 @@ fn setup_checks(dir: &std::path::Path) -> Result<(), String> {
 fn rules_checks() -> Result<(), String> {
     use rust_supervisor_prototype::rules::OPERATING_RULES;
     check(
-        "full operating-rules text (JS length and tool catalogue)",
-        OPERATING_RULES.len() == 7985
+        "operating rules require verified gate metadata and preserve the tool catalogue",
+        ["project", "cwd", "ticket", "checkpoint", "output", "job_id", "job_record"]
+            .iter().all(|field| OPERATING_RULES.contains(&format!("\"{field}\":")))
+            && OPERATING_RULES.contains("Never invent identifiers")
+            && OPERATING_RULES.contains("do not launch a replacement path")
             && OPERATING_RULES.lines().count() == 25
             && OPERATING_RULES.contains("- present_choices ")
             && OPERATING_RULES.contains("- config_set ")
@@ -762,7 +734,7 @@ fn agy_mock_checks(dir: &std::path::Path) -> Result<(), String> {
 fn daemon_smoke(dir: &std::path::Path) -> Result<(), String> {
     use rust_supervisor_prototype::transport::InboundMessage;
     let transport = MockTransport::default();
-    let app = App::new(
+    let app = selftest_app(
         Config::from_env(dir.join("daemon")),
         MockEngine { reply: "daemon smoke reply".to_string() },
         transport.clone(),
@@ -1052,7 +1024,7 @@ fn run_setup_cli() -> Result<(), String> {
     persist_env(&env_path, &updates).map_err(|e| e.to_string())?;
     println!("\nConfiguration written to {} (engine: {}).", env_path.display(), engine.name);
     println!("Slack tokens are not collected here: set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in the environment yourself before going live.");
-    println!("Next:  rust-supervisor-prototype --selftest   (verifies the engine end to end)");
+    println!("Next:  rust-supervisor-prototype --selftest   (offline fixture checks; no provider or credential verification)");
     println!("Then start the service (see the README) and say hello in Slack.");
     Ok(())
 }

@@ -422,63 +422,19 @@ fn tool_loop_call_cap_ends_with_placeholder() {
 }
 
 #[test]
-fn tmux_create_registers_supervision_and_status_count() {
-    let dir = temp_root("create");
-    let (engine, prompts) = ScriptedEngine::new(&[
-        "On it — starting that work now.\nAGENT_TOOL_CALL {\"tool\":\"tmux_create\",\"args\":{\"name\":\"research\",\"task\":\"Investigate the thing\"}}",
-        "The work is under way; I will report when it lands.",
+fn legacy_tmux_create_without_job_metadata_is_rejected_before_launch() {
+    let (mut app, prompts, _transport, dir) = scripted_app("create", &[
+        "AGENT_TOOL_CALL {\"tool\":\"tmux_create\",\"args\":{\"name\":\"research\",\"task\":\"Investigate the thing\"}}",
+        "A canonical project and job are needed before delegation.",
     ]);
-    let transport = MockTransport::default();
-    let mut cfg = Config::from_env(dir.clone());
-    cfg.sub_engine = "muse".to_string();
-    cfg.sub_model = "muse-wonder-full-1.0".to_string();
-    cfg.sub_effort = "high".to_string();
-    let mut app = App::new(cfg, engine, transport.clone()).expect("app");
-    app.engine_retry_delay = Duration::from_millis(1);
     app.tmux = install_fake_tmux(&dir);
     app.handle_inbound(&inbound_dm("please investigate the thing")).expect("turn");
     let prompts = prompts.lock().expect("prompts lock");
-    assert!(prompts[1].contains("[Tool result: tmux_create]"), "got: {}", prompts[1]);
-    assert!(prompts[1].contains("\"session\":\"agent-research\""));
-    assert!(prompts[1].contains("\"status\":\"task sent to the session\""));
-    assert!(prompts[1].contains("\"tui_ready\":true"), "fake composer reads ready: {}", prompts[1]);
-    let task_file = dir.join("runtime/sessions/agent-research/TASK.md");
-    assert_eq!(std::fs::read_to_string(&task_file).expect("TASK.md"), "Investigate the thing\n");
-    let meta = std::fs::read_to_string(dir.join("state/tmux-sessions.json")).expect("tmux meta");
-    assert!(meta.contains("Investigate the thing"), "birth provenance: {meta}");
-    assert!(meta.contains("\"engine\": \"muse\"") || meta.contains("\"engine\":\"muse\""));
-    let entry = app.supervision().get("dm:D1").cloned().expect("supervision registered");
-    assert_eq!(entry.sessions, vec!["agent-research".to_string()]);
-    let statuses: Vec<String> = transport.status_calls().iter().map(|c| c.status.clone()).collect();
-    assert!(
-        statuses.iter().any(|s| s.ends_with("· 1 sub agent")),
-        "sub-agent count suffix while the session runs: {statuses:?}"
-    );
-    let sent = std::fs::read_to_string(fake_state(&dir).join("agent-research.sent")).expect("sent log");
-    assert!(sent.contains("Read TASK.md in this directory"), "instruction sent to the child: {sent}");
-    let job = std::fs::read_to_string(fake_state(&dir).join("agent-research.fh-job")).expect("job option");
-    assert_eq!(job.trim(), entry.sessions[0], "job id joins to the supervised session");
-    let changed = app.execute_tool(&ToolCall {
-        tool: "config_set".to_string(),
-        args: serde_json::json!({
-            "slot": "subagents", "engine": "codex", "model": "later-model", "effort": "low"
-        }),
-        prose: String::new(),
-        trailing_prose: String::new(),
-    }, None, None);
-    assert_eq!(changed["changed"], "subagents", "config switch: {changed}");
-    let listed = app.execute_tool(&ToolCall {
-        tool: "tmux_list".to_string(),
-        args: serde_json::json!({}),
-        prose: String::new(),
-        trailing_prose: String::new(),
-    }, None, None);
-    assert_eq!(listed["sessions"].as_array().expect("sessions").len(), 1);
-    let session = &listed["sessions"][0];
-    assert_eq!(session["name"], "agent-research");
-    assert_eq!(session["engine"], "muse", "birth engine survives the switch: {listed}");
-    assert_eq!(session["model"], "muse-wonder-full-1.0", "birth model: {listed}");
-    assert_eq!(session["effort"], "high", "birth effort: {listed}");
+    assert!(prompts[1].contains("[Tool result: tmux_create]"));
+    assert!(prompts[1].contains("requires a non-empty project"));
+    assert!(!dir.join("state/tmux-sessions.json").exists());
+    assert!(!dir.join("runtime/sessions/agent-research/TASK.md").exists());
+    assert!(!app.tmux.exists("agent-research"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

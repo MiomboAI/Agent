@@ -174,10 +174,11 @@ directory owner-only; these protections do not replace directory ownership.
 | `AGENT_ENGINE` | Required. `agy`, `kimi`, `pi`, `claude`, `codex`, `grok`, `muse`, `command`. Unset defaults to `mock`, which `--daemon` refuses — always set it explicitly. |
 | `AGENT_MODEL`, `AGENT_EFFORT` | Front-end model and effort. |
 | `SUBAGENT_ENGINE`, `SUBAGENT_MODEL`, `SUBAGENT_EFFORT` | Back-end engine, model, and effort. Only non-default overrides need setting; each engine ships a default pair. |
-| `SUBAGENT_POOL` | Optional deploy-time fleet pool. Required for birth-time sidecar registration; unset or empty leaves delegated sessions observed-only. |
+| `SUBAGENT_POOL` | Required for new supervised launches; must match the selected lane's declared subscription dependency. Missing/mismatched pool blocks launch. |
 | `AGENT_SERVICE_TIER`, `<ENGINE>_BIN` | Service tier and CLI path overrides. |
 | `BRIDGE_CHANNEL_ID` | Bridge channel. Unset means mentions only; a reply of exactly `SILENCE` posts nothing. |
-| `AGENT_SESSION_PREFIX` | The id prefixing delegated session names (`<agent>-<project>-<lane>`); the agent's id, not a display name, never shared between agents. |
+| `AGENT_SESSION_PREFIX` | Canonical owner id for `<owner>-<project>-<lane>`; must match the agent assigned in the job role. |
+| `AGENT_SESSION_GATE`, `AGENT_GATE_PYTHON` | Operator-only absolute native paths. Defaults: `~/projects/fleet-ops/fleet-harness/tools/session_gate.py`, `/usr/bin/python3`. No launch fallback if unavailable. |
 | `AGENT_ROOT`, `AGENT_TIMEOUT_MS`, `HEARTBEAT_MODEL`, `HEARTBEAT_EFFORT` | Working directory, turn timeout, optional heartbeat override (never a presented setting). |
 
 Who the agent *is* lives in `identity.md`, read fresh at the first
@@ -216,8 +217,43 @@ blocker, never a rerouting trigger.
 See `ARCHITECTURE.md` for the module map and spec mapping. Session
 lists expose birth engine, model, and effort; heartbeat turns flag
 birth engines that differ from the current sub-agent engine. New
-sessions carry `@fh-job` set to their session name, preserving the
-existing naming and supervision lookups.
+supervised sessions carry `@fh-job` set to the actual immutable job id.
+The canonical gate validates the job, current assigned role/charter and active
+status events before registration/release; it never infers a job from a name.
+
+## New delegation contract
+
+`tmux_create` requires `name` (lane slug), the full `task` brief, `project`,
+an existing absolute project `cwd`, a real `ticket` URL, existing nonempty
+`checkpoint` and `output` paths, and `job_id` plus `job_record`. The role and
+charter come from that immutable job and the canonical role declaration;
+they are not guessed or accepted as free-form tool overrides. The configured
+owner, model, effort and pool must satisfy the canonical lane/project checks.
+
+Validation runs before a brief is written or a worker starts. The canonical
+gate alone creates/registers/releases the worker; this service never falls
+back to its legacy direct-launch path. It verifies the owner-only sidecar
+matches the request, persists the registered socket/session and birth pane (id, PID and start ticks),
+and rechecks incarnation, job and cwd before each read/send/close operation.
+Long follow-ups use private absolute files in the registered project cwd.
+Failed or unknown readiness blocks submission; once Enter succeeds the result
+remains submitted even if later observation fails. Closed bindings remain recorded
+so name reuse cannot fall back to legacy control. Existing legacy children retain
+their prior path; corrupt or missing gated provenance blocks actions. Missing
+birth bindings retain supervision as unknown and make session listings incomplete.
+
+Supported gate adapters currently cover Claude, Codex, Kimi, Muse and Pi.
+Agy/Grok require verified canonical adapters before this launch path can use
+them. Missing metadata is an actionable prerequisite, not permission to create
+fake tickets, jobs, status events or output artifacts. Historical post-launch
+sidecars remain historical; the new path does not upgrade them to tracked.
+
+The tests use local fake gates, tmux scripts and fixtures only. `--selftest` also
+uses local tmux and provider fixtures with synthetic engine discovery; its native
+tmux check is version-only and never opens a live server session. It does not
+load native configuration, verify credentials or make a real provider turn. Deploying a new
+binary is a separate coordinated service operation; source/CI changes do not
+restart the daemon or change active child engines.
 
 ## From JavaScript
 
@@ -237,3 +273,7 @@ are admitted by probing, then self-test — never by reading alone.
 ## License
 
 MIT, Copyright (c) 2026 Miombo Inc. See `LICENSE`.
+
+CI tests and builds the exact pull-request head, then publishes only the release
+binary and `build-proof.json` (source commit, run, target and SHA-256). Downloaded
+artifacts are candidates for a coordinated handoff; CI does not deploy them.

@@ -7,25 +7,33 @@
 
 use std::process::Command;
 
+#[derive(Clone)]
 pub struct Tmux {
     pub prefix: String,
     /// The tmux binary (PATH name or absolute path). Test harnesses
     /// point this at a fake `tmux` script via [`Tmux::with_bin`].
     pub bin: String,
+    /// Explicit native socket for an incarnation-bound gate handoff.
+    pub socket: Option<String>,
 }
 
 impl Tmux {
     pub fn new(prefix: &str) -> Self {
-        Tmux { prefix: prefix.to_string(), bin: "tmux".to_string() }
+        Tmux { prefix: prefix.to_string(), bin: "tmux".to_string(), socket: None }
     }
 
     pub fn with_bin(prefix: &str, bin: &str) -> Self {
-        Tmux { prefix: prefix.to_string(), bin: bin.to_string() }
+        Tmux { prefix: prefix.to_string(), bin: bin.to_string(), socket: None }
+    }
+
+    pub fn on_socket(&self, socket: &str) -> Self {
+        Self { prefix: self.prefix.clone(), bin: self.bin.clone(), socket: Some(socket.to_string()) }
     }
 
     fn run(&self, args: &[&str]) -> Result<String, String> {
-        let out = Command::new(&self.bin)
-            .args(args)
+        let mut command = Command::new(&self.bin);
+        if let Some(socket) = &self.socket { command.args(["-S", socket]); }
+        let out = command.args(args)
             .output()
             .map_err(|e| format!("tmux spawn failed: {e}"))?;
         if out.status.success() {

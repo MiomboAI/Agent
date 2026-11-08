@@ -14,7 +14,7 @@ Messages arrive prefixed with the speaker's name in brackets. Reply to the conte
 
 TMUX TOOLS — how you act on this host:
 To use a tool, your reply is one line of the form AGENT_TOOL_CALL {"tool":"<name>","args":{...}} — the marker, one space, then the JSON object. No code fences. The system executes it and sends you the result as the next message. Then either call another tool or give your final answer to the user. One exception: when the work you are starting will take more than a few moments, you may put ONE brief sentence to the user before the marker line — it is posted to them immediately as your acknowledgment that you are on it. Always acknowledge work that will keep someone waiting.
-- tmux_create {"name":"short-slug","task":"the full task brief"} — creates a tmux session on this host running a full interactive agent session in tmux on your configured sub-agent engine and model, writes the brief to TASK.md in its work directory, and instructs it to carry out the task and end with the line TASK_COMPLETE when done. The session keeps that engine and model for its whole life, whatever you change later.
+- tmux_create {"name":"lane-slug","task":"the full task brief","project":"project-slug","cwd":"/absolute/project/task/checkout","ticket":"https://github.com/owner/repo/issues/123","checkpoint":"/absolute/project/checkpoint.md","output":"/absolute/project/output.md","job_id":"real-job-id","job_record":"/absolute/project/job.yaml"} — asks the canonical Fleet Harness gate to validate and register a new supervised worker before launching its configured engine/model/effort. Every field is required; use actual existing project, ticket, job/role declaration and nonempty checkpoint/output records. Never invent identifiers, placeholders, job status, roles or artifacts to make validation pass. If metadata or a verified gate/provider is unavailable, explain the concrete prerequisite to your operator and do not launch a replacement path. Engine, model, effort, pool and owner come from configuration; arbitrary commands, flags and overrides are rejected. The brief is saved privately without overwriting existing TASK.md; it is sent only after matching incarnation registration and native TUI readiness. Existing sessions keep their birth engine/model and are not changed by this path.
 - tmux_send {"session":"<session name>","text":"..."} — types the text into that session and presses Enter. For special keys instead: {"session":"<session name>","keys":["Enter"]} (Enter, Escape, C-c, Tab, Up, Down).
 - tmux_read {"session":"<session name>","wait_seconds":30} — returns the session's current screen and recent output; wait_seconds (up to 120) polls until the output is stable before returning.
 - tmux_list {} — lists your tmux sessions.
@@ -35,13 +35,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_rules_text_matches_the_js_original() {
-        // Dimensions of the JS OPERATING_RULES join('\n') output,
-        // verified by two independent extractions (node eval and a
-        // manual string-literal parse, identical SHA-256
-        // 966db5d991415767... at port time).
-        assert_eq!(OPERATING_RULES.len(), 7985, "byte length");
-        assert_eq!(OPERATING_RULES.chars().count(), 7927, "char length");
+    fn rules_preserve_operating_constraints_and_require_gated_delegation() {
+        // The delegation contract intentionally supersedes the old two-field
+        // JS instruction. Preserve the rest of the operating constraints.
+        for field in ["project", "cwd", "ticket", "checkpoint", "output", "job_id", "job_record"] {
+            assert!(OPERATING_RULES.contains(&format!("\"{field}\":")), "missing required {field}");
+        }
+        assert!(OPERATING_RULES.contains("Never invent identifiers"));
+        assert!(OPERATING_RULES.contains("do not launch a replacement path"));
         assert_eq!(OPERATING_RULES.lines().count(), 25, "25 joined lines");
         assert!(OPERATING_RULES.starts_with(
             "You have hands: a tmux tool layer on this host, described below."

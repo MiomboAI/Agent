@@ -2,7 +2,8 @@
 //! through the single rendering boundary, heartbeat decisions per entry.
 
 use crate::detect::{detect_engines, DetectedEngine, ENGINE_NAMES};
-use crate::engine::{child_argv_from_config, launch_child, Engine, Turn, TurnSlot};
+use crate::engine::{drive_registered_child, Engine, Turn, TurnSlot};
+use crate::gate::{request_from_args, GateClient};
 use crate::heartbeat::{heartbeat_decision, Decision, HEARTBEAT_MS};
 use crate::render::{chunk_text, plan_post, strip_tool_markup, to_slack_mrkdwn, PostPlan};
 use crate::rules::OPERATING_RULES;
@@ -11,7 +12,6 @@ use crate::state::{
     slot_summary, write_json_atomic, ChoiceRecord, Choices, Config, Conversations, Supervision,
     SupervisionEntry, TmuxMeta, TmuxMetaEntry,
 };
-use crate::sidecar::{birth_task_link, write_birth_sidecar, BirthSidecar};
 use crate::tools::{
     is_postable_ack, parse_tool_call, ToolCall, ToolParse, MAX_TOOL_CALLS_PER_TURN,
     TOOL_RESULT_CAP, TURN_SOFT_LIMIT_MS,
@@ -24,7 +24,7 @@ use crate::status::{
 use crate::tmux::{pane_screen_hash, Tmux};
 use crate::tools::choices_blocks;
 use crate::transport::{parse_block_action, InboundMessage, Outgoing, Transport};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Appended verbatim to turns for non-mention bridge messages.
 pub const BRIDGE_NOTE: &str = "[System note: this message arrived in #bridge and was not addressed to you. Reply only if it addresses you by name or role, or you have something genuinely worth adding as your character. Otherwise reply with exactly: SILENCE. Never post filler, acknowledgements, or greetings here.]";
@@ -81,6 +81,14 @@ pub struct ToolLoopOutcome {
     pub user_prose: Vec<String>,
 }
 
+struct SessionTarget {
+    tmux: Tmux,
+    pane: String,
+    session: String,
+    cwd: std::path::PathBuf,
+    gated: bool,
+}
+
 pub struct App<E: Engine, T: Transport> {
     pub config: std::sync::Mutex<Config>,
     pub identity: std::sync::Mutex<String>,
@@ -89,8 +97,9 @@ pub struct App<E: Engine, T: Transport> {
     pub conversations: std::sync::Mutex<Conversations>,
     pub supervision: std::sync::Mutex<Supervision>,
     pub tmux: Tmux,
-    /// Test seam: redirect birth sidecars away from the real home registry.
-    pub sidecar_dir: Option<std::path::PathBuf>,
+    /// Canonical launch gate. Tests use a local fake with the same closed contract.
+    pub gate: GateClient,
+    tmux_meta_lock: std::sync::Mutex<()>,
     /// Presentation-only thread statuses, indexed by conversation key.
     pub thread_status: std::sync::Mutex<BTreeMap<String, ThreadStatusEntry>>,
     /// Engine-detection cache; `config_get` refreshes at most every 60s.
@@ -122,7 +131,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             conversations: std::sync::Mutex::new(conversations),
             supervision: std::sync::Mutex::new(supervision),
             tmux: Tmux::new(&prefix),
-            sidecar_dir: None,
+            gate: GateClient::from_env(),
+            tmux_meta_lock: std::sync::Mutex::new(()),
             thread_status: std::sync::Mutex::new(BTreeMap::new()),
             detect_cache: std::sync::Mutex::new(None),
             detected_override: std::sync::Mutex::new(None),
@@ -231,13 +241,66 @@ impl<E: Engine, T: Transport> App<E, T> {
         read_json_or_default(&self.config().state_dir().join("tmux-sessions.json"))
     }
 
-    fn save_tmux_meta(&self, meta: &TmuxMeta) {
-        if let Err(e) = write_json_atomic(
+    fn checked_tmux_meta(&self) -> Result<TmuxMeta, String> {
+        let path = self.config().state_dir().join("tmux-sessions.json");
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|_| "session birth metadata is invalid; actions blocked".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TmuxMeta::new()),
+            Err(error) => Err(format!("session birth metadata is unreadable: {error}")),
+        }
+    }
+
+    fn save_tmux_meta(&self, meta: &TmuxMeta) -> Result<(), String> {
+        write_json_atomic(
             &self.config().state_dir().join("tmux-sessions.json"),
             meta,
-        ) {
-            eprintln!("failed to save tmux-sessions.json: {e}");
+        ).map_err(|error| format!("persist session birth metadata: {error}; task delivery blocked"))
+    }
+
+    fn session_target(&self, name: &str) -> Result<SessionTarget, String> {
+        let meta = self.checked_tmux_meta()?;
+        if let Some(entry) = meta.get(name) {
+            if entry.closed == Some(true) { return Err(format!("registered session is closed: {name}")); }
+            if let Some(binding) = &entry.gate {
+                if binding.request.session != name { return Err("birth metadata/session mismatch".into()); }
+                self.gate.confirm_binding(binding)?;
+                return Ok(SessionTarget {
+                    tmux: self.tmux.on_socket(binding.release["identity"]["socket_path"].as_str().ok_or("missing registered socket")?),
+                    pane: binding.release["target"]["pane_id"].as_str().ok_or("missing registered pane")?.into(),
+                    session: binding.release["identity"]["session_id"].as_str().ok_or("missing registered session id")?.into(),
+                    cwd: std::path::PathBuf::from(&binding.request.cwd),
+                    gated: true,
+                });
+            }
         }
+        if self.gated_session_names()?.contains(name) {
+            return Err("gated session birth metadata is unavailable; no legacy fallback".into());
+        }
+        if !self.tmux.exists(name) { return Err(format!("no such session: {name}")); }
+        Ok(SessionTarget { tmux: self.tmux.clone(), pane: name.into(), session: name.into(),
+            cwd: self.config().sessions_dir().join(name), gated: false })
+    }
+
+    /// Persisted requests retain launcher provenance even when birth metadata is lost.
+    /// An unreadable inventory is unknown, never evidence for legacy fallback or exit.
+    fn gated_session_names(&self) -> Result<BTreeSet<String>, String> {
+        let requests = self.config().state_dir().join("launch-requests");
+        let entries = match std::fs::read_dir(requests) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(error) => return Err(format!("launch request provenance is unreadable: {error}")),
+        };
+        let mut names = BTreeSet::new();
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let text = std::fs::read_to_string(path).map_err(|e| format!("launch request provenance is unreadable: {e}"))?;
+            let request: Value = serde_json::from_str(&text)
+                .map_err(|_| "launch request provenance is invalid; no legacy fallback")?;
+            let name = request["session"].as_str().filter(|name| !name.is_empty())
+                .ok_or("launch request provenance lacks session; no legacy fallback")?;
+            names.insert(name.to_string());
+        }
+        Ok(names)
     }
 
     /// Use the detection override when set, otherwise a 60s host cache.
@@ -264,9 +327,19 @@ impl<E: Engine, T: Transport> App<E, T> {
         list
     }
 
-    /// Sessions from `names` that are alive right now.
+    /// Keep gated work visible when observation is unknown; never treat an
+    /// unverified/reused name as successful termination or drive its replacement.
     fn live_among(&self, names: &[String]) -> Vec<String> {
-        names.iter().filter(|s| self.tmux.exists(s)).cloned().collect()
+        let meta = match self.checked_tmux_meta() { Ok(meta) => meta, Err(_) => return names.to_vec() };
+        let provenance = self.gated_session_names();
+        names.iter().filter(|name| match meta.get(*name) {
+            Some(entry) if entry.closed == Some(true) => false,
+            Some(entry) if entry.gate.is_some() => entry.gate.as_ref().map(|binding| self.gate.session_present(binding).unwrap_or(true)).unwrap_or(true),
+            _ => match &provenance {
+                Ok(names) if !names.contains(*name) => self.tmux.exists(name),
+                _ => true, // Missing binding or incomplete provenance: retain supervision.
+            },
+        }).cloned().collect()
     }
 
     /// Hash visible screens without their footers; use `None` when
@@ -275,9 +348,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         names
             .iter()
             .map(|n| {
-                let h = self
-                    .tmux
-                    .capture_visible(n)
+                let h = self.session_target(n)
+                    .and_then(|target| target.tmux.capture_visible(&target.pane))
                     .ok()
                     .map(|pane| pane_screen_hash(&pane));
                 (n.clone(), h)
@@ -875,153 +947,150 @@ impl<E: Engine, T: Transport> App<E, T> {
         args: &Value,
         user_id: Option<&str>,
         channel: Option<&str>,
-        message_ts: Option<&str>,
+        _message_ts: Option<&str>,
     ) -> Result<Value, String> {
         let cfg = self.config_snapshot();
-        let name = self.tmux.sanitize_session_name(&arg_string(args, "name").unwrap_or_default());
-        if self.tmux.exists(&name) {
-            return Err(format!("session already exists: {name}"));
+        let (request, brief) = request_from_args(&cfg, args)?;
+        let metadata_guard = self.tmux_meta_lock.lock().map_err(|_| "session metadata lock poisoned")?;
+        let mut meta = self.checked_tmux_meta()?;
+        if self.tmux.exists(&request.session) {
+            return Err(format!("session already exists: {}", request.session));
         }
-        let dir = cfg.sessions_dir().join(&name);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let task = arg_string(args, "task").unwrap_or_default().trim().to_string();
-        if task.is_empty() {
-            return Err("tmux_create requires a non-empty task".to_string());
-        }
-        std::fs::write(dir.join("TASK.md"), format!("{task}\n")).map_err(|e| e.to_string())?;
-        // Birth provenance: a session keeps the engine and model it
-        // is created with for its whole life.
-        let mut meta = self.load_tmux_meta();
+        let (brief_path, binding) = self.gate.launch(&cfg, &request, &brief)?;
+        let release = &binding.release;
+        // Persist birth metadata only after the gate confirms a matching,
+        // incarnation-bound registration. Existing children are never rewritten.
         meta.insert(
-            name.clone(),
+            request.session.clone(),
             TmuxMetaEntry {
                 created_by: user_id.map(str::to_string),
                 channel: channel.map(str::to_string),
                 created_at: iso_utc(now_ms()),
-                task: task.chars().take(400).collect(),
+                task: brief.chars().take(400).collect(),
                 engine: Some(cfg.sub_engine.clone()),
-                model: Some(cfg.sub_model.clone()).filter(|m| !m.is_empty()),
-                effort: Some(cfg.sub_effort.clone()).filter(|m| !m.is_empty()),
+                model: Some(request.model.clone()),
+                effort: Some(request.effort.clone()),
+                gate: Some(binding.clone()),
+                closed: None,
             },
         );
-        self.save_tmux_meta(&meta);
-        // Each sub-agent adapter supplies its launch argv, trust handling,
-        // and ready signal using the configured engine and model.
-        let Some(argv) = child_argv_from_config(&cfg) else {
-            return Err(if ENGINE_NAMES.contains(&cfg.sub_engine.as_str()) {
-                format!("subagent engine not supported by this build: {}", cfg.sub_engine)
-            } else {
-                format!("unknown subagent engine: {}", cfg.sub_engine)
-            });
+        self.save_tmux_meta(&meta)?;
+        drop(metadata_guard);
+        // The gate alone creates and registers the worker. This phase only
+        // waits for its native TUI and sends the persisted brief when ready.
+        let socket = release["identity"]["socket_path"].as_str().ok_or("gate identity lacks socket")?;
+        let pane_id = release["target"]["pane_id"].as_str().ok_or("gate release lacks birth pane")?;
+        let pinned_tmux = self.tmux.on_socket(socket);
+        let up = match drive_registered_child(
+            &pinned_tmux, pane_id, std::path::Path::new(&request.cwd),
+            &cfg.sub_engine, &brief_path, &|| self.gate.confirm_binding(&binding),
+        ) {
+            Ok(up) => up,
+            Err(error) => return Ok(json!({
+                "session": request.session, "workdir": request.cwd,
+                "engine": cfg.sub_engine, "model": request.model, "effort": request.effort,
+                "registration": release["registration"],
+                "task_sent": match error.delivery { crate::engine::DeliveryState::NotSent => Some(false),
+                    crate::engine::DeliveryState::Submitted => Some(true), crate::engine::DeliveryState::Uncertain => None },
+                "delivery": error.delivery,
+                "tui_ready": Value::Null, "status": "registered; inspect delivery outcome before any retry", "error": error.message,
+            })),
         };
-        let up = launch_child(&self.tmux, &name, &dir, &argv, &cfg.sub_engine)?;
-        if !cfg.sub_pool.trim().is_empty() {
-            if let Some(task_link) = birth_task_link(channel, message_ts, &task) {
-                let sidecar = BirthSidecar {
-                    session: name.clone(),
-                    task: task_link,
-                    checkpoint: dir.join("TASK.md").to_string_lossy().into_owned(),
-                    harness: cfg.sub_engine.clone(),
-                    model: cfg.sub_model.clone(),
-                    pool: cfg.sub_pool.clone(),
-                    effort: cfg.sub_effort.clone(),
-                };
-                self.birth_sidecar_dir()
-                    .and_then(|dir| write_birth_sidecar(&dir, &sidecar))
-                    .map_err(|e| {
-                        format!(
-                            "session {} was created but is unregistered (observed-only): sidecar write failed: {e}",
-                            up.session
-                        )
-                    })?;
-            }
-        }
         Ok(json!({
-            "session": up.session,
+            "session": request.session,
             "workdir": up.workdir.to_string_lossy(),
-            "engine": cfg.sub_engine.clone(),
-            "model": Some(cfg.sub_model.clone()).filter(|m| !m.is_empty()),
+            "engine": cfg.sub_engine,
+            "model": request.model,
+            "effort": request.effort,
+            "registration": release["registration"],
+            "identity": release["identity"],
             "trust_prompt_accepted": up.trust_prompt_accepted,
             "tui_ready": up.tui_ready,
             "enter_nudged": up.enter_nudged,
+            "task_sent": true,
             "status": "task sent to the session",
             "pane_tail": up.pane_tail,
         }))
     }
 
-    fn birth_sidecar_dir(&self) -> Result<std::path::PathBuf, String> {
-        if let Some(dir) = &self.sidecar_dir {
-            return Ok(dir.clone());
-        }
-        let home = std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .ok_or_else(|| "HOME is not set".to_string())?;
-        Ok(std::path::PathBuf::from(home)
-            .join(".tmux-registry")
-            .join("sidecars"))
-    }
-
     fn tool_tmux_send(&self, args: &Value) -> Result<Value, String> {
         let name = self.tmux.assert_own_session(&arg_string(args, "session").unwrap_or_default())?;
-        if !self.tmux.exists(&name) {
-            return Err(format!("no such session: {name}"));
-        }
-        if let Some(raw_text) = arg_string(args, "text") {
-            if !raw_text.is_empty() {
-                let mut text = raw_text;
-                if text.chars().count() > 1800 {
-                    // Long text garbles in a TUI composer; send it as a file.
-                    let dir = self.config().sessions_dir().join(&name);
-                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                    let fname = format!("INPUT-{}.md", to_base36(now_ms()));
-                    std::fs::write(dir.join(&fname), format!("{text}\n"))
-                        .map_err(|e| e.to_string())?;
-                    text = format!("Read {fname} in this directory and respond to its contents.");
-                }
-                self.tmux.send_literal(&name, &text)?;
-                std::thread::sleep(Duration::from_millis(700));
-                if args.get("submit").and_then(Value::as_bool) != Some(false) {
-                    self.tmux.send_key(&name, "Enter")?;
+        self.session_target(&name)?;
+        let mut sent = false;
+        let mut submitted = false;
+        let result = (|| -> Result<String, String> {
+            if let Some(raw_text) = arg_string(args, "text") {
+                if !raw_text.is_empty() {
+                    let mut text = raw_text;
+                    if text.chars().count() > 1800 {
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        static INPUT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+                        let target = self.session_target(&name)?;
+                        let dir = if target.gated { target.cwd.join(".agent-briefs") } else { target.cwd };
+                        if target.gated && std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                            return Err("input directory must not be a symlink".into());
+                        }
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        if target.gated {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+                        }
+                        let fname = format!("INPUT-{}-{}.md", to_base36(now_ms()), INPUT_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+                        let path = dir.join(&fname);
+                        crate::state::write_private_atomic(&path, format!("{text}\n").as_bytes()).map_err(|e| e.to_string())?;
+                        text = if target.gated { format!("Read the input file at {:?} and respond to its contents.", path) }
+                            else { format!("Read {fname} in this directory and respond to its contents.") };
+                    }
+                    let target = self.session_target(&name)?;
+                    target.tmux.send_literal(&target.pane, &text)?;
+                    sent = true;
+                    std::thread::sleep(Duration::from_millis(700));
+                    if args.get("submit").and_then(Value::as_bool) != Some(false) {
+                        let target = self.session_target(&name)?;
+                        target.tmux.send_key(&target.pane, "Enter")?;
+                        submitted = true;
+                    }
                 }
             }
-        }
-        if let Some(keys) = args.get("keys").and_then(Value::as_array) {
-            for key in keys {
-                let key = value_string(key);
-                if !valid_key_name(&key) {
-                    return Err(format!("invalid key name: {key}"));
+            if let Some(keys) = args.get("keys").and_then(Value::as_array) {
+                for key in keys {
+                    let key = value_string(key);
+                    if !valid_key_name(&key) { return Err(format!("invalid key name: {key}")); }
+                    let target = self.session_target(&name)?;
+                    target.tmux.send_key(&target.pane, &key)?;
+                    sent = true;
+                    if key == "Enter" { submitted = true; }
+                    std::thread::sleep(Duration::from_millis(250));
                 }
-                self.tmux.send_key(&name, &key)?;
-                std::thread::sleep(Duration::from_millis(250));
             }
+            std::thread::sleep(Duration::from_millis(1200));
+            let target = self.session_target(&name)?;
+            target.tmux.capture(&target.pane, 80)
+        })();
+        match result {
+            Ok(pane) => Ok(json!({"session":name,"sent":true,"submitted":submitted,
+                "pane_tail":crate::tmux::pane_tail(&pane,40,3000)})),
+            Err(error) if sent => Ok(json!({"session":name,"sent":true,"submitted":submitted,
+                "error":error,"status":"input was delivered; later action/observation failed; do not retry automatically"})),
+            Err(error) => Err(error),
         }
-        std::thread::sleep(Duration::from_millis(1200));
-        let pane = self.tmux.capture(&name, 80).unwrap_or_default();
-        Ok(json!({
-            "session": name,
-            "sent": true,
-            "pane_tail": crate::tmux::pane_tail(&pane, 40, 3000),
-        }))
     }
 
     fn tool_tmux_read(&self, args: &Value) -> Result<Value, String> {
         let name = self.tmux.assert_own_session(&arg_string(args, "session").unwrap_or_default())?;
-        if !self.tmux.exists(&name) {
-            return Err(format!("no such session: {name}"));
-        }
         let lines = arg_number(args, "lines").unwrap_or(120.0).clamp(10.0, 400.0) as usize;
         let wait = arg_number(args, "wait_seconds").unwrap_or(0.0).clamp(0.0, 120.0);
-        let mut pane = self.tmux.capture(&name, lines)?;
+        let target = self.session_target(&name)?;
+        let mut pane = target.tmux.capture(&target.pane, lines)?;
         if wait > 0.0 {
             let deadline = Instant::now() + Duration::from_secs_f64(wait);
             let mut prev = pane.clone();
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2500));
-                let cur = self.tmux.capture(&name, lines)?;
+                let target = self.session_target(&name)?;
+                let cur = target.tmux.capture(&target.pane, lines)?;
                 pane = cur.clone();
-                if cur == prev {
-                    break;
-                }
+                if cur == prev { break; }
                 prev = cur;
             }
         }
@@ -1029,42 +1098,55 @@ impl<E: Engine, T: Transport> App<E, T> {
     }
 
     fn tool_tmux_list(&self) -> Value {
-        let sessions = match self.tmux.list_sessions() {
-            Ok(list) => list,
-            Err(_) => return json!({ "sessions": [] }),
+        let meta = match self.checked_tmux_meta() {
+            Ok(meta) => meta,
+            Err(error) => return json!({"sessions":[],"complete":false,"error":error}),
         };
-        let meta = self.load_tmux_meta();
         let prefix = format!("{}-", self.config().session_prefix);
-        let sessions: Vec<Value> = sessions
-            .into_iter()
-            .filter(|(name, _, _)| name.starts_with(&prefix))
-            .map(|(name, created, windows)| {
-                let m = meta.get(&name);
-                json!({
-                    "name": name,
-                    "created": created,
-                    "windows": windows,
-                    "task": m.map(|m| m.task.clone()).filter(|t| !t.is_empty()),
-                    "createdBy": m.and_then(|m| m.created_by.clone()),
-                    "engine": m.and_then(|m| m.engine.clone()),
-                    "model": m.and_then(|m| m.model.clone()),
-                    "effort": m.and_then(|m| m.effort.clone()),
-                })
-            })
-            .collect();
-        json!({ "sessions": sessions })
+        let provenance = match self.gated_session_names() {
+            Ok(names) => names,
+            Err(error) => return json!({"sessions":[],"complete":false,"error":error}),
+        };
+        let listed = self.tmux.list_sessions();
+        let mut complete = listed.is_ok();
+        let mut rows = BTreeMap::new();
+        for (name,created,windows) in listed.unwrap_or_default() {
+            if name.starts_with(&prefix) && !provenance.contains(&name) && !meta.get(&name).is_some_and(|entry| entry.gate.is_some()) {
+                let m=meta.get(&name);
+                rows.insert(name.clone(),json!({"name":name,"created":created,"windows":windows,
+                    "task":m.map(|m|m.task.clone()).filter(|t|!t.is_empty()),
+                    "createdBy":m.and_then(|m|m.created_by.clone()),"engine":m.and_then(|m|m.engine.clone()),
+                    "model":m.and_then(|m|m.model.clone()),"effort":m.and_then(|m|m.effort.clone())}));
+            }
+        }
+        for (name,entry) in &meta {
+            if entry.gate.is_none() { continue; }
+            let verified = self.session_target(name);
+            if entry.closed != Some(true) && verified.is_err() { complete = false; }
+            rows.insert(name.clone(),json!({"name":name,"created":entry.created_at,"task":entry.task,
+                "createdBy":entry.created_by,"engine":entry.engine,"model":entry.model,"effort":entry.effort,
+                "closed":entry.closed==Some(true),"identity_verified":verified.is_ok(),"error":verified.err()}));
+        }
+        for name in provenance {
+            if meta.get(&name).is_some_and(|entry| entry.gate.is_some()) { continue; }
+            complete = false;
+            rows.insert(name.clone(), json!({"name":name,"identity_verified":false,
+                "status":"unknown","error":"gated session birth metadata is unavailable; no legacy fallback"}));
+        }
+        json!({"sessions":rows.into_values().collect::<Vec<_>>(),"complete":complete})
     }
 
     fn tool_tmux_kill(&self, args: &Value) -> Result<Value, String> {
         let name = self.tmux.assert_own_session(&arg_string(args, "session").unwrap_or_default())?;
-        if !self.tmux.exists(&name) {
-            return Err(format!("no such session: {name}"));
-        }
-        self.tmux.kill(&name)?;
-        let mut meta = self.load_tmux_meta();
-        meta.remove(&name);
-        self.save_tmux_meta(&meta);
-        Ok(json!({ "session": name, "killed": true }))
+        let _guard = self.tmux_meta_lock.lock().map_err(|_| "session metadata lock poisoned")?;
+        let target = self.session_target(&name)?;
+        target.tmux.kill(&target.session)?;
+        let mut meta = self.checked_tmux_meta()?;
+        if target.gated {
+            if let Some(entry)=meta.get_mut(&name) { entry.closed=Some(true); }
+        } else { meta.remove(&name); }
+        self.save_tmux_meta(&meta)?;
+        Ok(json!({"session":name,"killed":true}))
     }
 
     fn tool_config_get(&self) -> Value {

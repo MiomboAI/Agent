@@ -26,6 +26,13 @@ change in conversation.
   Phase 6).
 - A Rust toolchain (`cargo`, via rustup) and `tmux` on PATH.
 - This repository, cloned: `git clone https://github.com/MiomboAI/Agent`
+- The reviewed canonical Fleet Harness `session_gate.py` and its existing native
+  Python/PyYAML runtime, current machine/project/capability declarations, and
+  actual assigned role/job records before supervised delegation. Default gate:
+  `~/projects/fleet-ops/fleet-harness/tools/session_gate.py`. Operator overrides
+  `AGENT_SESSION_GATE` and `AGENT_GATE_PYTHON` must be absolute paths. Missing
+  metadata, unavailable adapters or failed gate validation block new workers;
+  never manufacture records or bypass the gate to make installation look healthy.
 - Build it on the host the agent will run on — binaries are
   per-architecture:
 
