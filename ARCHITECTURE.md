@@ -5,7 +5,7 @@ One binary, std threads, no async runtime. The modules:
 | Module | Role |
 | --- | --- |
 | `transport.rs` | Slack Socket Mode: `apps.connections.open`, envelope acks, reconnect with capped backoff, `chat.postMessage` / `chat.update` / `files.uploadV2`, `users.info` name cache, thread status. |
-| `daemon.rs` | Service entry: `--daemon` / `--daemon --mock`, Socket Mode thread + heartbeat thread, graceful SIGTERM/SIGINT, per-conversation FIFO turn dispatch (parallel across conversations, serial within each). |
+| `daemon.rs` | Service entry: `--daemon` / `--daemon --mock`, Socket Mode thread + heartbeat thread + secondary-cron loop, graceful SIGTERM/SIGINT, per-conversation FIFO turn dispatch (parallel across conversations, serial within each). |
 | `app.rs` | Turn routing and the conversation lifecycle: DMs, mentions, bridge messages, setup conversation, turn queues, fallback retry. |
 | `engine.rs` | Engine dispatch: one shared runner (stdin closed, capped output, JS error wording) plus one adapter per CLI — invocation argv, output dialect parse, resume id, served-model receipt, child TUI argv, trust-dialog keys, ready signal. |
 | `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`. |
@@ -66,6 +66,24 @@ stalled on its engine's usage limit is reported as that session's
 situation, never as the agent's own limit, and is not retried
 against the dead limit.
 
+## Secondary cron
+
+Each agent may declare one independent secondary cron: a scheduled
+turn that fires on its own interval, separate from the heartbeat and
+from inbound Slack messages. It is opt-in and per-agent — one
+agent's secondary cron does not affect another's, and an agent with
+none configured has no secondary cron. The daemon runs it on its
+own loop. On schedule it fires a front-end model turn in the
+agent's conversation, with the configured prompt as the turn's
+instruction; the turn follows the normal turn rules (tool
+directives, rendering, posting, state saving) and may post to a
+channel or run tools. A secondary-cron turn is a real turn: it
+resets the heartbeat idle clock and escalation count. An empty
+reply is a failed turn, retried once, as with a heartbeat turn.
+The motivating use is Q's periodic drop-in: a secondary cron that
+prompts Q, on his own interval, to drop into the bridge channel
+and check on the crew, in Q fashion.
+
 ## Configuration
 
 Environment only, loaded at daemon boot. Two model points: a fast
@@ -74,6 +92,12 @@ strongest back end for sub agents. Each engine ships a default pair
 and engages its fast mode where the CLI has one. All writers go
 through one write path (`config_set` → single `.env` write), so
 disk configuration and live configuration cannot drift apart.
+Secondary cron (opt-in, per agent): a schedule and a prompt,
+loaded at daemon boot with the rest of the environment. Unset
+means no secondary cron. The settings are two environment
+variables: `SECONDARY_CRON_INTERVAL_MINUTES` (how often the turn
+fires, in minutes) and `SECONDARY_CRON_PROMPT` (the instruction
+the turn runs).
 
 ## Spec mapping (Fleet Harness Spec §9, §13, §19.5)
 
@@ -82,7 +106,8 @@ disk configuration and live configuration cannot drift apart.
   conversation start; tool directives have three outcomes;
   presence while waiting (`· N sub agents`); app manifests
   least-privilege; adapters written from probes; two model points;
-  conversational configuration; hash-first heartbeat; empty reply
+  conversational configuration; hash-first heartbeat; independent
+  secondary cron (opt-in, per agent); empty reply
   is a failed turn, retried once; session naming carries the
   owning agent's id.
 - Known deviations and resolved follow-ups:
