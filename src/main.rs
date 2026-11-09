@@ -794,7 +794,7 @@ fn cached_user_name(
     }).clone()
 }
 
-/// Spawn the heartbeat and (optional) Socket Mode threads, then run
+/// Spawn the heartbeat, optional secondary cron and Socket Mode threads, then run
 /// the service loop on this thread. The socket handler resolves user
 /// names with a per-run cache before enqueueing, like the JS service.
 fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + 'static>(
@@ -809,6 +809,13 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
         Arc::clone(&stop),
         Duration::from_millis(HEARTBEAT_TICK_MS),
     );
+    let secondary_cron = app.config().secondary_cron.as_ref().map(|cron| {
+        rust_supervisor_prototype::secondary_cron::spawn_thread(
+            tx.clone(),
+            Arc::clone(&stop),
+            cron.interval,
+        )
+    });
     let socket = client.map(|client| {
         let stop = Arc::clone(&stop);
         let tx = tx.clone();
@@ -840,11 +847,14 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
         })
     });
     // Local `tx` clones live in the threads; dropping ours lets the
-    // loop notice if both threads ever end.
+    // loop notice if all producer threads ever end.
     drop(tx);
     let result = daemon::run(app, rx, Arc::clone(&stop));
     stop.store(true, Ordering::Relaxed);
     let _ = heartbeat.join();
+    if let Some(h) = secondary_cron {
+        let _ = h.join();
+    }
     if let Some(h) = socket {
         let _ = h.join();
     }

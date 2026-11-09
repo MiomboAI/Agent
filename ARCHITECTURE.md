@@ -10,6 +10,7 @@ One binary, std threads, no async runtime. The modules:
 | `engine.rs` | Engine dispatch: one shared runner (stdin closed, capped output, JS error wording) plus one adapter per CLI — invocation argv, output dialect parse, resume id, served-model receipt, child TUI argv, trust-dialog keys, ready signal. |
 | `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`. |
 | `heartbeat.rs` | Supervision cycle: SHA-1 screen hashes (visible screen minus last three lines, seeded at registration), skip unchanged, idle escalation (2h, 4h, 8h, cap 3, then silence), quota-quiet with self-resume. |
+| `secondary_cron.rs` | Optional boot-time interval/prompt configuration and an independent, stoppable timer that queues scheduled turns. |
 | `state.rs` | On-disk state: conversations, supervision registry, pending choices, setup, per-session tmux metadata (birth engine, model, effort). JS camelCase keys with snake_case aliases, so state directories are shared with the JavaScript service. |
 | `status.rs` | Thread status lines: `assistant.threads.setStatus`, working phrases, optional `status-lines.json`, live sub-agent count suffix. |
 | `render.rs` | The rendering boundary: mrkdwn conversion, table detection/flattening, 3900-char chunking, file-attach threshold (3+ chunks), sanitizer stripping tool markup from outbound messages. |
@@ -84,6 +85,18 @@ The motivating use is Q's periodic drop-in: a secondary cron that
 prompts Q, on his own interval, to drop into the bridge channel
 and check on the crew, in Q fashion.
 
+The daemon uses one persistent `secondary-cron` conversation key,
+serialized with any inbound or heartbeat work for that key. The first
+turn fires after a full interval; later ticks are independent of inbound
+activity and heartbeat due times. Replies post to the agent's existing
+`BRIDGE_CHANNEL_ID`, when configured. Without a bridge channel, turns
+still run tools and persist their replies, but make no Slack posts;
+`present_choices` returns a tool error because it needs a reply channel.
+Conversation IDs remain in `state/conversations.json`. The latest
+successful cron reply, collected prose, conversation ID and completion
+time are saved atomically in `state/secondary-cron.json`. Two empty
+replies fail the turn and leave that last successful reply intact.
+
 ## Configuration
 
 Environment only, loaded at daemon boot. Two model points: a fast
@@ -98,6 +111,10 @@ means no secondary cron. The settings are two environment
 variables: `SECONDARY_CRON_INTERVAL_MINUTES` (how often the turn
 fires, in minutes) and `SECONDARY_CRON_PROMPT` (the instruction
 the turn runs).
+Both values are required. The interval accepts finite positive fractional
+minutes representable by the timer; invalid intervals or blank prompts
+disable the loop. Configuration is captured at boot, so changes take
+effect on the next daemon start.
 
 ## Spec mapping (Fleet Harness Spec §9, §13, §19.5)
 
