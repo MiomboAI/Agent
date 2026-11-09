@@ -38,6 +38,8 @@ pub struct Config {
     /// `BRIDGE_CHANNEL_ID`, when set: non-mention messages in this
     /// channel reach the agent (see the bridge rules in app.rs).
     pub bridge_channel_id: Option<String>,
+    /// Independent scheduled turns, loaded once from the environment at boot.
+    pub secondary_cron: Option<crate::secondary_cron::SecondaryCronConfig>,
     /// Engine turn timeout (`AGENT_TIMEOUT_MS`, default 300000 like the JS).
     pub timeout_ms: u64,
 }
@@ -109,6 +111,7 @@ impl Config {
             bridge_channel_id: std::env::var("BRIDGE_CHANNEL_ID")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
+            secondary_cron: crate::secondary_cron::SecondaryCronConfig::from_env(),
             timeout_ms: env_first(&["AGENT_TIMEOUT_MS", "AGY_TIMEOUT_MS"], "")
                 .parse()
                 .unwrap_or(300_000),
