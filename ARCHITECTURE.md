@@ -8,7 +8,7 @@ One binary, std threads, no async runtime. The modules:
 | `daemon.rs` | Service entry: `--daemon` / `--daemon --mock`, Socket Mode thread + heartbeat thread, graceful SIGTERM/SIGINT, per-conversation FIFO turn dispatch (parallel across conversations, serial within each). |
 | `app.rs` | Turn routing and the conversation lifecycle: DMs, mentions, bridge messages, setup conversation, turn queues, fallback retry. |
 | `engine.rs` | Engine dispatch: one shared runner (stdin closed, capped output, JS error wording) plus one adapter per CLI — invocation argv, output dialect parse, resume id, served-model receipt, child TUI argv, trust-dialog keys, ready signal. |
-| `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`, `channel_read`, `channel_post`. |
+| `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`, `conversation_read`, `conversation_post`. |
 | `heartbeat.rs` | Supervision cycle: SHA-1 screen hashes (visible screen minus last three lines, seeded at registration), skip unchanged, idle escalation (2h, 4h, 8h, cap 3, then silence), quota-quiet with self-resume. |
 | `state.rs` | On-disk state: conversations, supervision registry, pending choices, setup, per-session tmux metadata (birth engine, model, effort). JS camelCase keys with snake_case aliases, so state directories are shared with the JavaScript service. |
 | `status.rs` | Thread status lines: `assistant.threads.setStatus`, working phrases, optional `status-lines.json`, live sub-agent count suffix. |
@@ -33,7 +33,7 @@ One binary, std threads, no async runtime. The modules:
 4. Engine replies may carry `AGENT_TOOL_CALL` directives; the loop
    executes them (delegating sessions, steering them, reading
    them, changing configuration, reading from and posting to
-   other channels the agent is a member of) and feeds results
+   other conversations the agent is part of) and feeds results
    back, capped.
 5. The reply renders (chunks, tables, file attach) and posts to
    the thread; the thread status line refreshes; state saves.
@@ -72,19 +72,20 @@ against the dead limit.
 
 An agent's turn is not confined to the conversation it arrived
 in. A turn — in any conversation, including a DM — may read from
-and write to any other conversation or channel the agent is a
-member of. The mechanism is two tools the turn invokes via
-`AGENT_TOOL_CALL`: `channel_read` (recent history of a channel
-the agent is a member of) and `channel_post` (a message to a
-channel the agent is a member of). The agent may only read or
-write channels it has joined; it cannot post to a channel it is
-not a member of. A turn that posts to another channel does not
-move the turn's own conversation — the reply to the turn's own
-conversation still posts there, and the cross-channel post is an
-additional action. The motivating use is a DM to an agent: told
-in a DM to post in the bridge channel, the agent reads the bridge
-if needed and posts there, without needing a turn in the bridge
-conversation first.
+and write to any other conversation the agent is part of: a DM,
+a channel, or a thread. The mechanism is two tools the turn
+invokes via `AGENT_TOOL_CALL`: `conversation_read` (recent
+history of a conversation the agent is part of) and
+`conversation_post` (a message to a conversation the agent is
+part of). The agent may only read or write conversations it is
+part of; it cannot post to a conversation it has not joined. A
+turn that posts to another conversation does not move the turn's
+own conversation — the reply to the turn's own conversation still
+posts there, and the cross-conversation post is an additional
+action. The motivating use is a DM to an agent: told in a DM to
+post in the bridge channel, the agent reads the bridge if needed
+and posts there, without needing a turn in the bridge conversation
+first.
 
 ## Configuration
 
@@ -103,7 +104,8 @@ disk configuration and live configuration cannot drift apart.
   presence while waiting (`· N sub agents`); app manifests
   least-privilege; adapters written from probes; two model points;
   conversational configuration; hash-first heartbeat; cross-session
-  awareness (read and write other member channels from any turn);
+  awareness (read and write any conversation the agent is part
+  of — DM, channel, thread — from any turn);
   empty reply is a failed turn, retried once; session naming
   carries the owning agent's id.
 - Known deviations and resolved follow-ups:
