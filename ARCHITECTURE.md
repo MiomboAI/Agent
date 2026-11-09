@@ -8,7 +8,7 @@ One binary, std threads, no async runtime. The modules:
 | `daemon.rs` | Service entry: `--daemon` / `--daemon --mock`, Socket Mode thread + heartbeat thread, graceful SIGTERM/SIGINT, per-conversation FIFO turn dispatch (parallel across conversations, serial within each). |
 | `app.rs` | Turn routing and the conversation lifecycle: DMs, mentions, bridge messages, setup conversation, turn queues, fallback retry. |
 | `engine.rs` | Engine dispatch: one shared runner (stdin closed, capped output, JS error wording) plus one adapter per CLI — invocation argv, output dialect parse, resume id, served-model receipt, child TUI argv, trust-dialog keys, ready signal. |
-| `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`. |
+| `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`, `channel_read`, `channel_post`. |
 | `heartbeat.rs` | Supervision cycle: SHA-1 screen hashes (visible screen minus last three lines, seeded at registration), skip unchanged, idle escalation (2h, 4h, 8h, cap 3, then silence), quota-quiet with self-resume. |
 | `state.rs` | On-disk state: conversations, supervision registry, pending choices, setup, per-session tmux metadata (birth engine, model, effort). JS camelCase keys with snake_case aliases, so state directories are shared with the JavaScript service. |
 | `status.rs` | Thread status lines: `assistant.threads.setStatus`, working phrases, optional `status-lines.json`, live sub-agent count suffix. |
@@ -32,7 +32,9 @@ One binary, std threads, no async runtime. The modules:
    front-end engine runs the turn with no general tool use.
 4. Engine replies may carry `AGENT_TOOL_CALL` directives; the loop
    executes them (delegating sessions, steering them, reading
-   them, changing configuration) and feeds results back, capped.
+   them, changing configuration, reading from and posting to
+   other channels the agent is a member of) and feeds results
+   back, capped.
 5. The reply renders (chunks, tables, file attach) and posts to
    the thread; the thread status line refreshes; state saves.
    A bridge reply of exactly `SILENCE` posts nothing but still
@@ -66,6 +68,24 @@ stalled on its engine's usage limit is reported as that session's
 situation, never as the agent's own limit, and is not retried
 against the dead limit.
 
+## Cross-session awareness
+
+An agent's turn is not confined to the conversation it arrived
+in. A turn — in any conversation, including a DM — may read from
+and write to any other conversation or channel the agent is a
+member of. The mechanism is two tools the turn invokes via
+`AGENT_TOOL_CALL`: `channel_read` (recent history of a channel
+the agent is a member of) and `channel_post` (a message to a
+channel the agent is a member of). The agent may only read or
+write channels it has joined; it cannot post to a channel it is
+not a member of. A turn that posts to another channel does not
+move the turn's own conversation — the reply to the turn's own
+conversation still posts there, and the cross-channel post is an
+additional action. The motivating use is a DM to an agent: told
+in a DM to post in the bridge channel, the agent reads the bridge
+if needed and posts there, without needing a turn in the bridge
+conversation first.
+
 ## Configuration
 
 Environment only, loaded at daemon boot. Two model points: a fast
@@ -82,9 +102,10 @@ disk configuration and live configuration cannot drift apart.
   conversation start; tool directives have three outcomes;
   presence while waiting (`· N sub agents`); app manifests
   least-privilege; adapters written from probes; two model points;
-  conversational configuration; hash-first heartbeat; empty reply
-  is a failed turn, retried once; session naming carries the
-  owning agent's id.
+  conversational configuration; hash-first heartbeat; cross-session
+  awareness (read and write other member channels from any turn);
+  empty reply is a failed turn, retried once; session naming
+  carries the owning agent's id.
 - Known deviations and resolved follow-ups:
   - **Birth-engine surfacing — implemented (§9).** `tmux_list`
     exposes the recorded birth `engine`, `model`, and `effort`;
