@@ -8,7 +8,7 @@ One binary, std threads, no async runtime. The modules:
 | `daemon.rs` | Service entry: `--daemon` / `--daemon --mock`, Socket Mode thread + heartbeat thread + secondary-cron loop, graceful SIGTERM/SIGINT, per-conversation FIFO turn dispatch (parallel across conversations, serial within each). |
 | `app.rs` | Turn routing and the conversation lifecycle: DMs, mentions, bridge messages, setup conversation, turn queues, fallback retry. |
 | `engine.rs` | Engine dispatch: one shared runner (stdin closed, capped output, JS error wording) plus one adapter per CLI — invocation argv, output dialect parse, resume id, served-model receipt, child TUI argv, trust-dialog keys, ready signal. |
-| `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`. |
+| `tools.rs` | The `AGENT_TOOL_CALL` loop: directive parse, postable-ack judgement, malformed-directive correction (bounded), 25-call cap, 150s soft-limit wrap-up; tools `tmux_create/send/read/list/kill`, `config_get/config_set`, `conversation_read`, `conversation_post`. |
 | `heartbeat.rs` | Supervision cycle: SHA-1 screen hashes (visible screen minus last three lines, seeded at registration), skip unchanged, idle escalation (2h, 4h, 8h, cap 3, then silence), quota-quiet with self-resume. |
 | `secondary_cron.rs` | Optional boot-time interval/prompt configuration and an independent, stoppable timer that queues scheduled turns. |
 | `state.rs` | On-disk state: conversations, supervision registry, pending choices, setup, per-session tmux metadata (birth engine, model, effort). JS camelCase keys with snake_case aliases, so state directories are shared with the JavaScript service. |
@@ -33,7 +33,9 @@ One binary, std threads, no async runtime. The modules:
    front-end engine runs the turn with no general tool use.
 4. Engine replies may carry `AGENT_TOOL_CALL` directives; the loop
    executes them (delegating sessions, steering them, reading
-   them, changing configuration) and feeds results back, capped.
+   them, changing configuration, reading from and posting to
+   other conversations the agent is part of) and feeds results
+   back, capped.
 5. The reply renders (chunks, tables, file attach) and posts to
    the thread; the thread status line refreshes; state saves.
    A bridge reply of exactly `SILENCE` posts nothing but still
@@ -66,6 +68,25 @@ real turn resets the idle clock and the escalation count. A session
 stalled on its engine's usage limit is reported as that session's
 situation, never as the agent's own limit, and is not retried
 against the dead limit.
+
+## Cross-session awareness
+
+An agent's turn is not confined to the conversation it arrived
+in. A turn — in any conversation, including a DM — may read from
+and write to any other conversation the agent is part of: a DM,
+a channel, or a thread. The mechanism is two tools the turn
+invokes via `AGENT_TOOL_CALL`: `conversation_read` (recent
+history of a conversation the agent is part of) and
+`conversation_post` (a message to a conversation the agent is
+part of). The agent may only read or write conversations it is
+part of; it cannot post to a conversation it has not joined. A
+turn that posts to another conversation does not move the turn's
+own conversation — the reply to the turn's own conversation still
+posts there, and the cross-conversation post is an additional
+action. The motivating use is a DM to an agent: told in a DM to
+post in the bridge channel, the agent reads the bridge if needed
+and posts there, without needing a turn in the bridge conversation
+first.
 
 ## Secondary cron
 
@@ -123,10 +144,11 @@ effect on the next daemon start.
   conversation start; tool directives have three outcomes;
   presence while waiting (`· N sub agents`); app manifests
   least-privilege; adapters written from probes; two model points;
-  conversational configuration; hash-first heartbeat; independent
-  secondary cron (opt-in, per agent); empty reply
-  is a failed turn, retried once; session naming carries the
-  owning agent's id.
+  conversational configuration; hash-first heartbeat; cross-session
+  awareness (read and write any conversation the agent is part
+  of — DM, channel, thread — from any turn); independent
+  secondary cron (opt-in, per agent); empty reply is a failed
+  turn, retried once; session naming carries the owning agent's id.
 - Known deviations and resolved follow-ups:
   - **Birth-engine surfacing — implemented (§9).** `tmux_list`
     exposes the recorded birth `engine`, `model`, and `effort`;
