@@ -1,0 +1,44 @@
+# Slack app manifest for the supervisor agent.
+# Create the app at https://api.slack.com/apps -> Create New App ->
+# From a manifest -> paste this file -> then set your agent's name and
+# icon under Basic Information / Display Information.
+# The scopes and events below are the complete set the service uses:
+# DMs (message.im + im scopes), mentions in channels (app_mention),
+# posting (chat:write), sender names (users:read), and file uploads
+# for long replies (files:write). Interactivity is enabled so
+# present_choices buttons can be clicked — with Socket Mode the
+# clicks arrive over the same connection, no request URL is needed.
+# The service answers channel mentions from the app_mention event
+# alone and never reads channel history, so no history scopes are
+# requested. For an app created from an older manifest, enabling
+# Interactivity and adding files:write are a one-time change in the
+# app's settings; until then buttons simply never report clicks
+# (typed answers still work) and long replies post as chunks.
+display_information:
+  name: Supervisor
+  description: A supervisor agent that directs interactive sessions and reports back.
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: Supervisor
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - files:write
+      - im:history
+      - im:write
+      - users:read
+settings:
+  interactivity:
+    is_enabled: true
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.im
+  socket_mode_enabled: true

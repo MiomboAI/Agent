@@ -5,7 +5,9 @@
 //! over a promise chain per key). A Socket Mode thread feeds
 //! inbound messages into the channel, and a heartbeat loop thread
 //! paces ticks ([`crate::heartbeat::HEARTBEAT_TICK_MS`], 60s); each
-//! due conversation's check queues behind its own user turns.
+//! due conversation's check queues behind its own user turns. An
+//! optional independent secondary-cron timer queues scheduled turns
+//! in one persistent conversation per agent.
 //! SIGTERM/SIGINT set the shared stop flag; every loop checks it.
 
 use crate::app::{App, HandleOutcome};
@@ -27,6 +29,8 @@ pub enum DaemonEvent {
         user_name: Option<String>,
     },
     HeartbeatTick,
+    /// One scheduled turn for this agent, independent of heartbeat due times.
+    SecondaryCronTick,
 }
 
 pub fn now_ms() -> u64 {
@@ -35,6 +39,9 @@ pub fn now_ms() -> u64 {
 
 const BRIDGE_MENTION_GRACE: Duration = Duration::from_secs(2);
 const BRIDGE_DEDUP_RETENTION: Duration = Duration::from_secs(300);
+
+/// Stable conversation for this agent's independently scheduled turns.
+pub const SECONDARY_CRON_KEY: &str = "secondary-cron";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DeliveryKey {
@@ -142,6 +149,21 @@ fn is_quota_error(msg: &str) -> bool {
     m.contains("usage limit") || m.contains("quota exceeded") || m.contains("429")
 }
 
+const SOCKET_WATCHDOG_THRESHOLD: Duration = Duration::from_secs(600);
+
+fn check_socket_liveness(
+    liveness: &crate::transport::SocketLiveness,
+    now: Instant,
+    threshold: Duration,
+) {
+    let idle = liveness.idle_at(now);
+    if idle > threshold && liveness.request_reconnect() {
+        eprintln!(
+            "daemon: WARNING socket liveness: no inbound frame for {idle:?} exceeds {threshold:?} threshold; forcing reconnect"
+        );
+    }
+}
+
 /// Run the service loop until `stop` is set or every event sender is
 /// gone. Turns are enqueued per conversation key (the JS `enqueue`):
 /// one turn at a time per conversation, in message order, while
@@ -158,12 +180,30 @@ where
     E: Engine + Send + Sync + 'static,
     T: Transport + Send + Sync + 'static,
 {
+    run_with_socket_liveness(app, events, stop, None)
+}
+
+/// [`run`] with a socket watchdog checked on every heartbeat tick.
+pub fn run_with_socket_liveness<E, T>(
+    app: App<E, T>,
+    events: Receiver<DaemonEvent>,
+    stop: Arc<AtomicBool>,
+    socket_liveness: Option<Arc<crate::transport::SocketLiveness>>,
+) -> Result<(), String>
+where
+    E: Engine + Send + Sync + 'static,
+    T: Transport + Send + Sync + 'static,
+{
     enum Job {
         Inbound(InboundMessage),
         BlockAction { payload: serde_json::Value, bot_user_id: String, user_name: Option<String> },
         Heartbeat(String),
+        SecondaryCron { channel: String, prompt: String },
     }
 
+    let config = app.config_snapshot();
+    let secondary_cron = config.secondary_cron;
+    let cron_channel = config.bridge_channel_id.unwrap_or_default();
     let app = Arc::new(app);
     let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
     type Queues = std::collections::HashMap<String, std::collections::VecDeque<Job>>;
@@ -185,6 +225,7 @@ where
                     let thread_ts = msg.reply_thread_ts.clone();
                     match app.handle_inbound(&msg) {
                         Ok(HandleOutcome::Posted) => eprintln!("daemon: replied key={}", msg.key),
+                        Ok(HandleOutcome::Saved) => eprintln!("daemon: saved reply key={}", msg.key),
                         Ok(HandleOutcome::Silence) => {
                             eprintln!("daemon: bridge silence key={}", msg.key)
                         }
@@ -229,6 +270,12 @@ where
                         eprintln!("heartbeat key={hb_key} decision={decision:?}");
                     }
                 }
+                Job::SecondaryCron { channel, prompt } => {
+                    match app.handle_secondary_cron(&key, &channel, &prompt) {
+                        Ok(outcome) => eprintln!("secondary cron key={key} outcome={outcome:?}"),
+                        Err(e) => eprintln!("secondary cron failed key={key}: {e}"),
+                    }
+                }
             }
             let _ = done.send(key);
         });
@@ -265,8 +312,21 @@ where
                 );
             }
             Ok(DaemonEvent::HeartbeatTick) => {
+                if let Some(liveness) = &socket_liveness {
+                    check_socket_liveness(liveness, Instant::now(), SOCKET_WATCHDOG_THRESHOLD);
+                }
                 for key in app.heartbeat_tick_jobs(now_ms()) {
                     dispatch(key.clone(), Job::Heartbeat(key), &mut queues, &mut active);
+                }
+            }
+            Ok(DaemonEvent::SecondaryCronTick) => {
+                if let Some(cron) = &secondary_cron {
+                    dispatch(
+                        SECONDARY_CRON_KEY.to_string(),
+                        Job::SecondaryCron { channel: cron_channel.clone(), prompt: cron.prompt.clone() },
+                        &mut queues,
+                        &mut active,
+                    );
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -288,4 +348,24 @@ where
     }
     eprintln!("daemon: stopping");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_forces_reconnect_after_threshold() {
+        let liveness = crate::transport::SocketLiveness::new();
+        let last_io = Instant::now();
+        liveness.note_io_at(last_io);
+        check_socket_liveness(&liveness, last_io + SOCKET_WATCHDOG_THRESHOLD, SOCKET_WATCHDOG_THRESHOLD);
+        assert!(!liveness.reconnect_requested(), "the idle time must exceed the threshold");
+        check_socket_liveness(
+            &liveness,
+            last_io + SOCKET_WATCHDOG_THRESHOLD + Duration::from_millis(1),
+            SOCKET_WATCHDOG_THRESHOLD,
+        );
+        assert!(liveness.reconnect_requested(), "stale socket is forcibly reconnected");
+    }
 }

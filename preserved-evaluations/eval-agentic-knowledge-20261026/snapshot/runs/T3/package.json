@@ -1,0 +1,11 @@
+{
+  "name": "tmux-supervisor",
+  "version": "1.0.0",
+  "description": "A chat-fronted supervisor agent: a zero-dependency Node service that lets a conversational LLM direct interactive agent sessions through tmux and supervise them on a heartbeat.",
+  "license": "MIT",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node supervisor.js",
+    "selftest": "node supervisor.js --selftest"
+  }
+}

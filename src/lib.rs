@@ -13,6 +13,7 @@ pub mod gate;
 pub mod heartbeat;
 pub mod render;
 pub mod rules;
+pub mod secondary_cron;
 pub mod setup;
 pub mod state;
 pub mod status;

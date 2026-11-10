@@ -1,0 +1,21 @@
+[Unit]
+Description=tmux-supervisor — chat-fronted tmux supervisor agent (Slack / agy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/projects/tmux-supervisor
+ExecStart=/usr/bin/node /root/projects/tmux-supervisor/supervisor.js
+Restart=always
+RestartSec=5
+Environment=HOME=/root
+# Supervised tmux sessions must outlive the service (they are the
+# agent's in-flight work, resumed via state/supervision.json after a
+# restart), so systemd must not kill the unit's whole control group
+# on stop: only the main process is terminated.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

@@ -33,6 +33,8 @@ pub const BRIDGE_NOTE: &str = "[System note: this message arrived in #bridge and
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandleOutcome {
     Posted,
+    /// A scheduled reply persisted locally without a Slack destination.
+    Saved,
     /// Bridge discretion: the agent replied SILENCE; nothing was
     /// posted and no retry or placeholder is substituted.
     Silence,
@@ -42,6 +44,12 @@ pub enum HandleOutcome {
     Skipped,
     /// A first-boot setup-conversation turn (or the pointer to it).
     Setup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnKind {
+    User,
+    SecondaryCron,
 }
 
 /// User turns post mid-turn prose immediately; heartbeat turns collect
@@ -439,6 +447,11 @@ impl<E: Engine, T: Transport> App<E, T> {
         thread_ts: Option<&str>,
         text: &str,
     ) -> Result<(), String> {
+        // A secondary-cron conversation can run without a Slack destination,
+        // including subsequent supervision of the work it starts.
+        if channel.is_empty() {
+            return Ok(());
+        }
         let chunks = match plan_post(text) {
             PostPlan::Empty => return Ok(()),
             PostPlan::MarkdownBlock { fallback, markdown } => {
@@ -655,7 +668,11 @@ impl<E: Engine, T: Transport> App<E, T> {
                         Err(e) => eprintln!("prose post failed: {e}"),
                     }
                 }
-                pending_note.push_str("\n[Note: your previous reply combined a tool call with a message to the user. That message has been posted. Do not repeat it, and never combine the two again.]");
+                if ctx.channel.is_empty() {
+                    pending_note.push_str("\n[Note: your previous reply combined a tool call with prose. There is no Slack reply channel; the prose is retained locally. Never combine the two again.]");
+                } else {
+                    pending_note.push_str("\n[Note: your previous reply combined a tool call with a message to the user. That message has been posted. Do not repeat it, and never combine the two again.]");
+                }
             }
             let tool_result = self.execute_tool_in_loop(key, &call, ctx);
             if call.tool == "tmux_create" {
@@ -725,6 +742,9 @@ impl<E: Engine, T: Transport> App<E, T> {
     ) -> Value {
         // Choice buttons need the conversation's routing context.
         if call.tool == "present_choices" {
+            if ctx.channel.is_empty() {
+                return json!({ "error": "present_choices requires a Slack reply channel" });
+            }
             return match self.present_choices(
                 &call.args,
                 key,
@@ -1508,8 +1528,23 @@ impl<E: Engine, T: Transport> App<E, T> {
         thread_ts: Option<&str>,
         text: &str,
     ) -> Result<(), String> {
-        self.handle_turn(key, channel, thread_ts, thread_ts, None, text, None, None, false, false)?;
+        self.handle_turn(key, channel, thread_ts, thread_ts, None, text, None, None, false, false, TurnKind::User)?;
         Ok(())
+    }
+
+    /// Run a scheduled instruction through the front-end conversation lifecycle.
+    /// The daemon queues this with all other turns for the same key. An empty
+    /// channel saves the reply locally and runs tools without posting to Slack.
+    pub fn handle_secondary_cron(
+        &self,
+        key: &str,
+        channel: &str,
+        prompt: &str,
+    ) -> Result<HandleOutcome, String> {
+        self.handle_turn(
+            key, channel, None, None, None, prompt, None, None,
+            false, false, TurnKind::SecondaryCron,
+        )
     }
 
     /// Handle a routed message. Non-mention bridge messages carry
@@ -1547,6 +1582,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             Some(msg.user.as_str()),
             msg.is_bridge,
             msg.is_bridge && !msg.is_mention,
+            TurnKind::User,
         )
     }
 
@@ -1563,6 +1599,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         user_id: Option<&str>,
         is_bridge: bool,
         bridge_non_mention: bool,
+        kind: TurnKind,
     ) -> Result<HandleOutcome, String> {
         // Top-level bridge replies post to the channel, but status belongs
         // to the incoming message's thread root.
@@ -1600,23 +1637,48 @@ impl<E: Engine, T: Transport> App<E, T> {
             thread_root: status_thread.map(str::to_string),
             message_ts: message_ts.map(str::to_string),
             known_sessions: Vec::new(),
-            prose_mode: ProseMode::PostImmediately,
+            prose_mode: if kind == TurnKind::SecondaryCron && channel.is_empty() {
+                ProseMode::CollectOnly
+            } else {
+                ProseMode::PostImmediately
+            },
             slot: TurnSlot::Conversation,
         };
         let run = (|this: &Self| -> Result<ToolLoopOutcome, String> {
             let initial = this.run_turn_with_fallback(key, &prompt, body, TurnSlot::Conversation)?;
             let mut out = this.run_tool_loop(key, initial.response, &ctx, body)?;
-            if out.response.trim().is_empty() {
-                // Retry an empty reply once. The retry replaces the entire
-                // loop outcome, including its created sessions.
+            if out.response.trim().is_empty()
+                || (kind == TurnKind::SecondaryCron && strip_tool_markup(out.response.trim()).trim().is_empty())
+            {
+                // Retry an empty reply once. Scheduled turns must retain any
+                // sessions started before the empty answer for supervision.
+                if kind == TurnKind::SecondaryCron && !out.created_sessions.is_empty() {
+                    this.register_supervision(
+                        key, channel, thread_ts.map(str::to_string),
+                        status_thread.map(str::to_string), out.created_sessions.clone(), body,
+                    );
+                }
                 eprintln!("empty final reply; retrying with a nudge key={key}");
                 let seed = this.run_turn_with_fallback(
                     key,
-                    "[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]",
+                    if kind == TurnKind::SecondaryCron {
+                        "[System note: your previous reply was empty. Complete the scheduled instruction now and give a non-empty final reply.]"
+                    } else {
+                        "[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]"
+                    },
                     body,
                     TurnSlot::Conversation,
                 )?;
-                out = this.run_tool_loop(key, seed.response, &ctx, body)?;
+                let mut retried = this.run_tool_loop(key, seed.response, &ctx, body)?;
+                if kind == TurnKind::SecondaryCron {
+                    for session in out.created_sessions {
+                        if !retried.created_sessions.contains(&session) {
+                            retried.created_sessions.push(session);
+                        }
+                    }
+                    retried.user_prose.splice(0..0, out.user_prose);
+                }
+                out = retried;
             }
             Ok(out)
         })(self);
@@ -1661,6 +1723,28 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
         // Strip only tool markup; post_reply needs intact markdown.
         let mut reply = strip_tool_markup(&raw_reply);
+        if kind == TurnKind::SecondaryCron && reply.trim().is_empty() {
+            self.settle_thread_status_with_count(
+                key, channel, status_thread, live_supervised.len(),
+            );
+            return Err("secondary cron returned an empty reply after one retry".to_string());
+        }
+        if kind == TurnKind::SecondaryCron {
+            let conversation_id = self.conversations().get(key).cloned();
+            write_json_atomic(
+                &self.config().state_dir().join("secondary-cron.json"),
+                &json!({
+                    "key": key,
+                    "conversationId": conversation_id,
+                    "completedAt": now_ms(),
+                    "reply": reply,
+                    "prose": out.user_prose,
+                }),
+            ).map_err(|e| format!("failed to save secondary-cron reply: {e}"))?;
+            if channel.is_empty() {
+                return Ok(HandleOutcome::Saved);
+            }
+        }
         if reply.trim().is_empty() {
             reply = if raw_reply.is_empty() {
                 "(no response)".to_string()

@@ -1,0 +1,20 @@
+{
+  "destination": "/root/projects/fleet-ops/evaluations/eval-agentic-knowledge-20261026",
+  "original_snapshot_preserved": true,
+  "runner_changes": [
+    {
+      "path": "runner.sh",
+      "before_sha256": "4a9cc69a6987caf219de415005871151251d19010bdba51667da092d3538f158",
+      "after_sha256": "11fe73ff2e17af3016c72e4d1aceba0e81ba9d8c046f418620f9ab5ca61d69b7",
+      "before_bytes": 403,
+      "after_bytes": 443
+    },
+    {
+      "path": "runner2.sh",
+      "before_sha256": "67e9dffb1e4b3dfe5b5c1da5681304cbe12c8b4de9d4f3733698004894cbd14c",
+      "after_sha256": "234950e8a80fc0294e4b326485350f7d2cd159504d7cea53147b8163d9a8e233",
+      "before_bytes": 405,
+      "after_bytes": 445
+    }
+  ]
+}
