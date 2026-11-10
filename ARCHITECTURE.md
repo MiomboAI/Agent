@@ -91,7 +91,8 @@ first.
 The tools take explicit JSON arguments:
 
 - `conversation_read {"conversation":"bridge","limit":20}` reads up to
-  `limit` messages (default 20, integer 1–100).
+  `limit` messages (default 20, integer 1–100). An optional non-empty `cursor`
+  continues a previous page from `history.response_metadata.next_cursor`.
 - `conversation_post {"conversation":"bridge","text":"The build is ready."}`
   posts a non-empty message as an additional action.
 
@@ -112,11 +113,15 @@ Cross-posts leave the current turn's model session, supervision and reply
 destination unchanged.
 
 Channel and DM reads use `conversations.history` (newest first). Known-thread
-reads use `conversations.replies` (first page, root then oldest replies), since
+reads use `conversations.replies` (root then oldest replies first), since
 channel history does not contain all thread replies. Each read makes one
-bounded request and preserves Slack's pagination metadata; it does not imply
-the entire history was read. Results are capped at `TOOL_RESULT_CAP` (14,000
-characters), with an explicit truncation marker. Both tools reuse the daemon's
+bounded page request and preserves Slack's pagination metadata. Pass its
+`next_cursor` back as `cursor` to reach subsequent pages, including newer
+thread replies; the default thread page does not imply the latest or entire
+thread was read. Results are capped at `TOOL_RESULT_CAP` (14,000 characters),
+including the JSON envelope and an explicit truncation marker. Oversized
+results become a JSON envelope with a serialized prefix in `preview`; request
+a smaller limit if the omitted portion is needed. Both tools reuse the daemon's
 existing Slack transport and bot token; posting uses `chat.postMessage`.
 
 History scopes depend on conversation type: `channels:history`,

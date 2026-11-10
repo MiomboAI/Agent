@@ -25,6 +25,8 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "tmux_kill",
     "config_get",
     "config_set",
+    "conversation_read",
+    "conversation_post",
     "present_choices",
 ];
 

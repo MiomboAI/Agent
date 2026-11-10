@@ -9,8 +9,13 @@
 # present_choices buttons can be clicked — with Socket Mode the
 # clicks arrive over the same connection, no request URL is needed.
 # Bridge channels additionally use the message.channels event, which
-# requires the channels:history scope — the scope gates the event
-# subscription; the service never reads channel history. For an app
+# requires the channels:history scope. Cross-session reads use
+# conversations.history (channels and DMs) and conversations.replies
+# (threads). channels:history and im:history cover public channels and
+# DMs; groups:history and mpim:history cover private channels and group
+# DMs. Adding scopes to this file does not grant them to an installed
+# app: Derek must approve/reinstall the live Slack app before reads
+# requiring those scopes can work. For an app
 # created from an older manifest, enabling Interactivity and adding
 # files:write are a one-time change in the app's settings; until then
 # buttons simply never report clicks (typed answers still work) and
@@ -36,6 +41,8 @@ oauth_config:
       - im:write
       - users:read
       - channels:history
+      - groups:history
+      - mpim:history
 settings:
   interactivity:
     is_enabled: true

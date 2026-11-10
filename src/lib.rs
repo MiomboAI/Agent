@@ -6,6 +6,7 @@
 //! the operator's step); every test runs against local fakes.
 
 pub mod app;
+pub mod conversation;
 pub mod daemon;
 pub mod detect;
 pub mod engine;

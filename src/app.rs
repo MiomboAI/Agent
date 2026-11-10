@@ -1,6 +1,7 @@
 //! The message loop, minimal: one conversation per thread, replies
 //! through the single rendering boundary, heartbeat decisions per entry.
 
+use crate::conversation::{cap_read_result, Directory, PostArgs, ReadArgs};
 use crate::detect::{detect_engines, DetectedEngine, ENGINE_NAMES};
 use crate::engine::{drive_registered_child, Engine, Turn, TurnSlot};
 use crate::gate::{request_from_args, GateClient};
@@ -103,6 +104,8 @@ pub struct App<E: Engine, T: Transport> {
     pub engine: E,
     pub transport: T,
     pub conversations: std::sync::Mutex<Conversations>,
+    /// Slack destinations observed before an engine has returned a session ID.
+    observed_conversations: std::sync::Mutex<Directory>,
     pub supervision: std::sync::Mutex<Supervision>,
     pub tmux: Tmux,
     /// Canonical launch gate. Tests use a local fake with the same closed contract.
@@ -137,6 +140,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             engine,
             transport,
             conversations: std::sync::Mutex::new(conversations),
+            observed_conversations: std::sync::Mutex::new(Directory::default()),
             supervision: std::sync::Mutex::new(supervision),
             tmux: Tmux::new(&prefix),
             gate: GateClient::from_env(),
@@ -162,6 +166,19 @@ impl<E: Engine, T: Transport> App<E, T> {
 
     pub fn conversations(&self) -> std::sync::MutexGuard<'_, Conversations> {
         self.conversations.lock().expect("conversations lock poisoned")
+    }
+
+    /// Snapshot only daemon-owned membership; model arguments never add entries.
+    fn conversation_directory(&self) -> Directory {
+        let bridge = self.config().bridge_channel_id.clone();
+        let mut directory = Directory::new(&self.conversations(), bridge.as_deref());
+        directory.merge(&self.observed_conversations.lock().expect("conversation directory lock poisoned"));
+        directory
+    }
+
+    fn observe_conversation(&self, channel: &str, thread_ts: Option<&str>, dm_label: Option<&str>) {
+        self.observed_conversations.lock().expect("conversation directory lock poisoned")
+            .observe(channel, thread_ts, dm_label);
     }
 
     pub fn supervision(&self) -> std::sync::MutexGuard<'_, Supervision> {
@@ -408,6 +425,9 @@ impl<E: Engine, T: Transport> App<E, T> {
         recap: &str,
         slot: TurnSlot,
     ) -> Result<Turn, String> {
+        // Refresh even resumed turns and tool follow-ups: another worker may
+        // have observed a new conversation since this model session started.
+        let prompt = format!("{prompt}\n\n{}", self.conversation_directory().prompt_context());
         let conv = self.conversations().get(key).cloned();
         self.engine.apply_config(&self.config());
         let workdir = self.thread_workdir(key);
@@ -416,12 +436,12 @@ impl<E: Engine, T: Transport> App<E, T> {
             this.record_turn(key, &turn);
             Ok(turn)
         };
-        match attempt(self, prompt, conv.as_deref()) {
+        match attempt(self, &prompt, conv.as_deref()) {
             Ok(t) => Ok(t),
             Err(e) => {
                 eprintln!("engine turn failed, retrying once: {e}");
                 std::thread::sleep(self.engine_retry_delay);
-                match attempt(self, prompt, conv.as_deref()) {
+                match attempt(self, &prompt, conv.as_deref()) {
                     Ok(t) => Ok(t),
                     Err(e2) => {
                         if conv.is_none() {
@@ -722,7 +742,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             let instruction = if wrap_up {
                 "\nYou have been working on this for several minutes and the user has had no word from you. End this turn NOW with a brief message to the user, in your own words, that the work is under way and what you are attending to. Do not call a tool this turn. You will be prompted again when there is progress to check, steer, or report."
             } else {
-                "\nIf another tmux action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user."
+                "\nIf another tool action is required, reply with exactly one AGENT_TOOL_CALL line and nothing else. Otherwise, reply with your final answer to the user."
             };
             let followup = format!("[Tool result: {}]\n{result_json}{instruction}{pending_note}", call.tool);
             pending_note.clear();
@@ -951,15 +971,47 @@ impl<E: Engine, T: Transport> App<E, T> {
             "tmux_kill" => self.tool_tmux_kill(&call.args),
             "config_get" => Ok(self.tool_config_get()),
             "config_set" => self.tool_config_set(&call.args),
+            "conversation_read" => self.tool_conversation_read(&call.args),
+            "conversation_post" => self.tool_conversation_post(&call.args),
             "present_choices" => {
                 Err("present_choices is only available inside a conversation".to_string())
             }
             other => return json!({ "error": format!("unknown tool: {other}") }),
         };
-        match result {
+        let value = match result {
             Ok(v) => v,
             Err(e) => json!({ "error": e }),
+        };
+        if call.tool == "conversation_read" {
+            cap_read_result(value)
+        } else {
+            value
         }
+    }
+
+    fn tool_conversation_read(&self, args: &Value) -> Result<Value, String> {
+        let args = ReadArgs::parse(args)?;
+        let target = self.conversation_directory().resolve(&args.conversation)?;
+        let history = self.transport.conversation_history(
+            &target.channel, target.thread_ts.as_deref(), args.limit, args.cursor.as_deref(),
+        )?;
+        Ok(json!({
+            "conversation": target.identifier(),
+            "order": if target.thread_ts.is_some() { "oldest_first" } else { "newest_first" },
+            "history": history,
+        }))
+    }
+
+    fn tool_conversation_post(&self, args: &Value) -> Result<Value, String> {
+        let args = PostArgs::parse(args)?;
+        let target = self.conversation_directory().resolve(&args.conversation)?;
+        let ts = self.transport.post_returning_ts(Outgoing::Message {
+            channel: target.channel.clone(),
+            thread_ts: target.thread_ts.clone(),
+            text: to_slack_mrkdwn(&args.text),
+            markdown: None,
+        })?;
+        Ok(json!({ "ok": true, "conversation": target.identifier(), "ts": ts }))
     }
 
     fn tool_tmux_create(
@@ -1552,6 +1604,11 @@ impl<E: Engine, T: Transport> App<E, T> {
     /// and placeholders, but still persists conversation and supervision.
     /// Routing filters bot messages upstream, preventing reply chains.
     pub fn handle_inbound(&self, msg: &InboundMessage) -> Result<HandleOutcome, String> {
+        self.observe_conversation(
+            &msg.channel,
+            if msg.is_dm { msg.reply_thread_ts.as_deref() } else { Some(&msg.thread_root) },
+            msg.is_dm.then_some(msg.user_name.as_deref().unwrap_or(&msg.user)),
+        );
         if msg.is_bridge && msg.is_addressed_to_other {
             eprintln!("bridge skip addressed to another agent key={}", msg.key);
             return Ok(HandleOutcome::Skipped);
@@ -1601,6 +1658,10 @@ impl<E: Engine, T: Transport> App<E, T> {
         bridge_non_mention: bool,
         kind: TurnKind,
     ) -> Result<HandleOutcome, String> {
+        if kind == TurnKind::User {
+            let observed_thread = if channel.starts_with('D') { thread_ts } else { thread_root.or(thread_ts) };
+            self.observe_conversation(channel, observed_thread, speaker);
+        }
         // Top-level bridge replies post to the channel, but status belongs
         // to the incoming message's thread root.
         let status_thread = thread_root.or(thread_ts);

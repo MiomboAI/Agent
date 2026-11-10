@@ -18,6 +18,15 @@ const KEY: &str = "secondary-cron";
 const CHANNEL: &str = "CBRIDGE";
 const PROMPT: &str = "Check in with the crew and report progress.";
 
+fn prompt_without_directory(prompt: &str) -> &str {
+    let (instruction, directory) = prompt
+        .split_once("\n\n[Known Slack conversations]\n")
+        .expect("cron turns receive the current conversation directory");
+    assert!(directory.starts_with("conversation_read args: "));
+    assert!(directory.contains("\nconversation_post args: "));
+    instruction
+}
+
 #[derive(Debug, Clone)]
 struct EngineCall {
     prompt: String,
@@ -167,7 +176,7 @@ fn cron_uses_front_slot_and_resumes_its_persisted_conversation() {
     assert!(calls[0].prompt.contains("cron-test-persona"));
     assert!(calls[0].prompt.contains(PROMPT));
     assert_eq!(calls[0].conversation_id, None);
-    assert_eq!(calls[1].prompt, PROMPT);
+    assert_eq!(prompt_without_directory(&calls[1].prompt), PROMPT);
     assert_eq!(
         calls[1].conversation_id.as_deref(),
         Some("cron-conversation")
@@ -187,7 +196,7 @@ fn cron_uses_front_slot_and_resumes_its_persisted_conversation() {
         .expect("cron after restart");
     let resumed = resumed_calls.lock().expect("calls lock");
     assert_eq!(resumed.len(), 1);
-    assert_eq!(resumed[0].prompt, PROMPT);
+    assert_eq!(prompt_without_directory(&resumed[0].prompt), PROMPT);
     assert_eq!(
         resumed[0].conversation_id.as_deref(),
         Some("cron-conversation")
