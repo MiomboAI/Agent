@@ -120,8 +120,9 @@ bounded page request and preserves Slack's pagination metadata. Pass its
 thread replies; the default thread page does not imply the latest or entire
 thread was read. Results are capped at `TOOL_RESULT_CAP` (14,000 characters),
 including the JSON envelope and an explicit truncation marker. Oversized
-results become a JSON envelope with a serialized prefix in `preview`; request
-a smaller limit if the omitted portion is needed. Both tools reuse the daemon's
+results become a JSON envelope with a serialized prefix in `preview`, while
+preserving the destination, ordering and pagination metadata; request a
+smaller limit if the omitted portion is needed. Both tools reuse the daemon's
 existing Slack transport and bot token; posting uses `chat.postMessage`.
 
 History scopes depend on conversation type: `channels:history`,
