@@ -804,6 +804,7 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
     rx: mpsc::Receiver<DaemonEvent>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
+    let socket_liveness = client.as_ref().map(SocketModeClient::liveness);
     let heartbeat = daemon::spawn_heartbeat_thread(
         tx.clone(),
         Arc::clone(&stop),
@@ -849,7 +850,7 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
     // Local `tx` clones live in the threads; dropping ours lets the
     // loop notice if all producer threads ever end.
     drop(tx);
-    let result = daemon::run(app, rx, Arc::clone(&stop));
+    let result = daemon::run_with_socket_liveness(app, rx, Arc::clone(&stop), socket_liveness);
     stop.store(true, Ordering::Relaxed);
     let _ = heartbeat.join();
     if let Some(h) = secondary_cron {

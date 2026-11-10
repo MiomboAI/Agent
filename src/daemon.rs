@@ -149,6 +149,21 @@ fn is_quota_error(msg: &str) -> bool {
     m.contains("usage limit") || m.contains("quota exceeded") || m.contains("429")
 }
 
+const SOCKET_WATCHDOG_THRESHOLD: Duration = Duration::from_secs(600);
+
+fn check_socket_liveness(
+    liveness: &crate::transport::SocketLiveness,
+    now: Instant,
+    threshold: Duration,
+) {
+    let idle = liveness.idle_at(now);
+    if idle > threshold && liveness.request_reconnect() {
+        eprintln!(
+            "daemon: WARNING socket liveness: no inbound frame for {idle:?} exceeds {threshold:?} threshold; forcing reconnect"
+        );
+    }
+}
+
 /// Run the service loop until `stop` is set or every event sender is
 /// gone. Turns are enqueued per conversation key (the JS `enqueue`):
 /// one turn at a time per conversation, in message order, while
@@ -161,6 +176,20 @@ fn is_quota_error(msg: &str) -> bool {
 /// wording). On shutdown, in-flight workers are left detached — the
 /// JS exit is immediate too.
 pub fn run<E, T>(app: App<E, T>, events: Receiver<DaemonEvent>, stop: Arc<AtomicBool>) -> Result<(), String>
+where
+    E: Engine + Send + Sync + 'static,
+    T: Transport + Send + Sync + 'static,
+{
+    run_with_socket_liveness(app, events, stop, None)
+}
+
+/// [`run`] with a socket watchdog checked on every heartbeat tick.
+pub fn run_with_socket_liveness<E, T>(
+    app: App<E, T>,
+    events: Receiver<DaemonEvent>,
+    stop: Arc<AtomicBool>,
+    socket_liveness: Option<Arc<crate::transport::SocketLiveness>>,
+) -> Result<(), String>
 where
     E: Engine + Send + Sync + 'static,
     T: Transport + Send + Sync + 'static,
@@ -283,6 +312,9 @@ where
                 );
             }
             Ok(DaemonEvent::HeartbeatTick) => {
+                if let Some(liveness) = &socket_liveness {
+                    check_socket_liveness(liveness, Instant::now(), SOCKET_WATCHDOG_THRESHOLD);
+                }
                 for key in app.heartbeat_tick_jobs(now_ms()) {
                     dispatch(key.clone(), Job::Heartbeat(key), &mut queues, &mut active);
                 }
@@ -316,4 +348,24 @@ where
     }
     eprintln!("daemon: stopping");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_forces_reconnect_after_threshold() {
+        let liveness = crate::transport::SocketLiveness::new();
+        let last_io = Instant::now();
+        liveness.note_io_at(last_io);
+        check_socket_liveness(&liveness, last_io + SOCKET_WATCHDOG_THRESHOLD, SOCKET_WATCHDOG_THRESHOLD);
+        assert!(!liveness.reconnect_requested(), "the idle time must exceed the threshold");
+        check_socket_liveness(
+            &liveness,
+            last_io + SOCKET_WATCHDOG_THRESHOLD + Duration::from_millis(1),
+            SOCKET_WATCHDOG_THRESHOLD,
+        );
+        assert!(liveness.reconnect_requested(), "stale socket is forcibly reconnected");
+    }
 }
