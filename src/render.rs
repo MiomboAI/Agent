@@ -36,8 +36,10 @@ pub fn plan_post(raw: &str) -> PostPlan {
     if clean.trim().is_empty() {
         return PostPlan::Empty;
     }
-    if has_markdown_table(&stripped) && clean.chars().count() <= MAX_SLACK_TEXT {
-        let markdown: String = stripped.trim().chars().take(12000).collect();
+    if has_markdown_table(&stripped) && clean.chars().count() <= MAX_SLACK_TEXT
+        && stripped.trim().chars().count() <= 12000
+    {
+        let markdown = stripped.trim().to_string();
         return PostPlan::MarkdownBlock { fallback: clean, markdown };
     }
     let chunks = chunk_text(&clean);
@@ -410,17 +412,41 @@ mod tests {
 
     #[test]
     fn chunk_boundaries_do_not_split_model_emitted_mentions() {
-        let mention = "<@U0CD9PCJ39V>";
-        for offset in 1..mention.len() {
-            let prefix = "a".repeat(MAX_SLACK_TEXT - offset);
-            let raw = format!("{prefix}{mention} please reply.");
-            let PostPlan::TextChunks(chunks) = plan_post(&raw) else {
-                panic!("expected text chunks");
-            };
-            assert_eq!(chunks.concat(), raw, "split offset {offset}");
-            assert!(chunks.iter().any(|chunk| chunk.contains(mention)), "split offset {offset}");
-            assert!(chunks.iter().all(|chunk| chunk.chars().count() <= MAX_SLACK_TEXT));
+        for (mention, padding) in [("<@U0CD9PCJ39V>", "a"), ("<@W1234567890>", "雪")] {
+            for offset in 1..mention.len() {
+                let prefix = padding.repeat(MAX_SLACK_TEXT - offset);
+                let raw = format!("{prefix}{mention} please reply.");
+                let PostPlan::TextChunks(chunks) = plan_post(&raw) else {
+                    panic!("expected text chunks");
+                };
+                assert_eq!(chunks.concat(), raw, "split offset {offset}");
+                assert!(chunks.iter().any(|chunk| chunk.contains(mention)), "split offset {offset}");
+                assert!(chunks.iter().all(|chunk| chunk.chars().count() <= MAX_SLACK_TEXT));
+            }
         }
+    }
+
+    #[test]
+    fn oversized_raw_table_uses_converted_text_without_truncating_mentions() {
+        let raw = format!("| Person | Reply |\n| {} | --- |\n| <@U0CD9PCJ39V> | Ready |", "-".repeat(12000));
+        assert!(raw.chars().count() > 12000);
+        assert_eq!(plan_post(&raw), PostPlan::TextChunks(vec![
+            "*Person — Reply*\n<@U0CD9PCJ39V> — Ready".into(),
+        ]));
+    }
+
+    #[test]
+    fn file_plan_preserves_mentions_in_content_lead_and_fallback_chunks() {
+        let mention = "<@W1234567890>";
+        let names = "@Picard @channel @here @everyone";
+        let raw = format!("{mention} {names}\n{}", "雪".repeat(MAX_SLACK_TEXT * 2));
+        let PostPlan::FileAttach { full, lead, chunks } = plan_post(&raw) else {
+            panic!("expected file attachment");
+        };
+        assert_eq!(full, raw);
+        assert!(lead.starts_with(&format!("{mention} {names}\n")));
+        assert_eq!(lead, chunks[0]);
+        assert_eq!(chunks.concat(), raw);
     }
 
     #[test]

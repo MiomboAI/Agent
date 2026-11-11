@@ -819,6 +819,36 @@ fn present_choices_posts_buttons_and_click_round_trips() {
 }
 
 #[test]
+fn chosen_option_preserves_mentions_without_automatic_broadcast_parsing() {
+    let option = "<@U0CD9PCJ39V> @Picard @channel @here @everyone";
+    let directive = format!("AGENT_TOOL_CALL {}", serde_json::json!({
+        "tool": "present_choices",
+        "args": {"question": "Choose the label.", "options": [option, "Other label"]},
+    }));
+    let (app, _prompts, transport, dir) = scripted_app(
+        "choices-mention-label", &[&directive, "Awaiting your choice.", "Choice recorded."],
+    );
+    app.handle_inbound(&inbound_dm("show the labels")).expect("choices turn");
+    let (text, blocks) = posted_blocks(&transport);
+    assert_eq!(blocks[1]["elements"][0]["text"]["text"], option);
+    let payload = serde_json::json!({
+        "user": {"id": "U1"},
+        "channel": {"id": "D1"},
+        "message": {"ts": choice_record_ts(&dir), "text": text, "blocks": blocks},
+        "actions": [{"action_id": "agent_choice", "value": blocks[1]["elements"][0]["value"]}],
+    });
+    app.handle_block_action(&payload, "UBOT", Some("Derek"))
+        .expect("block action").expect("actionable choice");
+    let updates = transport.updates();
+    assert_eq!(updates.len(), 1);
+    let verdict = updates[0].blocks.as_array().expect("updated blocks")
+        .last().expect("verdict block");
+    assert_eq!(verdict["elements"][0]["text"], format!("✓ *Derek* chose: *{option}*"));
+    assert_eq!(verdict["elements"][0]["verbatim"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn present_choices_validation_and_typed_answer() {
     let (app, _prompts, transport, dir) = scripted_app(
         "choices-validate",

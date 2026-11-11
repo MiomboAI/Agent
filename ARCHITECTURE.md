@@ -4,7 +4,9 @@ One binary, std threads, no async runtime. The modules:
 
 | Module | Role |
 | --- | --- |
-| `transport.rs` | Slack Socket Mode: `apps.connections.open`, envelope acks, reconnect with capped backoff, `chat.postMessage` / `chat.update` / `files.uploadV2`, `users.info` name cache, thread status. |
+| `transport.rs` | Slack Socket Mode: `apps.connections.open`, envelope acks, reconnect with capped backoff, `chat.postMessage` / `chat.update` / `files.uploadV2`, `users.info`, paginated `users.list`, thread status. |
+| `conversation.rs` | Known conversation directory, membership checks, and cross-conversation tool arguments. |
+| `people.rs` | Workspace identities, roster refresh policy, and people context supplied alongside the conversation directory. |
 | `daemon.rs` | Service entry: `--daemon` / `--daemon --mock`, Socket Mode thread + heartbeat thread + secondary-cron loop, graceful SIGTERM/SIGINT, per-conversation FIFO turn dispatch (parallel across conversations, serial within each). |
 | `app.rs` | Turn routing and the conversation lifecycle: DMs, mentions, bridge messages, setup conversation, turn queues, fallback retry. |
 | `engine.rs` | Engine dispatch: one shared runner (stdin closed, capped output, JS error wording) plus one adapter per CLI — invocation argv, output dialect parse, resume id, served-model receipt, child TUI argv, trust-dialog keys, ready signal. |
@@ -70,6 +72,27 @@ situation, never as the agent's own limit, and is not retried
 against the dead limit.
 
 ## Cross-session awareness
+
+Every engine turn receives the conversation directory and a people roster,
+including resumed conversations, tool follow-ups, heartbeat turns, and scheduled
+turns. The roster comes from all pages of Slack `users.list` using the existing
+bot client (`users:read`). It includes active humans and bots, excluding Slackbot,
+so joining, leaving, and renaming crew members needs no code change. Display
+names fall back to real names, usernames, and finally IDs; real names and
+usernames also disambiguate nicknames and duplicate display names.
+
+The app owns the in-memory roster cache: it refreshes at the next turn after
+five minutes, retries failed refreshes after one minute, and keeps the last
+complete roster on failure with a stale notice. An initial failure leaves a
+clear unavailable notice and does not block the turn. No roster or token is
+persisted. People entries never grant access to a conversation.
+
+One short instruction tells the model to emit `<@USERID>` from the roster.
+Rendering and posting preserve those tokens, including across message chunk
+boundaries. Literal `@Name`, `@channel`, `@here`, and `@everyone` stay plain text;
+there is no outbound name rewriting or broadcast alias directory. Slack's
+automatic name parsing is disabled for mrkdwn choice blocks and is not enabled
+for top-level message text.
 
 An agent's turn is not confined to the conversation it arrived
 in. A turn — in any conversation, including a DM — may read from

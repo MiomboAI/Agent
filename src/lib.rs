@@ -12,6 +12,7 @@ pub mod detect;
 pub mod engine;
 pub mod gate;
 pub mod heartbeat;
+pub mod people;
 pub mod render;
 pub mod rules;
 pub mod secondary_cron;

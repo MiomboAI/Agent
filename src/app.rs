@@ -106,6 +106,8 @@ pub struct App<E: Engine, T: Transport> {
     pub conversations: std::sync::Mutex<Conversations>,
     /// Slack destinations observed before an engine has returned a session ID.
     observed_conversations: std::sync::Mutex<Directory>,
+    /// People are context data, separate from conversation posting permissions.
+    people: std::sync::Mutex<crate::people::Directory>,
     pub supervision: std::sync::Mutex<Supervision>,
     pub tmux: Tmux,
     /// Canonical launch gate. Tests use a local fake with the same closed contract.
@@ -141,6 +143,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             transport,
             conversations: std::sync::Mutex::new(conversations),
             observed_conversations: std::sync::Mutex::new(Directory::default()),
+            people: std::sync::Mutex::new(crate::people::Directory::default()),
             supervision: std::sync::Mutex::new(supervision),
             tmux: Tmux::new(&prefix),
             gate: GateClient::from_env(),
@@ -179,6 +182,14 @@ impl<E: Engine, T: Transport> App<E, T> {
     fn observe_conversation(&self, channel: &str, thread_ts: Option<&str>, dm_label: Option<&str>) {
         self.observed_conversations.lock().expect("conversation directory lock poisoned")
             .observe(channel, thread_ts, dm_label);
+    }
+
+    fn people_context(&self) -> String {
+        let mut people = self.people.lock().expect("people directory lock poisoned");
+        if let Err(error) = people.refresh(Instant::now, || self.transport.workspace_people()) {
+            eprintln!("Slack people refresh failed: {error}");
+        }
+        people.prompt_context()
     }
 
     pub fn supervision(&self) -> std::sync::MutexGuard<'_, Supervision> {
@@ -427,7 +438,8 @@ impl<E: Engine, T: Transport> App<E, T> {
     ) -> Result<Turn, String> {
         // Refresh even resumed turns and tool follow-ups: another worker may
         // have observed a new conversation since this model session started.
-        let prompt = format!("{prompt}\n\n{}", self.conversation_directory().prompt_context());
+        let prompt = format!("{prompt}\n\n{}\n{}",
+            self.conversation_directory().prompt_context(), self.people_context());
         let conv = self.conversations().get(key).cloned();
         self.engine.apply_config(&self.config());
         let workdir = self.thread_workdir(key);
@@ -890,6 +902,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             "elements": [{
                 "type": "mrkdwn",
                 "text": format!("✓ *{}* chose: *{}*", name, act.option.replace('*', "")),
+                "verbatim": true,
             }],
         }));
         let text = if act.message_text.is_empty() {

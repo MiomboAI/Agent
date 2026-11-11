@@ -203,6 +203,12 @@ started with.
 4. The reply renders (chunks, tables, file attach) and posts to
    the thread; the thread status refreshes; state saves.
 
+Every turn also receives the known conversation directory and a runtime Slack
+people roster (`users.list`, requiring `users:read`). The roster refreshes every
+five minutes on demand and retains its last complete snapshot if Slack is
+temporarily unavailable. Agents can mention people with `<@USERID>` from that
+roster; literal `@Name` is left as plain text. No broadcast mentions are added.
+
 State lives in `state/`: `conversations.json`,
 `supervision.json`, `choices.json`, `setup.json`, and per-session
 tmux metadata (birth engine, model, effort). The heartbeat ticks

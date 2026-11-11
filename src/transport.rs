@@ -12,7 +12,9 @@
 //! escalation and chunking happen there), and this module only turns it
 //! into a `chat.postMessage` call.
 
+use crate::people::Person;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,12 @@ pub struct MessageUpdate {
 
 pub trait Transport {
     fn post(&self, msg: Outgoing) -> Result<(), String>;
+
+    /// Read active workspace people with the same client used for conversations.
+    /// Directory caching and prompt presentation belong to the turn context.
+    fn workspace_people(&self) -> Result<Vec<Person>, String> {
+        Ok(Vec::new())
+    }
 
     /// Read a bounded history page for an already-authorized conversation.
     /// Channel/DM history is newest first; a thread page is oldest first.
@@ -137,13 +145,16 @@ pub struct HistoryCall {
     pub cursor: Option<String>,
 }
 
+type MockResponse<T> = Arc<Mutex<Option<Result<T, String>>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct MockTransport {
     posted: Arc<Mutex<Vec<Outgoing>>>,
     status_calls: Arc<Mutex<Vec<StatusCall>>>,
     updates: Arc<Mutex<Vec<MessageUpdate>>>,
     history_calls: Arc<Mutex<Vec<HistoryCall>>>,
-    history_response: Arc<Mutex<Option<Result<Value, String>>>>,
+    history_response: MockResponse<Value>,
+    people_response: MockResponse<Vec<Person>>,
 }
 
 impl MockTransport {
@@ -166,12 +177,22 @@ impl MockTransport {
         *self.history_response.lock().expect("mock transport lock poisoned") = Some(response);
     }
 
+    /// Configure the workspace roster without contacting Slack.
+    pub fn set_people_response(&self, response: Result<Vec<Person>, String>) {
+        *self.people_response.lock().expect("mock transport lock poisoned") = Some(response);
+    }
+
     pub fn history_calls(&self) -> Vec<HistoryCall> {
         self.history_calls.lock().expect("mock transport lock poisoned").clone()
     }
 }
 
 impl Transport for MockTransport {
+    fn workspace_people(&self) -> Result<Vec<Person>, String> {
+        self.people_response.lock().expect("mock transport lock poisoned")
+            .clone().unwrap_or_else(|| Ok(Vec::new()))
+    }
+
     fn post(&self, msg: Outgoing) -> Result<(), String> {
         self.posted.lock().expect("mock transport lock poisoned").push(msg);
         Ok(())
@@ -588,32 +609,72 @@ impl SlackApi {
         cursor: Option<&str>,
     ) -> Result<Value, String> {
         let method = if thread_ts.is_some() { "conversations.replies" } else { "conversations.history" };
+        let mut parameters = vec![("channel", channel.to_string()), ("limit", limit.to_string())];
+        if let Some(ts) = thread_ts {
+            parameters.push(("ts", ts.to_string()));
+        }
+        if let Some(cursor) = cursor {
+            parameters.push(("cursor", cursor.to_string()));
+        }
+        let data = self.get(method, &parameters)?;
+        if !data.get("messages").is_some_and(Value::is_array) {
+            return Err(format!("{method}: missing messages array in response"));
+        }
+        Ok(data)
+    }
+
+    /// Read every users.list page; never publish a partial roster on failure.
+    /// Includes active humans and bots so crew changes need no checked-in IDs.
+    pub fn workspace_people(&self) -> Result<Vec<Person>, String> {
+        let mut people = BTreeMap::new();
+        let mut cursor = String::new();
+        let mut seen_cursors = BTreeSet::new();
+        // Bound malformed pagination even if every response invents a new cursor.
+        for _ in 0..100 {
+            let mut parameters = vec![("limit", "200".to_string())];
+            if !cursor.is_empty() {
+                parameters.push(("cursor", cursor));
+            }
+            let data = self.get("users.list", &parameters)?;
+            let members = data["members"].as_array()
+                .ok_or("users.list: missing members array in response")?;
+            for member in members {
+                if let Some(person) = Person::from_slack(member)? {
+                    people.insert(person.id.clone(), person);
+                }
+            }
+            cursor = match &data["response_metadata"]["next_cursor"] {
+                Value::Null => String::new(),
+                Value::String(cursor) => cursor.trim().to_string(),
+                _ => return Err("users.list: invalid pagination cursor".into()),
+            };
+            if cursor.is_empty() {
+                return Ok(people.into_values().collect());
+            }
+            if !seen_cursors.insert(cursor.clone()) {
+                return Err("users.list: repeated pagination cursor".into());
+            }
+        }
+        Err("users.list: pagination exceeded 100 pages".into())
+    }
+
+    /// GET with URL-encoded parameters and the same bounded retry as POST.
+    fn get(&self, method: &str, parameters: &[(&str, String)]) -> Result<Value, String> {
         let url = format!("{}/{method}", self.base_url);
         for attempt in 0..2 {
-            // replies only accepts form-encoded parameters. GET supports both
-            // methods and keeps credentials in the header, out of the URL.
             let mut request = self.agent.get(&url)
-                .set("Authorization", &format!("Bearer {}", self.bot_token))
-                .query("channel", channel)
-                .query("limit", &limit.to_string());
-            if let Some(ts) = thread_ts {
-                request = request.query("ts", ts);
-            }
-            if let Some(cursor) = cursor {
-                request = request.query("cursor", cursor);
+                .set("Authorization", &format!("Bearer {}", self.bot_token));
+            for (name, value) in parameters {
+                request = request.query(name, value);
             }
             let (data, retry_after) = read_api_response(method, request.call())?;
             if data.get("ok").and_then(Value::as_bool) == Some(true) {
-                if !data.get("messages").is_some_and(Value::is_array) {
-                    return Err(format!("{method}: missing messages array in response"));
-                }
                 return Ok(data);
             }
             let error = str_field(&data, "error").unwrap_or("unknown_error");
             if error != "ratelimited" || attempt != 0 {
                 return Err(format!("{method} failed: {error}"));
             }
-            // Match the bounded retry used by other calls on this SlackApi.
             let wait_s = retry_after.as_deref().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).min(10);
             std::thread::sleep(Duration::from_secs(wait_s));
         }
@@ -763,6 +824,10 @@ impl RealSlackTransport {
 }
 
 impl Transport for RealSlackTransport {
+    fn workspace_people(&self) -> Result<Vec<Person>, String> {
+        self.api.workspace_people()
+    }
+
     fn post(&self, msg: Outgoing) -> Result<(), String> {
         if let Outgoing::FileUpload { channel, thread_ts, filename, content, initial_comment } =
             &msg
