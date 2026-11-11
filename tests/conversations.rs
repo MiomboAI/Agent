@@ -305,6 +305,52 @@ fn inbound_dm() -> InboundMessage {
 }
 
 #[test]
+fn model_mentions_and_literal_names_survive_replies_and_conversation_posts() {
+    let root = TestRoot::new();
+    let reply = "<@U0CD9PCJ39V> @Picard @channel @here @everyone";
+    let engine = ScriptedEngine::new(&[
+        r#"AGENT_TOOL_CALL {"tool":"conversation_post","args":{"conversation":"bridge","text":"<@U0CD9PCJ39V> @Picard @channel @here @everyone"}}"#,
+        reply,
+    ]);
+    let app = App::new(root.config(), engine, MockTransport::default()).expect("app");
+    app.handle_inbound(&inbound_dm()).expect("mention turn");
+    let posted = app.transport.posted();
+    assert_eq!(posted.len(), 2);
+    assert_message(&posted[0], "CBRIDGE", None, reply);
+    assert_message(&posted[1], "DORIGIN", None, reply);
+}
+
+#[test]
+fn conversation_post_preserves_mentions_in_the_slack_request_body() {
+    let root = TestRoot::new();
+    let (base, captured) = http::fake_http::<8192>(vec![(
+        200,
+        String::new(),
+        json!({"ok":true,"ts":"1.2"}).to_string(),
+    )]);
+    let app = App::new(
+        root.config(),
+        MockEngine { reply: String::new() },
+        RealSlackTransport::with_base_url("test-bot-token".into(), base),
+    ).expect("app with local Slack API");
+    let text = "<@U0CD9PCJ39V> @Picard @channel @here @everyone";
+    let result = app.execute_tool(
+        &call("conversation_post", json!({"conversation":"bridge","text":text})),
+        None,
+        None,
+    );
+    assert_success(&result);
+    let requests = captured.lock().expect("captured HTTP");
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].request_line.starts_with("POST /chat.postMessage "));
+    let body: Value = serde_json::from_str(&requests[0].body).expect("Slack post body");
+    assert_eq!(body["text"], text);
+    assert_eq!(body["channel"], "CBRIDGE");
+    assert_ne!(body["link_names"], true);
+    assert_ne!(body["link_names"], 1);
+}
+
+#[test]
 fn dm_read_and_cross_post_leave_own_reply_and_engine_session_in_place() {
     let root = TestRoot::new();
     let engine = ScriptedEngine::new(&[

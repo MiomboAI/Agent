@@ -300,6 +300,27 @@ pub fn strip_tool_markup(text: &str) -> String {
     collapse.replace_all(&out, "\n\n").trim().to_string()
 }
 
+/// Move a split before a Slack user mention so each token stays in one message.
+fn mention_safe_cut(chars: &[char], cut: usize) -> usize {
+    let Some(start) = chars[..cut].iter().rposition(|c| *c == '<') else {
+        return cut;
+    };
+    let candidate = &chars[start..];
+    if start == 0 || !candidate.starts_with(&['<', '@'])
+        || !matches!(candidate.get(2), Some('U' | 'W'))
+    {
+        return cut;
+    }
+    let Some(end) = candidate.iter().position(|c| *c == '>') else {
+        return cut;
+    };
+    if start + end >= cut && candidate[2..end].iter().all(char::is_ascii_alphanumeric) {
+        start
+    } else {
+        cut
+    }
+}
+
 pub fn chunk_text(text: &str) -> Vec<String> {
     let rest = text.trim();
     if rest.is_empty() {
@@ -314,6 +335,7 @@ pub fn chunk_text(text: &str) -> Vec<String> {
             Some(p) if p >= (MAX_SLACK_TEXT as f64 * 0.4) as usize => p,
             _ => MAX_SLACK_TEXT,
         };
+        let cut = mention_safe_cut(&chars, cut);
         let head: String = chars[..cut].iter().collect();
         chunks.push(head.trim().to_string());
         let tail: String = chars[cut..].iter().collect();
@@ -355,6 +377,50 @@ mod tests {
         let once = sanitize_for_user("**twice** [x](https://e.dev)");
         assert_eq!(once, "*twice* <https://e.dev|x>");
         assert_eq!(sanitize_for_user(&once), once);
+    }
+
+    #[test]
+    fn model_emitted_mentions_survive_rendering_and_tool_markup_stripping() {
+        let prose = "<@U0CD9PCJ39V> please ask <@U0CDAAANRFH> for **one word**.";
+        let rendered = "<@U0CD9PCJ39V> please ask <@U0CDAAANRFH> for *one word*.";
+        let raw = format!("<think>private reasoning</think>\n{prose}");
+        assert_eq!(strip_tool_markup(&raw), prose);
+        assert_eq!(to_slack_mrkdwn(prose), rendered);
+        assert_eq!(plan_post(&raw), PostPlan::TextChunks(vec![rendered.into()]));
+    }
+
+    #[test]
+    fn literal_names_and_broadcast_names_are_never_rewritten() {
+        for text in ["@Picard", "@Riker", "@channel", "@here", "@everyone"] {
+            assert_eq!(strip_tool_markup(text), text);
+            assert_eq!(to_slack_mrkdwn(text), text);
+            assert_eq!(plan_post(text), PostPlan::TextChunks(vec![text.into()]));
+        }
+    }
+
+    #[test]
+    fn table_mentions_survive_in_markdown_and_fallback() {
+        let raw = "| Person | Reply |\n| --- | --- |\n| <@U0CD9PCJ39V> | @Picard @channel @here @everyone |";
+        let PostPlan::MarkdownBlock { fallback, markdown } = plan_post(raw) else {
+            panic!("expected table posting plan");
+        };
+        assert_eq!(markdown, raw);
+        assert_eq!(fallback, "*Person — Reply*\n<@U0CD9PCJ39V> — @Picard @channel @here @everyone");
+    }
+
+    #[test]
+    fn chunk_boundaries_do_not_split_model_emitted_mentions() {
+        let mention = "<@U0CD9PCJ39V>";
+        for offset in 1..mention.len() {
+            let prefix = "a".repeat(MAX_SLACK_TEXT - offset);
+            let raw = format!("{prefix}{mention} please reply.");
+            let PostPlan::TextChunks(chunks) = plan_post(&raw) else {
+                panic!("expected text chunks");
+            };
+            assert_eq!(chunks.concat(), raw, "split offset {offset}");
+            assert!(chunks.iter().any(|chunk| chunk.contains(mention)), "split offset {offset}");
+            assert!(chunks.iter().all(|chunk| chunk.chars().count() <= MAX_SLACK_TEXT));
+        }
     }
 
     #[test]
