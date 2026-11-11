@@ -69,6 +69,20 @@ pub struct MessageUpdate {
 pub trait Transport {
     fn post(&self, msg: Outgoing) -> Result<(), String>;
 
+    /// Read a bounded history page for an already-authorized conversation.
+    /// Channel/DM history is newest first; a thread page is oldest first.
+    /// Pagination fields are preserved; `cursor` requests a subsequent page.
+    /// The caller must enforce membership and a limit between 1 and 100.
+    fn conversation_history(
+        &self,
+        _channel: &str,
+        _thread_ts: Option<&str>,
+        _limit: usize,
+        _cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        Err("conversation history unsupported by this transport".to_string())
+    }
+
     /// Post and return the posted message's Slack `ts` when the
     /// transport knows it (`present_choices` keys its pending
     /// record by that ts). Default: post, ts unknown.
@@ -114,11 +128,22 @@ pub struct StatusCall {
     pub loading_messages: Vec<String>,
 }
 
+/// One recorded history read, including an optional thread destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCall {
+    pub channel: String,
+    pub thread_ts: Option<String>,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockTransport {
     posted: Arc<Mutex<Vec<Outgoing>>>,
     status_calls: Arc<Mutex<Vec<StatusCall>>>,
     updates: Arc<Mutex<Vec<MessageUpdate>>>,
+    history_calls: Arc<Mutex<Vec<HistoryCall>>>,
+    history_response: Arc<Mutex<Option<Result<Value, String>>>>,
 }
 
 impl MockTransport {
@@ -135,12 +160,41 @@ impl MockTransport {
     pub fn updates(&self) -> Vec<MessageUpdate> {
         self.updates.lock().expect("mock transport lock poisoned").clone()
     }
+
+    /// Configure history data or a transport error without contacting Slack.
+    pub fn set_history_response(&self, response: Result<Value, String>) {
+        *self.history_response.lock().expect("mock transport lock poisoned") = Some(response);
+    }
+
+    pub fn history_calls(&self) -> Vec<HistoryCall> {
+        self.history_calls.lock().expect("mock transport lock poisoned").clone()
+    }
 }
 
 impl Transport for MockTransport {
     fn post(&self, msg: Outgoing) -> Result<(), String> {
         self.posted.lock().expect("mock transport lock poisoned").push(msg);
         Ok(())
+    }
+
+    fn conversation_history(
+        &self,
+        channel: &str,
+        thread_ts: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        self.history_calls.lock().expect("mock transport lock poisoned").push(HistoryCall {
+            channel: channel.to_string(),
+            thread_ts: thread_ts.map(str::to_string),
+            limit,
+            cursor: cursor.map(str::to_string),
+        });
+        self.history_response
+            .lock()
+            .expect("mock transport lock poisoned")
+            .clone()
+            .unwrap_or_else(|| Ok(json!({"ok": true, "messages": [], "has_more": false})))
     }
 
     fn post_returning_ts(&self, msg: Outgoing) -> Result<Option<String>, String> {
@@ -522,6 +576,50 @@ impl SlackApi {
         self.call("auth.test", &json!({}))
     }
 
+    /// Read one history page using the existing bot token and HTTP client.
+    /// Threads use `conversations.replies`, oldest first; channel/DM reads use
+    /// `conversations.history`, newest first. An optional cursor advances either.
+    /// This is a transport operation: callers must authorize the destination.
+    pub fn conversation_history(
+        &self,
+        channel: &str,
+        thread_ts: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        let method = if thread_ts.is_some() { "conversations.replies" } else { "conversations.history" };
+        let url = format!("{}/{method}", self.base_url);
+        for attempt in 0..2 {
+            // replies only accepts form-encoded parameters. GET supports both
+            // methods and keeps credentials in the header, out of the URL.
+            let mut request = self.agent.get(&url)
+                .set("Authorization", &format!("Bearer {}", self.bot_token))
+                .query("channel", channel)
+                .query("limit", &limit.to_string());
+            if let Some(ts) = thread_ts {
+                request = request.query("ts", ts);
+            }
+            if let Some(cursor) = cursor {
+                request = request.query("cursor", cursor);
+            }
+            let (data, retry_after) = read_api_response(method, request.call())?;
+            if data.get("ok").and_then(Value::as_bool) == Some(true) {
+                if !data.get("messages").is_some_and(Value::is_array) {
+                    return Err(format!("{method}: missing messages array in response"));
+                }
+                return Ok(data);
+            }
+            let error = str_field(&data, "error").unwrap_or("unknown_error");
+            if error != "ratelimited" || attempt != 0 {
+                return Err(format!("{method} failed: {error}"));
+            }
+            // Match the bounded retry used by other calls on this SlackApi.
+            let wait_s = retry_after.as_deref().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).min(10);
+            std::thread::sleep(Duration::from_secs(wait_s));
+        }
+        Err(format!("{method} failed: ratelimited"))
+    }
+
     /// `assistant.threads.setStatus`: the typing-indicator analogue.
     /// Callers treat failures as decoration (log, never fail a turn).
     pub fn set_thread_status(
@@ -680,6 +778,16 @@ impl Transport for RealSlackTransport {
         }
         self.api.call("chat.postMessage", &post_message_body(&msg))?;
         Ok(())
+    }
+
+    fn conversation_history(
+        &self,
+        channel: &str,
+        thread_ts: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Value, String> {
+        self.api.conversation_history(channel, thread_ts, limit, cursor)
     }
 
     fn post_returning_ts(&self, msg: Outgoing) -> Result<Option<String>, String> {

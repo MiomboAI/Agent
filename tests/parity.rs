@@ -803,7 +803,10 @@ fn present_choices_posts_buttons_and_click_round_trips() {
     let store_text = std::fs::read_to_string(dir.join("state/choices.json")).expect("store after");
     assert!(!store_text.contains(&msg_ts), "record deleted after the click");
     let p = prompts.lock().expect("prompts lock");
-    assert_eq!(p.last().map(String::as_str), Some("[Derek]\nYes"), "choice arrives as a typed message");
+    let (choice, directory) = p.last().expect("choice turn")
+        .split_once("\n\n[Known Slack conversations]\n").expect("fresh conversation directory");
+    assert_eq!(choice, "[Derek]\nYes", "choice arrives as a typed message without repeated persona");
+    assert!(directory.contains("- D1: \"DM with Derek\""));
     assert_eq!(posted_texts(&transport).last().map(String::as_str), Some("Proceeding, then — on it now."));
     // A choice turn counts as typing: the indicator went up again.
     let calls = transport.status_calls();
@@ -1156,7 +1159,10 @@ fn setup_conversation_full_flow_then_normal_turn() {
     let prompts = prompts.lock().expect("prompts lock");
     assert_eq!(prompts.len(), 1, "first real model turn happens after setup");
     assert!(prompts[0].contains("You are Nova, a calm research aide"), "identity in first prompt");
-    assert!(prompts[0].ends_with("[Derek]\nhello Nova"));
+    let (initial, directory) = prompts[0]
+        .split_once("\n\n[Known Slack conversations]\n").expect("fresh conversation directory");
+    assert!(initial.ends_with("[Derek]\nhello Nova"));
+    assert!(directory.contains("- D1: \"DM with Derek\""));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1458,10 +1464,13 @@ fn different_conversations_run_in_parallel_same_one_serially() {
         .collect();
     assert_eq!(serial_prompts.len(), 2);
     assert!(serial_prompts[0].contains("serial-one"), "order preserved");
+    let (continued, directory) = serial_prompts[1]
+        .split_once("\n\n[Known Slack conversations]\n").expect("fresh conversation directory");
     assert_eq!(
-        serial_prompts[1], "[Derek]\nserial-two",
+        continued, "[Derek]\nserial-two",
         "second turn continues the same conversation (no persona repeat)"
     );
+    assert!(directory.contains("- DSR: \"DM with Derek\""));
 
     stop.store(true, Ordering::Relaxed);
     drop(tx);

@@ -88,6 +88,51 @@ post in the bridge channel, the agent reads the bridge if needed
 and posts there, without needing a turn in the bridge conversation
 first.
 
+The tools take explicit JSON arguments:
+
+- `conversation_read {"conversation":"bridge","limit":20}` reads up to
+  `limit` messages (default 20, integer 1–100). An optional non-empty `cursor`
+  continues a previous page from `history.response_metadata.next_cursor`.
+- `conversation_post {"conversation":"bridge","text":"The build is ready."}`
+  posts a non-empty message as an additional action.
+
+`conversation` accepts a Slack channel or DM ID, a known thread address
+`<channel>:<thread_ts>`, the stored DM key `dm:<channel>`, or the daemon's
+`bridge` / `#bridge` alias for `BRIDGE_CHANNEL_ID`. Unknown addresses fail
+before any Slack request. Membership comes from Slack routing keys in
+`state/conversations.json` (its values are model session IDs, not Slack
+addresses), the configured bridge, and incoming conversations already
+observed by this daemon. A known thread also establishes its parent channel;
+an arbitrary thread timestamp does not establish a known thread.
+
+Every front-end model invocation receives a compact directory of allowed
+addresses, human labels and tool schemas, including resumed conversations.
+Resolution and authorization happen again in the daemon for every tool call;
+the model's directory is informative, never the authorization boundary.
+Cross-posts leave the current turn's model session, supervision and reply
+destination unchanged.
+
+Channel and DM reads use `conversations.history` (newest first). Known-thread
+reads use `conversations.replies` (root then oldest replies first), since
+channel history does not contain all thread replies. Each read makes one
+bounded page request and preserves Slack's pagination metadata. Pass its
+`next_cursor` back as `cursor` to reach subsequent pages, including newer
+thread replies; the default thread page does not imply the latest or entire
+thread was read. Results are capped at `TOOL_RESULT_CAP` (14,000 characters),
+including the JSON envelope and an explicit truncation marker. Oversized
+results become a JSON envelope with a serialized prefix in `preview`, while
+preserving the destination, ordering and pagination metadata; request a
+smaller limit if the omitted portion is needed. Both tools reuse the daemon's
+existing Slack transport and bot token; posting uses `chat.postMessage`.
+
+History scopes depend on conversation type: `channels:history`,
+`groups:history`, `im:history` and `mpim:history`. The manifest previously
+included public-channel and DM history; private-channel and group-DM history
+also need their scopes approved and the live app reinstalled by Derek.
+Manifest changes alone do not grant live permissions. Live history reads
+must be verified separately; this implementation is exercised with local
+fake Slack servers, without changing the live Slack app.
+
 ## Secondary cron
 
 Each agent may declare one independent secondary cron: a scheduled

@@ -376,7 +376,12 @@ fn second_turn_continues_without_identity() {
     app.handle_inbound(&inbound("one", true, false)).expect("first");
     app.handle_inbound(&inbound("two", true, false)).expect("second");
     let prompts = prompts.lock().expect("prompts lock");
-    assert_eq!(prompts[1], "[Derek]\ntwo", "continuing turn is just the addressed text");
+    let (addressed, directory) = prompts[1]
+        .split_once("\n\n[Known Slack conversations]\n")
+        .expect("continuing turns receive the current conversation directory");
+    assert_eq!(addressed, "[Derek]\ntwo", "continuing turn does not repeat identity");
+    assert!(directory.contains("- CBR: "), "current channel remains addressable");
+    assert!(directory.contains("- CBR:20.1: "), "current thread remains addressable");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

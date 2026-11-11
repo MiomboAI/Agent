@@ -17,6 +17,15 @@ use std::time::{Duration, Instant};
 
 const PROMPT: &str = "the boot-configured secondary instruction";
 
+fn prompt_without_directory(prompt: &str) -> &str {
+    let (instruction, directory) = prompt
+        .split_once("\n\n[Known Slack conversations]\n")
+        .expect("daemon turns receive the current conversation directory");
+    assert!(directory.starts_with("conversation_read args: "));
+    assert!(directory.contains("\nconversation_post args: "));
+    instruction
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -254,9 +263,10 @@ fn one_tick_uses_one_persistent_front_conversation_and_boot_prompt() {
         daemon.send(DaemonEvent::SecondaryCronTick);
         let call = next_call(&calls);
         assert_eq!(
-            call.prompt, PROMPT,
-            "uses the boot-configured instruction verbatim"
+            prompt_without_directory(&call.prompt), PROMPT,
+            "uses the boot-configured instruction verbatim without repeating identity"
         );
+        assert!(call.prompt.contains("- CBRIDGE: \"bridge channel\""));
         assert_eq!(
             call.slot,
             TurnSlot::Conversation,
@@ -294,7 +304,8 @@ fn no_bridge_still_runs_the_turn_and_saves_state_without_posting() {
     let daemon = RunningDaemon::start(app, control);
     daemon.send(DaemonEvent::SecondaryCronTick);
     let call = next_call(&calls);
-    assert!(call.prompt.ends_with(PROMPT));
+    assert!(prompt_without_directory(&call.prompt).ends_with(PROMPT));
+    assert!(call.prompt.ends_with("- (none)\n"), "no Slack destinations are known");
     assert_eq!(call.slot, TurnSlot::Conversation);
     wait_until(|| root.0.join("state/secondary-cron.json").exists());
     drop(daemon);
@@ -368,7 +379,8 @@ esac
     for _ in 0..2 {
         let cron = next_call(&calls);
         assert_eq!(cron.slot, TurnSlot::Conversation);
-        assert_eq!(cron.prompt, PROMPT);
+        assert_eq!(prompt_without_directory(&cron.prompt), PROMPT);
+        assert!(cron.prompt.contains("- CBRIDGE: \"bridge channel\""));
     }
     wait_until(|| transport.posted().len() == 4);
     drop(daemon);
