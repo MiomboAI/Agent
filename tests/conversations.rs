@@ -2,7 +2,10 @@
 
 use rust_supervisor_prototype::app::App;
 use rust_supervisor_prototype::engine::{Engine, MockEngine, Turn};
+use rust_supervisor_prototype::heartbeat::{Decision, HEARTBEAT_MS};
+use rust_supervisor_prototype::people::Person;
 use rust_supervisor_prototype::state::{write_json_atomic, Config};
+use rust_supervisor_prototype::tmux::Tmux;
 use rust_supervisor_prototype::tools::{ToolCall, TOOL_RESULT_CAP};
 use rust_supervisor_prototype::transport::{
     route_event, HistoryCall, InboundMessage, MockTransport, Outgoing, RealSlackTransport,
@@ -302,6 +305,155 @@ fn inbound_dm() -> InboundMessage {
     .expect("route DM");
     message.user_name = Some("Derek".into());
     message
+}
+
+const CREW_PEOPLE: [(&str, &str); 12] = [
+    ("Picard", "U0CD9PCJ39V"),
+    ("Riker", "U0CDAAANRFH"),
+    ("Data", "U0CDURCK7A8"),
+    ("Worf", "U0CDKJRRM51"),
+    ("Geordi", "U0CDD7FRP7Z"),
+    ("Seven", "U0CBR0D5CJE"),
+    ("Kimi", "U0CBBRZC2CF"),
+    ("Engineer", "U0CDR6D0VL2"),
+    ("Q", "U0CGN6PELN4"),
+    ("Troi", "U0CFRUFCJ30"),
+    ("Hemingway", "U0CFQ7HBZFX"),
+    ("Big Dog", "U0C8FCATYSU"),
+];
+
+fn crew_people() -> Vec<Person> {
+    CREW_PEOPLE.into_iter().map(|(name, id)| Person {
+        id: id.into(),
+        display_name: name.into(),
+        real_name: (name == "Big Dog").then(|| "Derek Blair".into()),
+        username: (name == "Big Dog").then(|| "derekjblair".into()),
+    }).collect()
+}
+
+fn assert_people_context(prompt: &str) {
+    let (_, people) = prompt.split_once("[Slack people]\n").expect("people roster in turn");
+    assert!(people.contains(
+        "To mention a person, emit <@USERID> using a roster ID; @Name alone is plain text and notifies nobody."
+    ));
+    for (name, id) in CREW_PEOPLE {
+        assert!(people.contains(&format!("- \"{name}\": {id}")), "missing {name}: {id}");
+    }
+    assert!(people.contains("real name \"Derek Blair\""));
+    assert!(people.contains("username \"derekjblair\""));
+    for broadcast in ["<!channel>", "<!here>", "<!everyone>"] {
+        assert!(!people.contains(broadcast), "roster must not offer {broadcast}");
+    }
+}
+
+#[test]
+fn roster_and_mention_instruction_reach_first_resumed_and_tool_followup_turns() {
+    let root = TestRoot::new();
+    let engine = ScriptedEngine::new(&[
+        r#"AGENT_TOOL_CALL {"tool":"conversation_read","args":{"conversation":"bridge"}}"#,
+        "Read the bridge.",
+        "Resumed our conversation.",
+    ]);
+    let mut app = App::new(root.config(), engine, MockTransport::default()).expect("app");
+    app.tmux = Tmux::with_bin("agent", "/usr/bin/false");
+    app.transport.set_people_response(Ok(crew_people()));
+    app.handle_inbound(&inbound_dm()).expect("first turn and follow-up");
+    app.handle_inbound(&inbound_dm()).expect("resumed turn");
+    let turns = app.engine.turns.lock().expect("recorded turns");
+    assert_eq!(turns.len(), 3);
+    assert!(turns[0].conversation_id.is_none());
+    assert_eq!(turns[1].conversation_id.as_deref(), Some("origin-session"));
+    assert_eq!(turns[2].conversation_id.as_deref(), Some("origin-session"));
+    assert!(turns[1].prompt.contains("[Tool result: conversation_read]"));
+    for turn in turns.iter() {
+        assert_people_context(&turn.prompt);
+        assert!(turn.prompt.contains("[Known Slack conversations]"));
+    }
+}
+
+#[test]
+fn scheduled_and_heartbeat_turns_receive_the_people_roster() {
+    let root = TestRoot::new();
+    let engine = ScriptedEngine::new(&["Scheduled report.", "NO_UPDATE"]);
+    let mut app = App::new(root.config(), engine, MockTransport::default()).expect("app");
+    app.tmux = Tmux::with_bin("agent", "/usr/bin/false");
+    app.transport.set_people_response(Ok(crew_people()));
+    app.handle_secondary_cron("secondary-cron", "CBRIDGE", "Check in with the crew.")
+        .expect("scheduled turn");
+    app.supervise("dm:DORIGIN", "DORIGIN", vec!["agent-finished".into()], "Completed work");
+    assert_eq!(app.heartbeat_for_key("dm:DORIGIN", HEARTBEAT_MS), Some(Decision::Turn));
+    let turns = app.engine.turns.lock().expect("recorded turns");
+    assert_eq!(turns.len(), 2);
+    assert!(turns[0].prompt.contains("Check in with the crew."));
+    assert!(turns[1].prompt.contains("[Heartbeat]"));
+    for turn in turns.iter() {
+        assert_people_context(&turn.prompt);
+    }
+}
+
+#[test]
+fn roster_fetch_failure_allows_the_turn_without_inventing_people() {
+    let root = TestRoot::new();
+    let engine = ScriptedEngine::new(&["Still able to respond."]);
+    let mut app = App::new(root.config(), engine, MockTransport::default()).expect("app");
+    app.tmux = Tmux::with_bin("agent", "/usr/bin/false");
+    app.transport.set_people_response(Err("users.list: temporary failure".into()));
+    app.handle_inbound(&inbound_dm()).expect("roster outage does not block the turn");
+    let turns = app.engine.turns.lock().expect("recorded turns");
+    assert_eq!(turns.len(), 1);
+    let (_, people) = turns[0].prompt.split_once("[Slack people]\n").expect("people context");
+    assert!(people.contains("roster unavailable; do not guess user IDs"));
+    assert!(!people.lines().any(|line| line.starts_with("- \"")));
+    for (_, id) in CREW_PEOPLE {
+        assert!(!people.contains(id), "outage invented roster ID {id}");
+    }
+    assert_message(&app.transport.posted()[0], "DORIGIN", None, "Still able to respond.");
+}
+
+#[test]
+fn model_mentions_and_literal_names_survive_replies_and_conversation_posts() {
+    let root = TestRoot::new();
+    let reply = "<@U0CD9PCJ39V> @Picard @channel @here @everyone";
+    let engine = ScriptedEngine::new(&[
+        r#"AGENT_TOOL_CALL {"tool":"conversation_post","args":{"conversation":"bridge","text":"<@U0CD9PCJ39V> @Picard @channel @here @everyone"}}"#,
+        reply,
+    ]);
+    let app = App::new(root.config(), engine, MockTransport::default()).expect("app");
+    app.handle_inbound(&inbound_dm()).expect("mention turn");
+    let posted = app.transport.posted();
+    assert_eq!(posted.len(), 2);
+    assert_message(&posted[0], "CBRIDGE", None, reply);
+    assert_message(&posted[1], "DORIGIN", None, reply);
+}
+
+#[test]
+fn conversation_post_preserves_mentions_in_the_slack_request_body() {
+    let root = TestRoot::new();
+    let (base, captured) = http::fake_http::<8192>(vec![(
+        200,
+        String::new(),
+        json!({"ok":true,"ts":"1.2"}).to_string(),
+    )]);
+    let app = App::new(
+        root.config(),
+        MockEngine { reply: String::new() },
+        RealSlackTransport::with_base_url("test-bot-token".into(), base),
+    ).expect("app with local Slack API");
+    let text = "<@U0CD9PCJ39V> @Picard @channel @here @everyone";
+    let result = app.execute_tool(
+        &call("conversation_post", json!({"conversation":"bridge","text":text})),
+        None,
+        None,
+    );
+    assert_success(&result);
+    let requests = captured.lock().expect("captured HTTP");
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].request_line.starts_with("POST /chat.postMessage "));
+    let body: Value = serde_json::from_str(&requests[0].body).expect("Slack post body");
+    assert_eq!(body["text"], text);
+    assert_eq!(body["channel"], "CBRIDGE");
+    assert_ne!(body["link_names"], true);
+    assert_ne!(body["link_names"], 1);
 }
 
 #[test]

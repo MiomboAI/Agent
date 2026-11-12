@@ -196,6 +196,7 @@ pub fn choices_blocks(question: &str, options: &[String], key: &str) -> Value {
             "text": {
                 "type": "mrkdwn",
                 "text": to_slack_mrkdwn(question).chars().take(2900).collect::<String>(),
+                "verbatim": true,
             },
         },
         { "type": "actions", "block_id": "agent_choices", "elements": elements },
@@ -205,6 +206,14 @@ pub fn choices_blocks(question: &str, options: &[String], key: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choices_preserve_explicit_mentions_without_automatic_name_parsing() {
+        let question = "<@U0CD9PCJ39V> @Picard @channel @here @everyone";
+        let blocks = choices_blocks(question, &["Ready".into()], "dm:D1");
+        assert_eq!(blocks[0]["text"]["text"], question);
+        assert_eq!(blocks[0]["text"]["verbatim"], true);
+    }
 
     fn call(text: &str) -> ToolCall {
         match parse_tool_call(text) {
