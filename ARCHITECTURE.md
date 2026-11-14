@@ -24,9 +24,14 @@ One binary, std threads, no async runtime. The modules:
 ## Data flow of a turn
 
 1. Socket Mode delivers an event (DM, mention, bridge message,
-   `block_actions` click). Routing drops self messages, other bots'
-   messages, and — outside the bridge channel — unmentioned channel
-   messages.
+   `block_actions` click). Routing drops self messages, bot messages
+   that are not an explicit mention of this agent from a crew bot
+   (the 11 fleet bot IDs; everything else bot-authored — chatter,
+   mentions of other agents, unknown bots — stays dropped), and —
+   outside the bridge channel — unmentioned channel messages. A crew
+   bot's mention opens a turn whose replies carry no crew-bot mentions
+   (one-hop loop guard), so agents can answer each other without
+   ping-ponging.
 2. The turn joins its conversation's FIFO queue. The conversation
    key is `dm:` + channel for DMs, channel + `:` + thread root for
    channel threads.

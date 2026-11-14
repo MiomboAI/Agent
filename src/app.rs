@@ -73,9 +73,26 @@ pub struct ToolLoopContext {
     pub message_ts: Option<String>,
     pub known_sessions: Vec<String>,
     pub prose_mode: ProseMode,
+    /// This turn was opened by a crew bot's mention: every outbound
+    /// reply drops crew-bot mentions — the one-hop loop guard (see
+    /// [`crate::transport::strip_crew_bot_mentions`]).
+    pub bot_mention_turn: bool,
     /// Every turn in the loop uses this slot: the front end for
     /// conversation turns, the heartbeat slot for heartbeat turns.
     pub slot: TurnSlot,
+}
+
+impl ToolLoopContext {
+    /// Outbound reply text for this turn: a turn a crew bot opened by
+    /// mentioning this agent never tags crew bots, so one bot mention
+    /// can cause at most one further turn.
+    fn guard_outbound(&self, text: &str) -> String {
+        if self.bot_mention_turn {
+            crate::transport::strip_crew_bot_mentions(text)
+        } else {
+            text.to_string()
+        }
+    }
 }
 
 /// The final response, created sessions, and prose from a tool loop.
@@ -660,7 +677,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             if !ack_posted && !call.prose.is_empty() && post_prose {
                 if is_postable_ack(&call.prose) {
                     ack_posted = true;
-                    match self.post_reply(&ctx.channel, ctx.reply_thread_ts.as_deref(), &call.prose) {
+                    match self.post_reply(&ctx.channel, ctx.reply_thread_ts.as_deref(), &ctx.guard_outbound(&call.prose)) {
                         Ok(()) => {
                             eprintln!("ack posted key={key}");
                             self.set_thread_status(
@@ -688,7 +705,7 @@ impl<E: Engine, T: Transport> App<E, T> {
                     match self.post_reply(
                         &ctx.channel,
                         ctx.reply_thread_ts.as_deref(),
-                        &call.trailing_prose,
+                        &ctx.guard_outbound(&call.trailing_prose),
                     ) {
                         Ok(()) => self.set_thread_status(
                             key,
@@ -1615,7 +1632,9 @@ impl<E: Engine, T: Transport> App<E, T> {
     /// Handle a routed message. Non-mention bridge messages carry
     /// [`BRIDGE_NOTE`]; a final SILENCE on any bridge turn skips posting
     /// and placeholders, but still persists conversation and supervision.
-    /// Routing filters bot messages upstream, preventing reply chains.
+    /// Bot-authored messages reach here only as an explicit mention of
+    /// this agent by a crew bot; the one-hop reply guard keeps such
+    /// exchanges from chaining.
     pub fn handle_inbound(&self, msg: &InboundMessage) -> Result<HandleOutcome, String> {
         self.observe_conversation(
             &msg.channel,
@@ -1716,6 +1735,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             } else {
                 ProseMode::PostImmediately
             },
+            bot_mention_turn: user_id.is_some_and(crate::transport::is_crew_bot),
             slot: TurnSlot::Conversation,
         };
         let run = (|this: &Self| -> Result<ToolLoopOutcome, String> {
@@ -1797,6 +1817,14 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
         // Strip only tool markup; post_reply needs intact markdown.
         let mut reply = strip_tool_markup(&raw_reply);
+        // One-hop loop guard: a turn a crew bot opened by mentioning
+        // this agent replies without crew-bot mentions, so the reply
+        // cannot itself start a further bot-mention turn.
+        let guarded = ctx.guard_outbound(&reply);
+        if guarded != reply {
+            eprintln!("crew mentions stripped from bot-mention reply key={key}");
+            reply = guarded;
+        }
         if kind == TurnKind::SecondaryCron && reply.trim().is_empty() {
             self.settle_thread_status_with_count(
                 key, channel, status_thread, live_supervised.len(),
@@ -2147,6 +2175,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             message_ts: None,
             known_sessions: entry.sessions.clone(),
             prose_mode: ProseMode::CollectOnly,
+            bot_mention_turn: false,
             slot: TurnSlot::Heartbeat,
         };
         let out = self.run_tool_loop(key, initial.response, &ctx, &entry.task_summary)?;
