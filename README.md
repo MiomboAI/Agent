@@ -48,6 +48,8 @@ shape, implemented in Rust with no async runtime.
   addressed or genuinely worth adding to.
 - **Buttons and long replies.** `present_choices` posts clickable
   blocks; replies of 3+ chunks arrive as file attachments.
+- **Self-set wake-ups.** `timer_set` schedules a one-shot reminder in
+  the conversation that requested it, persisted across restarts.
 - **Live status.** Thread status lines with a live sub-agent
   count, so a thread waiting on children still shows the work is
   alive.
@@ -210,7 +212,7 @@ temporarily unavailable. Agents can mention people with `<@USERID>` from that
 roster; literal `@Name` is left as plain text. No broadcast mentions are added.
 
 State lives in `state/`: `conversations.json`,
-`supervision.json`, `choices.json`, `setup.json`, and per-session
+`supervision.json`, `choices.json`, `setup.json`, `timers.json`, and per-session
 tmux metadata (birth engine, model, effort). The heartbeat ticks
 every 60s on a 5-minute cycle: deterministic screen-hash checks
 first, a model turn only on a screen change, a session ending or
@@ -219,6 +221,18 @@ plus one capped, backing-off idle escalation (2h, then 4h, then
 8h, cap 3, then silence). Quota-exhausted sessions go quiet and
 resume by themselves after the reset; pool exhaustion is a
 blocker, never a rerouting trigger.
+
+Agents set their own wake-ups with `timer_set`, using `delay_minutes`
+(1–10080, up to seven days) and a non-empty `prompt` (up to 2000 characters).
+There may be at most 10 pending timers per agent. The existing 60-second tick
+removes due timers durably before queuing a `Wake-up: <prompt>` turn in the
+recorded DM or thread. A wake-up can schedule another; the minimum delay and
+pending cap apply again. There is no fixed secondary schedule.
+
+To inspect, edit, or cancel timers, use a tmux session to read or atomically
+replace `state/timers.json`; the daemon reloads it before every check or write.
+Avoid racing edits against daemon writes. Delivery is at most once: a crash
+after durable removal but before the turn completes can lose that wake-up.
 
 See `ARCHITECTURE.md` for the module map and spec mapping. Session
 lists expose birth engine, model, and effort; heartbeat turns flag

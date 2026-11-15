@@ -449,16 +449,16 @@ fn selftest_is_offline_and_does_not_read_or_rewrite_native_config() {
 }
 
 #[test]
-fn secondary_cron_retains_created_sessions_when_empty_retry_succeeds_or_errors() {
+fn wake_up_retains_created_sessions_when_empty_retry_succeeds_or_errors() {
     use rust_supervisor_prototype::engine::{Engine, Turn};
     use rust_supervisor_prototype::heartbeat::Decision;
 
-    struct CronEngine {
+    struct WakeUpEngine {
         calls: AtomicUsize,
         create: String,
         retry_errors: bool,
     }
-    impl Engine for CronEngine {
+    impl Engine for WakeUpEngine {
         fn turn(&self, _prompt: &str, conversation_id: Option<&str>) -> Result<Turn, String> {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
             // The resumed retry path tries the engine twice, then
@@ -472,7 +472,7 @@ fn secondary_cron_retains_created_sessions_when_empty_retry_succeeds_or_errors()
                     1 => String::new(),
                     _ => "The worker is making progress.".into(),
                 },
-                conversation_id: Some(conversation_id.unwrap_or("cron-gate-conversation").into()),
+                conversation_id: Some(conversation_id.unwrap_or("wake-up-gate-conversation").into()),
                 served_model: None,
             })
         }
@@ -480,7 +480,7 @@ fn secondary_cron_retains_created_sessions_when_empty_retry_succeeds_or_errors()
 
     for retry_errors in [false, true] {
         let f = Fixture::new();
-        let engine = CronEngine {
+        let engine = WakeUpEngine {
             calls: AtomicUsize::new(0),
             create: format!("AGENT_TOOL_CALL {}", json!({"tool":"tmux_create","args":f.args})),
             retry_errors,
@@ -490,23 +490,23 @@ fn secondary_cron_retains_created_sessions_when_empty_retry_succeeds_or_errors()
         app.gate = f.app.gate.clone();
         app.tmux = f.app.tmux.clone();
         app.engine_retry_delay = std::time::Duration::ZERO;
-        let result = app.handle_secondary_cron("secondary-cron", "", "Start the fixture task.");
+        let result = app.handle_wake_up("wakeup-local", "Start the fixture task.");
         assert_eq!(result.is_err(), retry_errors, "{result:?}");
         assert_eq!(app.engine.calls.load(Ordering::Relaxed), if retry_errors { 5 } else { 3 });
-        let entry = app.supervision().get("secondary-cron").cloned().expect("created session retained");
+        let entry = app.supervision().get("wakeup-local").cloned().expect("created session retained");
         assert_eq!(entry.sessions, ["agent-demo-lane"]);
         assert_eq!(entry.channel, "");
         let saved: Value = serde_json::from_str(
             &fs::read_to_string(app.config().state_dir().join("supervision.json")).unwrap(),
         ).unwrap();
-        assert_eq!(saved["secondary-cron"]["sessions"], json!(["agent-demo-lane"]));
-        assert!(transport.posted().is_empty(), "cron has no Slack destination");
+        assert_eq!(saved["wakeup-local"]["sessions"], json!(["agent-demo-lane"]));
+        assert!(transport.posted().is_empty(), "local wake-up has no Slack destination");
 
         fs::write(f.root.join("fake-tmux-state/agent-demo-lane.pane"),
             "new progress\ncompleted work\nfooter 1\nfooter 2\nfooter 3").unwrap();
-        assert_eq!(app.heartbeat_for_key("secondary-cron", rust_supervisor_prototype::state::now_ms()),
+        assert_eq!(app.heartbeat_for_key("wakeup-local", rust_supervisor_prototype::state::now_ms()),
             Some(Decision::Turn), "changed worker screen earns supervision turn");
         assert!(transport.posted().is_empty(), "supervision also has no Slack destination");
-        assert!(app.supervision().contains_key("secondary-cron"));
+        assert!(app.supervision().contains_key("wakeup-local"));
     }
 }

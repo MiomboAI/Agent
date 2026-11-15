@@ -6,8 +6,8 @@
 //! inbound messages into the channel, and a heartbeat loop thread
 //! paces ticks ([`crate::heartbeat::HEARTBEAT_TICK_MS`], 60s); each
 //! due conversation's check queues behind its own user turns. An
-//! optional independent secondary-cron timer queues scheduled turns
-//! in one persistent conversation per agent.
+//! agent's one-shot wake-ups are checked on the same tick and queued
+//! in the conversations that set them, after durable removal.
 //! SIGTERM/SIGINT set the shared stop flag; every loop checks it.
 
 use crate::app::{App, HandleOutcome};
@@ -29,8 +29,6 @@ pub enum DaemonEvent {
         user_name: Option<String>,
     },
     HeartbeatTick,
-    /// One scheduled turn for this agent, independent of heartbeat due times.
-    SecondaryCronTick,
 }
 
 pub fn now_ms() -> u64 {
@@ -39,9 +37,6 @@ pub fn now_ms() -> u64 {
 
 const BRIDGE_MENTION_GRACE: Duration = Duration::from_secs(2);
 const BRIDGE_DEDUP_RETENTION: Duration = Duration::from_secs(300);
-
-/// Stable conversation for this agent's independently scheduled turns.
-pub const SECONDARY_CRON_KEY: &str = "secondary-cron";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DeliveryKey {
@@ -198,12 +193,9 @@ where
         Inbound(InboundMessage),
         BlockAction { payload: serde_json::Value, bot_user_id: String, user_name: Option<String> },
         Heartbeat(String),
-        SecondaryCron { channel: String, prompt: String },
+        WakeUp(String),
     }
 
-    let config = app.config_snapshot();
-    let secondary_cron = config.secondary_cron;
-    let cron_channel = config.bridge_channel_id.unwrap_or_default();
     let app = Arc::new(app);
     let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
     type Queues = std::collections::HashMap<String, std::collections::VecDeque<Job>>;
@@ -270,10 +262,10 @@ where
                         eprintln!("heartbeat key={hb_key} decision={decision:?}");
                     }
                 }
-                Job::SecondaryCron { channel, prompt } => {
-                    match app.handle_secondary_cron(&key, &channel, &prompt) {
-                        Ok(outcome) => eprintln!("secondary cron key={key} outcome={outcome:?}"),
-                        Err(e) => eprintln!("secondary cron failed key={key}: {e}"),
+                Job::WakeUp(prompt) => {
+                    match app.handle_wake_up(&key, &prompt) {
+                        Ok(outcome) => eprintln!("wake-up key={key} outcome={outcome:?}"),
+                        Err(e) => eprintln!("wake-up failed key={key}: {e}"),
                     }
                 }
             }
@@ -312,21 +304,22 @@ where
                 );
             }
             Ok(DaemonEvent::HeartbeatTick) => {
+                let now = now_ms();
                 if let Some(liveness) = &socket_liveness {
                     check_socket_liveness(liveness, Instant::now(), SOCKET_WATCHDOG_THRESHOLD);
                 }
-                for key in app.heartbeat_tick_jobs(now_ms()) {
-                    dispatch(key.clone(), Job::Heartbeat(key), &mut queues, &mut active);
+                // The store commits removal before returning jobs. A crash
+                // may lose a queued wake-up, but can never refire it.
+                match app.take_due_timers(now / 1000) {
+                    Ok(timers) => {
+                        for timer in timers {
+                            dispatch(timer.conversation_key, Job::WakeUp(timer.prompt), &mut queues, &mut active);
+                        }
+                    }
+                    Err(error) => eprintln!("daemon: timers check failed: {error}"),
                 }
-            }
-            Ok(DaemonEvent::SecondaryCronTick) => {
-                if let Some(cron) = &secondary_cron {
-                    dispatch(
-                        SECONDARY_CRON_KEY.to_string(),
-                        Job::SecondaryCron { channel: cron_channel.clone(), prompt: cron.prompt.clone() },
-                        &mut queues,
-                        &mut active,
-                    );
+                for key in app.heartbeat_tick_jobs(now) {
+                    dispatch(key.clone(), Job::Heartbeat(key), &mut queues, &mut active);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}

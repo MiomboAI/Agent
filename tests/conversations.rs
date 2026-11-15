@@ -37,7 +37,6 @@ impl TestRoot {
         let mut config = Config::from_env(self.0.clone());
         config.front_engine = "mock".into();
         config.bridge_channel_id = Some("CBRIDGE".into());
-        config.secondary_cron = None;
         config
     }
 }
@@ -99,7 +98,7 @@ fn persisted_memberships_and_bridge_aliases_allow_reads_and_posts() {
             "dm:DOLD": "engine-dm",
             "CCHANNEL:123.456": "engine-channel-thread",
             "GPRIVATE:98.7": "engine-private-thread",
-            "secondary-cron": "CENGINE"
+            "local-conversation": "CENGINE"
         }),
     )
     .expect("persist conversation keys");
@@ -171,14 +170,14 @@ fn unknown_destinations_and_model_session_ids_never_reach_transport() {
     app.conversations()
         .insert("CCHANNEL:123.456".into(), "model-session".into());
     app.conversations()
-        .insert("secondary-cron".into(), "GINTERNAL".into());
+        .insert("local-conversation".into(), "GINTERNAL".into());
     for identifier in [
         "CMISSING",
         "DNEW",
         "CENGINE",
         "GINTERNAL",
         "model-session",
-        "secondary-cron",
+        "local-conversation",
         "CCHANNEL:999.000",
         "bridge:123.456",
         "U123",
@@ -378,7 +377,7 @@ fn scheduled_and_heartbeat_turns_receive_the_people_roster() {
     let mut app = App::new(root.config(), engine, MockTransport::default()).expect("app");
     app.tmux = Tmux::with_bin("agent", "/usr/bin/false");
     app.transport.set_people_response(Ok(crew_people()));
-    app.handle_secondary_cron("secondary-cron", "CBRIDGE", "Check in with the crew.")
+    app.handle_wake_up("CBRIDGE", "Check in with the crew.")
         .expect("scheduled turn");
     app.supervise("dm:DORIGIN", "DORIGIN", vec!["agent-finished".into()], "Completed work");
     assert_eq!(app.heartbeat_for_key("dm:DORIGIN", HEARTBEAT_MS), Some(Decision::Turn));

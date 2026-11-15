@@ -28,7 +28,29 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "conversation_read",
     "conversation_post",
     "present_choices",
+    "timer_set",
 ];
+
+/// Validate a timer tool call without coercing JSON strings, booleans, or missing values.
+///
+/// # Errors
+/// Returns a model-facing error for malformed arguments or out-of-range timer values.
+pub fn validated_timer_args(args: &Value) -> Result<(f64, &str), String> {
+    let args = args.as_object().ok_or("timer_set args must be an object")?;
+    if args.keys().any(|key| !matches!(key.as_str(), "delay_minutes" | "prompt")) {
+        return Err("timer_set accepts only delay_minutes and prompt".to_string());
+    }
+    let delay_minutes = args
+        .get("delay_minutes")
+        .and_then(Value::as_f64)
+        .ok_or("delay_minutes must be a number between 1 and 10080")?;
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or("prompt must be a non-empty string of at most 2000 characters")?;
+    crate::timers::validate(delay_minutes, prompt).map_err(|error| error.to_string())?;
+    Ok((delay_minutes, prompt))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
@@ -206,6 +228,64 @@ pub fn choices_blocks(question: &str, options: &[String], key: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_tool_is_recognized_without_list_or_cancel_tools() {
+        let parsed = call(
+            r#"AGENT_TOOL_CALL {"tool":"timer_set","args":{"delay_minutes":1.5,"prompt":"Check again"}}"#,
+        );
+        assert_eq!(parsed.tool, "timer_set");
+        assert_eq!(validated_timer_args(&parsed.args).unwrap(), (1.5, "Check again"));
+        for name in ["timer_list", "timer_cancel"] {
+            assert_eq!(
+                parse_tool_call(&format!(r#"AGENT_TOOL_CALL {{"tool":"{name}","args":{{}}}}"#)),
+                ToolParse::Error,
+                "unexpected extra timer tool: {name}",
+            );
+        }
+    }
+
+    #[test]
+    fn timer_args_reject_wrong_shapes_types_and_ranges() {
+        for args in [
+            Value::Null,
+            json!([]),
+            json!("timer"),
+            json!({}),
+            json!({"prompt":"Check again"}),
+            json!({"delay_minutes":1}),
+            json!({"delay_minutes":1,"prompt":"Check again","conversation_key":"dm:DOTHER"}),
+            json!({"delay_minutes":"1","prompt":"Check again"}),
+            json!({"delay_minutes":true,"prompt":"Check again"}),
+            json!({"delay_minutes":null,"prompt":"Check again"}),
+            json!({"delay_minutes":0,"prompt":"Check again"}),
+            json!({"delay_minutes":-1,"prompt":"Check again"}),
+            json!({"delay_minutes":0.999,"prompt":"Check again"}),
+            json!({"delay_minutes":10080.001,"prompt":"Check again"}),
+            json!({"delay_minutes":1,"prompt":null}),
+            json!({"delay_minutes":1,"prompt":42}),
+            json!({"delay_minutes":1,"prompt":false}),
+            json!({"delay_minutes":1,"prompt":""}),
+            json!({"delay_minutes":1,"prompt":" \n\t "}),
+            json!({"delay_minutes":1,"prompt":"x".repeat(2001)}),
+            json!({"delay_minutes":1,"prompt":"🌅".repeat(2001)}),
+        ] {
+            let error = validated_timer_args(&args)
+                .expect_err(&format!("invalid timer args accepted: {args}"));
+            assert!(!error.trim().is_empty(), "missing error explanation for {args}");
+        }
+    }
+
+    #[test]
+    fn timer_args_accept_fractional_minutes_and_unicode_character_limit() {
+        for delay in [1.0, 1.5, 10080.0] {
+            let prompt = "🌅".repeat(2000);
+            let args = json!({"delay_minutes":delay,"prompt":prompt});
+            let (actual_delay, actual_prompt) = validated_timer_args(&args).unwrap();
+            assert_eq!(actual_delay, delay);
+            assert_eq!(actual_prompt, prompt);
+        }
+    }
 
     #[test]
     fn choices_preserve_explicit_mentions_without_automatic_name_parsing() {
