@@ -395,7 +395,7 @@ fn heartbeat_fires_due_timers_once_and_keeps_future_timers_across_restart() {
     assert_eq!(fired[0].conversation_id.as_deref(), Some("persisted-dm"));
     assert_eq!(fired[1].conversation_id.as_deref(), Some("persisted-thread"));
     wait_until(|| transport.posted().len() == 2);
-    assert_eq!(root.timers(), [future.clone()]);
+    assert_eq!(root.timers(), std::slice::from_ref(&future));
     daemon.send(DaemonEvent::HeartbeatTick);
     daemon.send(DaemonEvent::Inbound(inbound("dm:DTEST", "DTEST", "barrier inbound")));
     assert!(next_call(&calls).prompt.contains("barrier inbound"));
