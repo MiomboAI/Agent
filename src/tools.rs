@@ -37,6 +37,9 @@ pub const KNOWN_TOOLS: &[&str] = &[
 /// Returns a model-facing error for malformed arguments or out-of-range timer values.
 pub fn validated_timer_args(args: &Value) -> Result<(f64, &str), String> {
     let args = args.as_object().ok_or("timer_set args must be an object")?;
+    if args.keys().any(|key| !matches!(key.as_str(), "delay_minutes" | "prompt")) {
+        return Err("timer_set accepts only delay_minutes and prompt".to_string());
+    }
     let delay_minutes = args
         .get("delay_minutes")
         .and_then(Value::as_f64)
@@ -251,6 +254,7 @@ mod tests {
             json!({}),
             json!({"prompt":"Check again"}),
             json!({"delay_minutes":1}),
+            json!({"delay_minutes":1,"prompt":"Check again","conversation_key":"dm:DOTHER"}),
             json!({"delay_minutes":"1","prompt":"Check again"}),
             json!({"delay_minutes":true,"prompt":"Check again"}),
             json!({"delay_minutes":null,"prompt":"Check again"}),

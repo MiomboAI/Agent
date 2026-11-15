@@ -98,7 +98,7 @@ fn persisted_memberships_and_bridge_aliases_allow_reads_and_posts() {
             "dm:DOLD": "engine-dm",
             "CCHANNEL:123.456": "engine-channel-thread",
             "GPRIVATE:98.7": "engine-private-thread",
-            "secondary-cron": "CENGINE"
+            "local-conversation": "CENGINE"
         }),
     )
     .expect("persist conversation keys");
@@ -170,14 +170,14 @@ fn unknown_destinations_and_model_session_ids_never_reach_transport() {
     app.conversations()
         .insert("CCHANNEL:123.456".into(), "model-session".into());
     app.conversations()
-        .insert("secondary-cron".into(), "GINTERNAL".into());
+        .insert("local-conversation".into(), "GINTERNAL".into());
     for identifier in [
         "CMISSING",
         "DNEW",
         "CENGINE",
         "GINTERNAL",
         "model-session",
-        "secondary-cron",
+        "local-conversation",
         "CCHANNEL:999.000",
         "bridge:123.456",
         "U123",

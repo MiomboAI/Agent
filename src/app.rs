@@ -989,7 +989,7 @@ impl<E: Engine, T: Transport> App<E, T> {
 
     /// Execute a tool for the model, returning failures as `{error: message}`
     /// and naming unknown tools. `present_choices` and `timer_set` require conversation
-    /// context and is intercepted by the tool loop before reaching here.
+    /// context and are intercepted by the tool loop before reaching here.
     pub fn execute_tool(
         &self,
         call: &ToolCall,
