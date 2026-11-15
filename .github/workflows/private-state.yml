@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
       - name: Compile and test with local fixtures
         run: cargo test --locked
       - name: Compile all test targets
@@ -25,7 +26,9 @@ jobs:
       - name: Check documentation
         run: cargo doc --locked
       - name: Check patch whitespace
-        run: git show --format= --check HEAD
+        env:
+          CHECK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: git diff --check "$CHECK_BASE" HEAD
       - name: Build reviewed-head release candidate
         run: |
           cargo build --locked --release
