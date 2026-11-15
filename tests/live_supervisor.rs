@@ -359,6 +359,47 @@ fn bridge_message_mentioning_this_agent_is_handled() {
 }
 
 #[test]
+fn bot_mention_turn_reply_never_tags_crew_bots() {
+    use rust_supervisor_prototype::app::HandleOutcome;
+    let (app, _prompts, transport, dir) = app_with("<@U0CDAAANRFH|Riker> diagnostics under way");
+    let mut msg = inbound("<@UBOT> status please", true, true);
+    msg.user = "U0CDAAANRFH".to_string();
+    msg.user_name = Some("Riker".to_string());
+    let outcome = app.handle_inbound(&msg).expect("crew bot mention handles");
+    assert_eq!(outcome, HandleOutcome::Posted);
+    let text = match transport.posted().last() {
+        Some(rust_supervisor_prototype::transport::Outgoing::Message { text, .. }) => text.clone(),
+        other => panic!("expected a posted reply, got {other:?}"),
+    };
+    assert!(
+        !text.contains("U0CD"),
+        "one-hop guard strips crew tags from bot-mention replies: {text}"
+    );
+    assert!(
+        text.contains("diagnostics under way"),
+        "reply substance survives: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn human_turn_reply_still_tags_crew_bots() {
+    use rust_supervisor_prototype::app::HandleOutcome;
+    let (app, _prompts, transport, dir) = app_with("paging <@U0CDAAANRFH|Riker> now");
+    let outcome = app.handle_inbound(&inbound("who is on duty?", false, true)).expect("handle");
+    assert_eq!(outcome, HandleOutcome::Posted);
+    let text = match transport.posted().last() {
+        Some(rust_supervisor_prototype::transport::Outgoing::Message { text, .. }) => text.clone(),
+        other => panic!("expected a posted reply, got {other:?}"),
+    };
+    assert!(
+        text.contains("<@U0CDAAANRFH|Riker>"),
+        "human turns keep real crew mentions: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn non_bridge_silence_posts_normally() {
     let (app, _prompts, transport, dir) = app_with("SILENCE");
     let mut msg = inbound("ping", false, false);

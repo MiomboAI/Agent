@@ -283,14 +283,25 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
-fn addressed_to_another_bot(text: &str, bot_user_id: &str, is_mention: bool) -> bool {
+/// All `<@USERID>` / `<@USERID|name>` Slack user mentions in `text`.
+fn mention_ids(text: &str) -> regex::CaptureMatches<'static, '_> {
     static MENTION_ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let mention_id = MENTION_ID.get_or_init(|| {
         regex::Regex::new(r"<@(U[A-Z0-9]+)(?:\|[^>]*)?>").expect("valid Slack mention regex")
     });
+    mention_id.captures_iter(text)
+}
+
+/// Whether `text` carries a Slack mention of `user_id`, in either the
+/// plain `<@ID>` form or the rendered `<@ID|name>` form.
+fn mentions_user(text: &str, user_id: &str) -> bool {
+    mention_ids(text).any(|c| c.get(1).is_some_and(|m| m.as_str() == user_id))
+}
+
+fn addressed_to_another_bot(text: &str, bot_user_id: &str, is_mention: bool) -> bool {
     let mut addresses_self = is_mention;
     let mut addresses_other = false;
-    for captures in mention_id.captures_iter(text) {
+    for captures in mention_ids(text) {
         let Some(id) = captures.get(1).map(|m| m.as_str()) else { continue };
         if id == bot_user_id {
             addresses_self = true;
@@ -301,12 +312,58 @@ fn addressed_to_another_bot(text: &str, bot_user_id: &str, is_mention: bool) -> 
     addresses_other && !addresses_self
 }
 
+/// The 11 fleet agent bot user IDs — the crew. A bot-authored message
+/// opens a turn only when its `user` is one of these and the message
+/// explicitly mentions this agent; every other bot message stays
+/// dropped, so bots cannot chain turns off ordinary bridge chatter.
+/// Routing never calls the Slack API, so this is a static allowlist
+/// rather than a users.list lookup; the runtime roster stays what
+/// prompts see.
+pub const CREW_BOT_USER_IDS: [&str; 11] = [
+    "U0CDURCK7A8", // Data
+    "U0CDAAANRFH", // Riker
+    "U0CDKJRRM51", // Worf
+    "U0CBR0D5CJE", // Seven
+    "U0CBBRZC2CF", // Kimi
+    "U0CDD7FRP7Z", // Geordi
+    "U0CDR6D0VL2", // Engineer
+    "U0CD9PCJ39V", // Picard
+    "U0CGN6PELN4", // Q
+    "U0CFRUFCJ30", // Troi
+    "U0CFQ7HBZFX", // Hemingway
+];
+
+/// Whether a Slack user id belongs to one of the crew bots.
+pub fn is_crew_bot(user_id: &str) -> bool {
+    CREW_BOT_USER_IDS.contains(&user_id)
+}
+
+/// Remove crew-bot mentions (`<@ID>` and `<@ID|name>` forms) from
+/// outbound text: the one-hop loop guard for the reply of a turn that
+/// a crew bot opened by mentioning this agent. Mentions of humans and
+/// unknown bots survive — only crew tags can chain agent turns.
+pub fn strip_crew_bot_mentions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for captures in mention_ids(text) {
+        let whole = captures.get(0).expect("whole mention match");
+        let id = captures.get(1).expect("mention id group").as_str();
+        if is_crew_bot(id) {
+            out.push_str(&text[last..whole.start()]);
+            last = whole.end();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Route one Slack event object, mirroring the JavaScript
 /// `handleMessage` gates. Returns None for events the agent must
-/// ignore: its own posts, bot messages (`bot_id`, so bridge replies
-/// cannot chain), subtypes (edits, joins), the `app_mention` duplicate
-/// of a DM message, and non-mention channel messages outside the
-/// bridge channel.
+/// ignore: its own posts, bot messages that are not an explicit
+/// mention of this agent from a known crew bot (see
+/// [`CREW_BOT_USER_IDS`]), subtypes (edits, joins), the `app_mention`
+/// duplicate of a DM message, and non-mention channel messages
+/// outside the bridge channel.
 ///
 /// Reply targeting mirrors the JS single rule: thread replies stay in
 /// their thread; top-level bridge messages get a plain channel reply;
@@ -316,8 +373,21 @@ fn addressed_to_another_bot(text: &str, bot_user_id: &str, is_mention: bool) -> 
 /// JS supervisor uses in `conversations.json`.
 pub fn route_event(event: &Value, bot_user_id: &str, bridge_channel_id: Option<&str>) -> Option<InboundMessage> {
     let user = str_field(event, "user")?;
-    if user == bot_user_id || event.get("bot_id").is_some_and(|b| !b.is_null()) {
-        return None;
+    if user == bot_user_id {
+        return None; // own posts never loop
+    }
+    if event.get("bot_id").is_some_and(|b| !b.is_null()) {
+        // A bot-authored message opens a turn only as an explicit
+        // mention of this agent from a known crew bot: an
+        // `app_mention` event, or a text mention of this agent.
+        // Everything else bot-authored — chatter, mentions of other
+        // agents, unknown bots — stays dropped so bridge replies
+        // cannot chain.
+        let mentions_self = str_field(event, "type") == Some("app_mention")
+            || mentions_user(str_field(event, "text").unwrap_or(""), bot_user_id);
+        if !is_crew_bot(user) || !mentions_self {
+            return None;
+        }
     }
     if event.get("subtype").is_some_and(|s| !s.is_null()) {
         return None;
@@ -1307,6 +1377,59 @@ mod tests {
         assert!(route_event(&own, BOT, None).is_none());
         let dm_mention = evt(json!({"type":"app_mention","user":"U1","channel":"D1","channel_type":"im","text":"<@UBOT> x","ts":"1.0"}));
         assert!(route_event(&dm_mention, BOT, None).is_none(), "DM mention duplicate dropped");
+    }
+
+    #[test]
+    fn crew_bot_mention_of_this_agent_routes_as_a_turn() {
+        let bridge = evt(json!({"type":"message","user":"U0CDAAANRFH","bot_id":"B1","channel":"CBR","channel_type":"channel","text":"<@UBOT> status please","ts":"30.1"}));
+        let m = route_event(&bridge, BOT, Some("CBR")).expect("crew bot mention routes in the bridge");
+        assert_eq!(m.key, "CBR:30.1");
+        assert_eq!(m.text, "status please");
+        assert!(m.is_bridge && !m.is_mention && !m.is_dm);
+        let bridge_display = evt(json!({"type":"message","user":"U0CDAAANRFH","bot_id":"B1","channel":"CBR","channel_type":"channel","text":"<@UBOT|Bot> mention test","ts":"30.2"}));
+        let m = route_event(&bridge_display, BOT, Some("CBR")).expect("display-form mention routes");
+        assert_eq!(m.key, "CBR:30.2");
+        // Outside the bridge the `message` copy keeps dropping (the
+        // channel-mention gate is unchanged); the `app_mention` copy
+        // is what routes there.
+        let plain_channel = evt(json!({"type":"message","user":"U0CDAAANRFH","bot_id":"B1","channel":"C1","channel_type":"channel","text":"<@UBOT> status please","ts":"30.1"}));
+        assert!(route_event(&plain_channel, BOT, None).is_none(), "non-mention message form still drops outside the bridge");
+        let app_mention = evt(json!({"type":"app_mention","user":"U0CD9PCJ39V","bot_id":"B2","channel":"C1","channel_type":"channel","text":"<@UBOT> run diagnostics","ts":"30.3"}));
+        let m = route_event(&app_mention, BOT, None).expect("bot-authored app_mention routes");
+        assert!(m.is_mention && !m.is_bridge);
+    }
+
+    #[test]
+    fn bot_messages_without_a_self_mention_still_drop() {
+        let chatter = evt(json!({"type":"message","user":"U0CDAAANRFH","bot_id":"B1","channel":"CBR","channel_type":"channel","text":"away team assembled","ts":"31.1"}));
+        assert!(route_event(&chatter, BOT, Some("CBR")).is_none(), "bot chatter still ignored");
+        let other_agent = evt(json!({"type":"message","user":"U0CDAAANRFH","bot_id":"B1","channel":"CBR","channel_type":"channel","text":"<@URIKER> run diagnostics","ts":"31.2"}));
+        assert!(route_event(&other_agent, BOT, Some("CBR")).is_none(), "bot mention of another agent still ignored");
+    }
+
+    #[test]
+    fn unknown_bot_mentioning_this_agent_still_drops() {
+        let stranger = evt(json!({"type":"app_mention","user":"USTRANGER","bot_id":"B9","channel":"C1","channel_type":"channel","text":"<@UBOT> buy crypto","ts":"32.1"}));
+        assert!(route_event(&stranger, BOT, None).is_none(), "mentions from unknown bots stay ignored");
+    }
+
+    #[test]
+    fn crew_bot_dm_mention_routes_via_message_copy_not_app_mention() {
+        let dup = evt(json!({"type":"app_mention","user":"U0CD9PCJ39V","bot_id":"B2","channel":"D5","channel_type":"im","text":"<@UBOT> check the sensor grid","ts":"33.1"}));
+        assert!(route_event(&dup, BOT, None).is_none(), "app_mention duplicate of a bot DM still dropped");
+        let im = evt(json!({"type":"message","user":"U0CD9PCJ39V","bot_id":"B2","channel":"D5","channel_type":"im","text":"<@UBOT> check the sensor grid","ts":"33.1"}));
+        let m = route_event(&im, BOT, None).expect("bot DM mention routes via the message copy");
+        assert_eq!(m.key, "dm:D5");
+        assert!(m.is_dm && !m.is_mention);
+    }
+
+    #[test]
+    fn strip_crew_bot_mentions_removes_crew_tags_only() {
+        let text = "<@U0CDAAANRFH|Riker>, <@U0CDURCK7A8> and <@UHUMAN|Derek> — done";
+        let stripped = strip_crew_bot_mentions(text);
+        assert!(!stripped.contains("U0CD"), "crew tags gone: {stripped}");
+        assert!(stripped.contains("<@UHUMAN|Derek>"), "human tags survive: {stripped}");
+        assert_eq!(strip_crew_bot_mentions("plain reply"), "plain reply");
     }
 
     #[test]
