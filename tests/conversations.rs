@@ -37,7 +37,6 @@ impl TestRoot {
         let mut config = Config::from_env(self.0.clone());
         config.front_engine = "mock".into();
         config.bridge_channel_id = Some("CBRIDGE".into());
-        config.secondary_cron = None;
         config
     }
 }
@@ -378,7 +377,7 @@ fn scheduled_and_heartbeat_turns_receive_the_people_roster() {
     let mut app = App::new(root.config(), engine, MockTransport::default()).expect("app");
     app.tmux = Tmux::with_bin("agent", "/usr/bin/false");
     app.transport.set_people_response(Ok(crew_people()));
-    app.handle_secondary_cron("secondary-cron", "CBRIDGE", "Check in with the crew.")
+    app.handle_wake_up("CBRIDGE", "Check in with the crew.")
         .expect("scheduled turn");
     app.supervise("dm:DORIGIN", "DORIGIN", vec!["agent-finished".into()], "Completed work");
     assert_eq!(app.heartbeat_for_key("dm:DORIGIN", HEARTBEAT_MS), Some(Decision::Turn));

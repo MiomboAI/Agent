@@ -266,7 +266,7 @@ impl Directory {
     }
 }
 
-fn parse_target(identifier: &str) -> Option<Target> {
+pub(crate) fn parse_target(identifier: &str) -> Option<Target> {
     let identifier = match identifier.strip_prefix("dm:") {
         Some(dm) if valid_channel(dm) && dm.starts_with('D') => dm,
         Some(_) => return None,
@@ -401,7 +401,7 @@ mod tests {
             ("dm:D123".to_string(), "CINVENTED".to_string()),
             ("C123:10.1".to_string(), "GSESSION".to_string()),
             ("G123:11.2".to_string(), "session-3".to_string()),
-            ("secondary-cron".to_string(), "CSECRET".to_string()),
+            ("local-conversation".to_string(), "CSECRET".to_string()),
             (
                 "CINVALID:not-a-timestamp".to_string(),
                 "session-4".to_string(),
@@ -426,7 +426,7 @@ mod tests {
             "CINVENTED",
             "GSESSION",
             "CSECRET",
-            "secondary-cron",
+            "local-conversation",
             "CINVALID",
             "CNOTDM",
             "C123:999.1",

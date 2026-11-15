@@ -23,6 +23,7 @@ use crate::status::{
     status_lines, status_with_suffix, ThreadStatusEntry, PHASE_THINKING, PHASE_WORKING,
 };
 use crate::tmux::{pane_screen_hash, Tmux};
+use crate::timers::{Timer, TimerStore};
 use crate::tools::choices_blocks;
 use crate::transport::{parse_block_action, InboundMessage, Outgoing, Transport};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +51,7 @@ pub enum HandleOutcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnKind {
     User,
-    SecondaryCron,
+    WakeUp,
 }
 
 /// User turns post mid-turn prose immediately; heartbeat turns collect
@@ -126,6 +127,8 @@ pub struct App<E: Engine, T: Transport> {
     /// People are context data, separate from conversation posting permissions.
     people: std::sync::Mutex<crate::people::Directory>,
     pub supervision: std::sync::Mutex<Supervision>,
+    /// Serializes timer writes across conversations and the daemon's tick.
+    timers: std::sync::Mutex<TimerStore>,
     pub tmux: Tmux,
     /// Canonical launch gate. Tests use a local fake with the same closed contract.
     pub gate: GateClient,
@@ -153,6 +156,8 @@ impl<E: Engine, T: Transport> App<E, T> {
         let supervision: Supervision =
             read_json_or_default(&config.state_dir().join("supervision.json"));
         let prefix = config.session_prefix.clone();
+        let timers = TimerStore::load(config.state_dir().join("timers.json"))
+            .map_err(|error| format!("failed to load timers.json: {error}"))?;
         Ok(App {
             config: std::sync::Mutex::new(config),
             identity: std::sync::Mutex::new(identity),
@@ -162,6 +167,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             observed_conversations: std::sync::Mutex::new(Directory::default()),
             people: std::sync::Mutex::new(crate::people::Directory::default()),
             supervision: std::sync::Mutex::new(supervision),
+            timers: std::sync::Mutex::new(timers),
             tmux: Tmux::new(&prefix),
             gate: GateClient::from_env(),
             tmux_meta_lock: std::sync::Mutex::new(()),
@@ -455,8 +461,9 @@ impl<E: Engine, T: Transport> App<E, T> {
     ) -> Result<Turn, String> {
         // Refresh even resumed turns and tool follow-ups: another worker may
         // have observed a new conversation since this model session started.
-        let prompt = format!("{prompt}\n\n{}\n{}",
-            self.conversation_directory().prompt_context(), self.people_context());
+        let prompt = format!("{prompt}\n\n{}\n{}\n{}",
+            self.conversation_directory().prompt_context(), self.people_context(),
+            crate::rules::TIMER_RULES);
         let conv = self.conversations().get(key).cloned();
         self.engine.apply_config(&self.config());
         let workdir = self.thread_workdir(key);
@@ -496,7 +503,7 @@ impl<E: Engine, T: Transport> App<E, T> {
         thread_ts: Option<&str>,
         text: &str,
     ) -> Result<(), String> {
-        // A secondary-cron conversation can run without a Slack destination,
+        // A local wake-up conversation can run without a Slack destination,
         // including subsequent supervision of the work it starts.
         if channel.is_empty() {
             return Ok(());
@@ -789,6 +796,12 @@ impl<E: Engine, T: Transport> App<E, T> {
         call: &ToolCall,
         ctx: &ToolLoopContext,
     ) -> Value {
+        if call.tool == "timer_set" {
+            return match self.tool_timer_set(key, &call.args) {
+                Ok(value) => value,
+                Err(error) => json!({ "error": error }),
+            };
+        }
         // Choice buttons need the conversation's routing context.
         if call.tool == "present_choices" {
             if ctx.channel.is_empty() {
@@ -975,7 +988,7 @@ impl<E: Engine, T: Transport> App<E, T> {
     }
 
     /// Execute a tool for the model, returning failures as `{error: message}`
-    /// and naming unknown tools. `present_choices` requires conversation
+    /// and naming unknown tools. `present_choices` and `timer_set` require conversation
     /// context and is intercepted by the tool loop before reaching here.
     pub fn execute_tool(
         &self,
@@ -1006,6 +1019,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             "present_choices" => {
                 Err("present_choices is only available inside a conversation".to_string())
             }
+            "timer_set" => Err("timer_set is only available inside a conversation".to_string()),
             other => return json!({ "error": format!("unknown tool: {other}") }),
         };
         let value = match result {
@@ -1017,6 +1031,26 @@ impl<E: Engine, T: Transport> App<E, T> {
         } else {
             value
         }
+    }
+
+    fn tool_timer_set(&self, key: &str, args: &Value) -> Result<Value, String> {
+        let (delay_minutes, prompt) = crate::tools::validated_timer_args(args)?;
+        // Round the wall clock up so second precision never shortens the
+        // requested delay (in particular, the one-minute loop bound).
+        let now = now_ms().div_ceil(1000);
+        let timer = self.timers.lock().expect("timers lock poisoned")
+            .set(delay_minutes, prompt, key, now)
+            .map_err(|error| error.to_string())?;
+        Ok(json!({ "timer": timer }))
+    }
+
+    /// Remove due wake-ups durably before the daemon queues their turns.
+    ///
+    /// # Errors
+    /// Returns an error without firing timers if their file cannot be read or updated.
+    pub fn take_due_timers(&self, now_unix_secs: u64) -> Result<Vec<Timer>, String> {
+        self.timers.lock().expect("timers lock poisoned")
+            .take_due(now_unix_secs).map_err(|error| error.to_string())
     }
 
     fn tool_conversation_read(&self, args: &Value) -> Result<Value, String> {
@@ -1614,18 +1648,24 @@ impl<E: Engine, T: Transport> App<E, T> {
         Ok(())
     }
 
-    /// Run a scheduled instruction through the front-end conversation lifecycle.
-    /// The daemon queues this with all other turns for the same key. An empty
-    /// channel saves the reply locally and runs tools without posting to Slack.
-    pub fn handle_secondary_cron(
+    /// Resume the conversation that set a one-shot wake-up, using its normal tools.
+    /// The daemon queues this behind other turns for the same key. Slack keys
+    /// recover their DM or thread destination; local conversations save locally.
+    ///
+    /// # Errors
+    /// Returns errors from the engine, state persistence, or reply transport.
+    pub fn handle_wake_up(
         &self,
         key: &str,
-        channel: &str,
         prompt: &str,
     ) -> Result<HandleOutcome, String> {
+        let target = crate::conversation::parse_target(key);
+        let channel = target.as_ref().map_or("", |target| target.channel.as_str());
+        let thread_ts = target.as_ref().and_then(|target| target.thread_ts.as_deref());
+        let is_bridge = self.config().bridge_channel_id.as_deref() == Some(channel);
         self.handle_turn(
-            key, channel, None, None, None, prompt, None, None,
-            false, false, TurnKind::SecondaryCron,
+            key, channel, thread_ts, thread_ts, None, &format!("Wake-up: {prompt}"), None, None,
+            is_bridge, false, TurnKind::WakeUp,
         )
     }
 
@@ -1730,7 +1770,7 @@ impl<E: Engine, T: Transport> App<E, T> {
             thread_root: status_thread.map(str::to_string),
             message_ts: message_ts.map(str::to_string),
             known_sessions: Vec::new(),
-            prose_mode: if kind == TurnKind::SecondaryCron && channel.is_empty() {
+            prose_mode: if kind == TurnKind::WakeUp && channel.is_empty() {
                 ProseMode::CollectOnly
             } else {
                 ProseMode::PostImmediately
@@ -1742,11 +1782,11 @@ impl<E: Engine, T: Transport> App<E, T> {
             let initial = this.run_turn_with_fallback(key, &prompt, body, TurnSlot::Conversation)?;
             let mut out = this.run_tool_loop(key, initial.response, &ctx, body)?;
             if out.response.trim().is_empty()
-                || (kind == TurnKind::SecondaryCron && strip_tool_markup(out.response.trim()).trim().is_empty())
+                || (kind == TurnKind::WakeUp && strip_tool_markup(out.response.trim()).trim().is_empty())
             {
                 // Retry an empty reply once. Scheduled turns must retain any
                 // sessions started before the empty answer for supervision.
-                if kind == TurnKind::SecondaryCron && !out.created_sessions.is_empty() {
+                if kind == TurnKind::WakeUp && !out.created_sessions.is_empty() {
                     this.register_supervision(
                         key, channel, thread_ts.map(str::to_string),
                         status_thread.map(str::to_string), out.created_sessions.clone(), body,
@@ -1755,7 +1795,7 @@ impl<E: Engine, T: Transport> App<E, T> {
                 eprintln!("empty final reply; retrying with a nudge key={key}");
                 let seed = this.run_turn_with_fallback(
                     key,
-                    if kind == TurnKind::SecondaryCron {
+                    if kind == TurnKind::WakeUp {
                         "[System note: your previous reply was empty. Complete the scheduled instruction now and give a non-empty final reply.]"
                     } else {
                         "[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]"
@@ -1764,7 +1804,7 @@ impl<E: Engine, T: Transport> App<E, T> {
                     TurnSlot::Conversation,
                 )?;
                 let mut retried = this.run_tool_loop(key, seed.response, &ctx, body)?;
-                if kind == TurnKind::SecondaryCron {
+                if kind == TurnKind::WakeUp {
                     for session in out.created_sessions {
                         if !retried.created_sessions.contains(&session) {
                             retried.created_sessions.push(session);
@@ -1825,16 +1865,16 @@ impl<E: Engine, T: Transport> App<E, T> {
             eprintln!("crew mentions stripped from bot-mention reply key={key}");
             reply = guarded;
         }
-        if kind == TurnKind::SecondaryCron && reply.trim().is_empty() {
+        if kind == TurnKind::WakeUp && reply.trim().is_empty() {
             self.settle_thread_status_with_count(
                 key, channel, status_thread, live_supervised.len(),
             );
-            return Err("secondary cron returned an empty reply after one retry".to_string());
+            return Err("wake-up returned an empty reply after one retry".to_string());
         }
-        if kind == TurnKind::SecondaryCron {
+        if kind == TurnKind::WakeUp && channel.is_empty() {
             let conversation_id = self.conversations().get(key).cloned();
             write_json_atomic(
-                &self.config().state_dir().join("secondary-cron.json"),
+                &self.thread_workdir(key).join("wake-up.json"),
                 &json!({
                     "key": key,
                     "conversationId": conversation_id,
@@ -1842,10 +1882,8 @@ impl<E: Engine, T: Transport> App<E, T> {
                     "reply": reply,
                     "prose": out.user_prose,
                 }),
-            ).map_err(|e| format!("failed to save secondary-cron reply: {e}"))?;
-            if channel.is_empty() {
-                return Ok(HandleOutcome::Saved);
-            }
+            ).map_err(|e| format!("failed to save wake-up reply: {e}"))?;
+            return Ok(HandleOutcome::Saved);
         }
         if reply.trim().is_empty() {
             reply = if raw_reply.is_empty() {

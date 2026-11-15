@@ -20,8 +20,12 @@ jobs:
         run: cargo test --locked
       - name: Compile all test targets
         run: cargo test --locked --all-targets --no-run
+      - name: Lint all targets
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Check documentation
-        run: cargo doc --locked --no-deps
+        run: cargo doc --locked
+      - name: Check patch whitespace
+        run: git show --format= --check HEAD
       - name: Build reviewed-head release candidate
         run: |
           cargo build --locked --release
