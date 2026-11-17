@@ -7,6 +7,7 @@ use rust_supervisor_prototype::app::App;
 use rust_supervisor_prototype::daemon::{self, DaemonEvent};
 use rust_supervisor_prototype::engine::{CliEngine, CommandEngine, Engine, MockEngine, MuseEngine};
 use rust_supervisor_prototype::heartbeat::{Decision, HEARTBEAT_TICK_MS};
+use rust_supervisor_prototype::lease::{Lease, LeaseConfig};
 use rust_supervisor_prototype::render::{plan_post, PostPlan};
 use rust_supervisor_prototype::state::Config;
 use rust_supervisor_prototype::transport::{
@@ -805,6 +806,12 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let socket_liveness = client.as_ref().map(SocketModeClient::liveness);
+    let lease = match client.as_ref() {
+        Some(client) => LeaseConfig::from_env()?.map(|config| {
+            Lease::new(client.api().clone(), config, app.config().session_prefix.clone())
+        }),
+        None => None,
+    };
     let heartbeat = daemon::spawn_heartbeat_thread(
         tx.clone(),
         Arc::clone(&stop),
@@ -843,7 +850,7 @@ fn run_service<E: Engine + Send + Sync + 'static, T: Transport + Send + Sync + '
     // Local `tx` clones live in the threads; dropping ours lets the
     // loop notice if all producer threads ever end.
     drop(tx);
-    let result = daemon::run_with_socket_liveness(app, rx, Arc::clone(&stop), socket_liveness);
+    let result = daemon::run_with_lease(app, rx, Arc::clone(&stop), socket_liveness, lease);
     stop.store(true, Ordering::Relaxed);
     let _ = heartbeat.join();
     if let Some(h) = socket {

@@ -12,11 +12,12 @@
 
 use crate::app::{App, HandleOutcome};
 use crate::engine::Engine;
+use crate::lease::Lease;
 use crate::transport::{InboundMessage, Outgoing, Transport};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum DaemonEvent {
@@ -145,6 +146,12 @@ fn is_quota_error(msg: &str) -> bool {
 }
 
 const SOCKET_WATCHDOG_THRESHOLD: Duration = Duration::from_secs(600);
+const LEASE_JOB_KEY: &str = "__liveness_lease";
+const LEASE_RENEW_TICKS: u8 = 5;
+
+fn lease_socket_healthy(liveness: &crate::transport::SocketLiveness, now: Instant) -> bool {
+    liveness.idle_at(now) <= SOCKET_WATCHDOG_THRESHOLD && !liveness.reconnect_requested()
+}
 
 fn check_socket_liveness(
     liveness: &crate::transport::SocketLiveness,
@@ -189,11 +196,33 @@ where
     E: Engine + Send + Sync + 'static,
     T: Transport + Send + Sync + 'static,
 {
+    run_with_lease(app, events, stop, socket_liveness, None)
+}
+
+/// Run with an optional Slack liveness lease. The initial alarm and renewals
+/// use a reserved worker key; HTTP never blocks the dispatcher or user turns.
+/// A lease requires socket liveness, so offline/mock daemons never renew one.
+pub fn run_with_lease<E, T>(
+    app: App<E, T>,
+    events: Receiver<DaemonEvent>,
+    stop: Arc<AtomicBool>,
+    socket_liveness: Option<Arc<crate::transport::SocketLiveness>>,
+    lease: Option<Lease>,
+) -> Result<(), String>
+where
+    E: Engine + Send + Sync + 'static,
+    T: Transport + Send + Sync + 'static,
+{
     enum Job {
         Inbound(InboundMessage),
         BlockAction { payload: serde_json::Value, bot_user_id: String, user_name: Option<String> },
         Heartbeat(String),
         WakeUp(String),
+        Lease {
+            lease: Arc<Mutex<Lease>>,
+            liveness: Arc<crate::transport::SocketLiveness>,
+            stop: Arc<AtomicBool>,
+        },
     }
 
     let app = Arc::new(app);
@@ -202,6 +231,10 @@ where
     let mut queues: Queues = std::collections::HashMap::new();
     let mut active: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut deliveries = DeliveryDedup::default();
+    let lease = lease.zip(socket_liveness.as_ref()).map(|(lease, liveness)| {
+        (Arc::new(Mutex::new(lease)), Arc::clone(liveness))
+    });
+    let mut lease_ticks = 0;
 
     fn spawn_job<E, T>(app: &Arc<App<E, T>>, done: &std::sync::mpsc::Sender<String>, key: String, job: Job)
     where
@@ -268,11 +301,32 @@ where
                         Err(e) => eprintln!("wake-up failed key={key}: {e}"),
                     }
                 }
+                Job::Lease { lease, liveness, stop } => {
+                    // Recheck in the worker: health can change after dispatch.
+                    if !stop.load(Ordering::Relaxed)
+                        && lease_socket_healthy(&liveness, Instant::now())
+                    {
+                        if let Err(error) = lease.lock().expect("lease lock poisoned").renew(now_ms() / 1000) {
+                            eprintln!("daemon: liveness lease renewal failed: {error}");
+                        }
+                    }
+                }
             }
             let _ = done.send(key);
         });
     }
 
+    let lease_job = || lease.as_ref().map(|(lease, liveness)| Job::Lease {
+        lease: Arc::clone(lease),
+        liveness: Arc::clone(liveness),
+        stop: Arc::clone(&stop),
+    });
+    // Arm at boot, after App has loaded successfully. A boot failure leaves the
+    // previous process's alarm untouched, and shutdown deliberately leaves it armed.
+    if let Some(job) = lease_job() {
+        active.insert(LEASE_JOB_KEY.to_string());
+        spawn_job(&app, &done_tx, LEASE_JOB_KEY.to_string(), job);
+    }
     eprintln!("daemon: service loop running");
     while !stop.load(Ordering::Relaxed) {
         let dispatch = |key: String, job: Job, queues: &mut Queues, active: &mut std::collections::HashSet<String>| {
@@ -307,6 +361,13 @@ where
                 let now = now_ms();
                 if let Some(liveness) = &socket_liveness {
                     check_socket_liveness(liveness, Instant::now(), SOCKET_WATCHDOG_THRESHOLD);
+                }
+                lease_ticks = (lease_ticks + 1) % LEASE_RENEW_TICKS;
+                if lease_ticks == 0 && !active.contains(LEASE_JOB_KEY) {
+                    if let Some(job) = lease_job() {
+                        // Coalesce slow renewals instead of building a backlog.
+                        dispatch(LEASE_JOB_KEY.to_string(), job, &mut queues, &mut active);
+                    }
                 }
                 // The store commits removal before returning jobs. A crash
                 // may lose a queued wake-up, but can never refire it.
@@ -344,6 +405,10 @@ where
 }
 
 #[cfg(test)]
+#[path = "daemon_lease_tests.rs"]
+mod lease_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -360,5 +425,16 @@ mod tests {
             SOCKET_WATCHDOG_THRESHOLD,
         );
         assert!(liveness.reconnect_requested(), "stale socket is forcibly reconnected");
+    }
+
+    #[test]
+    fn lease_requires_recent_socket_activity_without_a_pending_reconnect() {
+        let liveness = crate::transport::SocketLiveness::new();
+        let now = Instant::now();
+        liveness.note_io_at(now);
+        assert!(lease_socket_healthy(&liveness, now + SOCKET_WATCHDOG_THRESHOLD));
+        assert!(!lease_socket_healthy(&liveness, now + SOCKET_WATCHDOG_THRESHOLD + Duration::from_millis(1)));
+        liveness.request_reconnect();
+        assert!(!lease_socket_healthy(&liveness, now));
     }
 }

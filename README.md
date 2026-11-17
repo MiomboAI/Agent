@@ -179,6 +179,8 @@ directory owner-only; these protections do not replace directory ownership.
 | `SUBAGENT_POOL` | Required for new supervised launches; must match the selected lane's declared subscription dependency. Missing/mismatched pool blocks launch. |
 | `AGENT_SERVICE_TIER`, `<ENGINE>_BIN` | Service tier and CLI path overrides. |
 | `BRIDGE_CHANNEL_ID` | Bridge channel. Unset means mentions only; a reply of exactly `SILENCE` posts nothing. |
+| `LIVENESS_CHANNEL_ID` | Opt-in Slack alarm channel, read at daemon boot. Unset or blank disables the lease. |
+| `LIVENESS_LEASE_MINUTES` | Alarm delay, default 15 minutes; whole minutes from 7 to 172800 (Slack's 120-day maximum). Only read when the lease is enabled. |
 | `AGENT_SESSION_PREFIX` | Canonical owner id for `<owner>-<project>-<lane>`; must match the agent assigned in the job role. |
 | `AGENT_SESSION_GATE`, `AGENT_GATE_PYTHON` | Operator-only absolute native paths. Defaults: `~/projects/fleet-ops/fleet-harness/tools/session_gate.py`, `/usr/bin/python3`. No launch fallback if unavailable. |
 | `AGENT_ROOT`, `AGENT_TIMEOUT_MS`, `HEARTBEAT_MODEL`, `HEARTBEAT_EFFORT` | Working directory, turn timeout, optional heartbeat override (never a presented setting). |
@@ -187,6 +189,20 @@ Who the agent *is* lives in `identity.md`, read fresh at the first
 turn of every new conversation. Editing it needs no restart and no
 state edit; conversations already underway keep the identity they
 started with.
+
+When enabled, the daemon schedules a liveness alarm at startup and replaces it
+every fifth heartbeat tick while the socket watchdog is healthy. The text names
+the agent using `AGENT_SESSION_PREFIX` and includes the last renewal time in UTC.
+A longer lease can accommodate expected laptop sleep. `--daemon --mock` leaves
+the lease off even when its environment keys are set.
+
+Renewal schedules the replacement before deleting the previous alarm. Boot
+cleanup lists pending messages for the configured channel and the same bot token;
+that channel's scheduled messages for this bot are reserved for the lease.
+Scheduling failures leave the old alarm armed; deletion failures are logged and
+may leave a duplicate alarm. Shutdown also leaves the alarm armed. No local lease
+state is written. Slack needs an existing pending alarm to report a failed boot;
+the first successful startup establishes that coverage.
 
 ## How it works
 
