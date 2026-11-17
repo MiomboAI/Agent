@@ -23,3 +23,7 @@ pub mod timers;
 pub mod tmux;
 pub mod tools;
 pub mod transport;
+
+#[cfg(test)]
+#[path = "../tests/support/http.rs"]
+mod test_http;

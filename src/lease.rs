@@ -93,12 +93,9 @@ impl Lease {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/http.rs"]
-mod http;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http as http;
     use serde_json::{json, Value};
 
     fn response(value: Value) -> (u16, String, String) {

@@ -4,14 +4,12 @@ use super::*;
 use crate::engine::MockEngine;
 use crate::lease::LeaseConfig;
 use crate::state::Config;
+use crate::test_http as http;
 use crate::transport::{MockTransport, SlackApi, SocketLiveness};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
-
-#[path = "../tests/support/http.rs"]
-mod http;
 
 struct Daemon {
     root: PathBuf,
