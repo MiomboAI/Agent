@@ -576,6 +576,7 @@ pub fn set_status_body(channel: &str, thread_ts: &str, status: &str, loading_mes
 /// Minimal Slack Web API client (sync, rustls via ureq). The bot token
 /// is used for every call except `apps.connections.open`, which takes
 /// the app-level token explicitly.
+#[derive(Clone)]
 pub struct SlackApi {
     base_url: String,
     bot_token: String,
@@ -764,6 +765,73 @@ impl SlackApi {
             "assistant.threads.setStatus",
             &set_status_body(channel, thread_ts, status, loading_messages),
         )
+    }
+
+    /// Schedule ordinary message text at a Unix timestamp, returning its deletion ID.
+    pub fn schedule_message(
+        &self,
+        channel: &str,
+        text: &str,
+        post_at: u64,
+    ) -> Result<String, String> {
+        let data = self.call(
+            "chat.scheduleMessage",
+            &json!({ "channel": channel, "text": text, "post_at": post_at }),
+        )?;
+        str_field(&data, "scheduled_message_id")
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "chat.scheduleMessage: missing scheduled_message_id in response".into())
+    }
+
+    /// Delete a pending message; Slack rejects messages due within 60 seconds.
+    pub fn delete_scheduled_message(&self, channel: &str, id: &str) -> Result<(), String> {
+        self.call(
+            "chat.deleteScheduledMessage",
+            &json!({ "channel": channel, "scheduled_message_id": id }),
+        )?;
+        Ok(())
+    }
+
+    /// List pending IDs in a channel, following every page before returning.
+    /// Slack returns only API messages scheduled with the same token:
+    /// <https://docs.slack.dev/reference/methods/chat.scheduledMessages.list/>.
+    pub fn scheduled_message_ids(&self, channel: &str) -> Result<Vec<String>, String> {
+        let mut ids = Vec::new();
+        let mut cursor = String::new();
+        let mut seen_cursors = BTreeSet::new();
+        // Match the roster's bound so malformed pagination cannot run forever.
+        for _ in 0..100 {
+            let mut body = json!({ "channel": channel, "limit": 100 });
+            if !cursor.is_empty() {
+                body["cursor"] = json!(cursor);
+            }
+            let data = self.call("chat.scheduledMessages.list", &body)?;
+            let messages = data["scheduled_messages"].as_array()
+                .ok_or("chat.scheduledMessages.list: missing scheduled_messages array in response")?;
+            for message in messages {
+                // The method reference shows numeric IDs; the scheduling guide
+                // shows strings. Preserve either spelling for the delete call.
+                let id = match &message["id"] {
+                    Value::String(id) if !id.trim().is_empty() => id.clone(),
+                    Value::Number(id) if id.as_u64().is_some() => id.to_string(),
+                    _ => return Err("chat.scheduledMessages.list: invalid scheduled message id".into()),
+                };
+                ids.push(id);
+            }
+            cursor = match &data["response_metadata"]["next_cursor"] {
+                Value::Null => String::new(),
+                Value::String(cursor) => cursor.trim().to_string(),
+                _ => return Err("chat.scheduledMessages.list: invalid pagination cursor".into()),
+            };
+            if cursor.is_empty() {
+                return Ok(ids);
+            }
+            if !seen_cursors.insert(cursor.clone()) {
+                return Err("chat.scheduledMessages.list: repeated pagination cursor".into());
+            }
+        }
+        Err("chat.scheduledMessages.list: pagination exceeded 100 pages".into())
     }
 
     /// `chat.postMessage`, returning the posted message's `ts`.
