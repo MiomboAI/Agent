@@ -37,7 +37,7 @@ pub enum HandleOutcome {
     Posted,
     /// A scheduled reply persisted locally without a Slack destination.
     Saved,
-    /// Bridge discretion: the agent replied SILENCE; nothing was
+    /// A bridge SILENCE or effectively empty wake-up reply; nothing was
     /// posted and no retry or placeholder is substituted.
     Silence,
     /// The reply rendered to nothing; nothing was posted.
@@ -1651,6 +1651,7 @@ impl<E: Engine, T: Transport> App<E, T> {
     /// Resume the conversation that set a one-shot wake-up, using its normal tools.
     /// The daemon queues this behind other turns for the same key. Slack keys
     /// recover their DM or thread destination; local conversations save locally.
+    /// Effectively empty replies complete silently without a retry or placeholder.
     ///
     /// # Errors
     /// Returns errors from the engine, state persistence, or reply transport.
@@ -1781,38 +1782,16 @@ impl<E: Engine, T: Transport> App<E, T> {
         let run = (|this: &Self| -> Result<ToolLoopOutcome, String> {
             let initial = this.run_turn_with_fallback(key, &prompt, body, TurnSlot::Conversation)?;
             let mut out = this.run_tool_loop(key, initial.response, &ctx, body)?;
-            if out.response.trim().is_empty()
-                || (kind == TurnKind::WakeUp && strip_tool_markup(out.response.trim()).trim().is_empty())
-            {
-                // Retry an empty reply once. Scheduled turns must retain any
-                // sessions started before the empty answer for supervision.
-                if kind == TurnKind::WakeUp && !out.created_sessions.is_empty() {
-                    this.register_supervision(
-                        key, channel, thread_ts.map(str::to_string),
-                        status_thread.map(str::to_string), out.created_sessions.clone(), body,
-                    );
-                }
+            if kind == TurnKind::User && is_effectively_empty(&out.response) {
+                // User turns need an answer; scheduled watches may have nothing to report.
                 eprintln!("empty final reply; retrying with a nudge key={key}");
                 let seed = this.run_turn_with_fallback(
                     key,
-                    if kind == TurnKind::WakeUp {
-                        "[System note: your previous reply was empty. Complete the scheduled instruction now and give a non-empty final reply.]"
-                    } else {
-                        "[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]"
-                    },
+                    "[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]",
                     body,
                     TurnSlot::Conversation,
                 )?;
-                let mut retried = this.run_tool_loop(key, seed.response, &ctx, body)?;
-                if kind == TurnKind::WakeUp {
-                    for session in out.created_sessions {
-                        if !retried.created_sessions.contains(&session) {
-                            retried.created_sessions.push(session);
-                        }
-                    }
-                    retried.user_prose.splice(0..0, out.user_prose);
-                }
-                out = retried;
+                out = this.run_tool_loop(key, seed.response, &ctx, body)?;
             }
             Ok(out)
         })(self);
@@ -1865,11 +1844,12 @@ impl<E: Engine, T: Transport> App<E, T> {
             eprintln!("crew mentions stripped from bot-mention reply key={key}");
             reply = guarded;
         }
-        if kind == TurnKind::WakeUp && reply.trim().is_empty() {
+        if kind == TurnKind::WakeUp && is_effectively_empty(&reply) {
+            eprintln!("wake-up silence key={key}");
             self.settle_thread_status_with_count(
                 key, channel, status_thread, live_supervised.len(),
             );
-            return Err("wake-up returned an empty reply after one retry".to_string());
+            return Ok(HandleOutcome::Silence);
         }
         if kind == TurnKind::WakeUp && channel.is_empty() {
             let conversation_id = self.conversations().get(key).cloned();
@@ -1885,8 +1865,8 @@ impl<E: Engine, T: Transport> App<E, T> {
             ).map_err(|e| format!("failed to save wake-up reply: {e}"))?;
             return Ok(HandleOutcome::Saved);
         }
-        if reply.trim().is_empty() {
-            reply = if raw_reply.is_empty() {
+        if is_effectively_empty(&reply) {
+            reply = if is_effectively_empty(&raw_reply) {
                 "(no response)".to_string()
             } else {
                 "Acknowledged. I will attend to it.".to_string()
@@ -2288,6 +2268,14 @@ impl<E: Engine, T: Transport> App<E, T> {
         }
         Ok(())
     }
+}
+
+/// Whitespace, controls, and Unicode default-ignorables contain no visible reply.
+/// Only classify emptiness: joiners and selectors in real text must stay intact.
+fn is_effectively_empty(text: &str) -> bool {
+    regex::Regex::new(r"\A[\s\p{Cc}\p{Default_Ignorable_Code_Point}]*\z")
+        .expect("valid empty-reply regex")
+        .is_match(text)
 }
 
 /// The setup conversation's models step text.
