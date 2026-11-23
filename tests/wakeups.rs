@@ -207,6 +207,95 @@ fn assert_destination(post: &Outgoing, channel: &str, thread_ts: Option<&str>) {
     }
 }
 
+fn assert_silent_wake_up(reply: &str) {
+    for key in ["dm:DTEST", "CTEST:123.456", "wakeup-local"] {
+        let root = Fixture::new();
+        let (app, calls, _, transport) = build_app(&root, vec![reply.into()]);
+        assert_eq!(
+            app.handle_wake_up(key, "Check for anything needing attention."),
+            Ok(HandleOutcome::Silence),
+            "key={key}, reply={reply:?}",
+        );
+        assert!(transport.posted().is_empty(), "silent wake-up posted: {reply:?}");
+        let call = next_call(&calls);
+        assert!(call.prompt.contains("Wake-up: Check for anything needing attention."));
+        assert!(calls.try_recv().is_err(), "silent wake-up retried: {reply:?}");
+        assert_eq!(app.conversations().get(key).map(String::as_str), Some("created-conversation"));
+        let saved: Value = serde_json::from_slice(
+            &fs::read(root.0.join("state/conversations.json")).expect("persisted conversations"),
+        ).expect("valid conversations");
+        assert_eq!(saved[key], "created-conversation");
+    }
+}
+
+#[test]
+fn empty_wake_up_is_silent_without_retry() {
+    for reply in ["", " \t\r\n\u{a0}", "<think>Nothing needs attention.</think>"] {
+        assert_silent_wake_up(reply);
+    }
+}
+
+#[test]
+fn invisible_wake_up_is_silent_without_retry() {
+    for reply in [
+        "\u{200b}", "\u{200c}", "\u{200d}", "\u{feff}",
+        "\u{ad}", "\u{34f}", "\u{61c}", "\u{2060}", "\u{fe0f}", "\u{115f}", "\u{e0100}",
+        "\0\u{7f}\u{9f}",
+        " \t\u{200b}\u{200c}\u{200d}\u{feff}\u{200e}\u{202a}\u{2069}\n",
+        "<think>Nothing needs attention.</think>\u{200b}",
+    ] {
+        assert_silent_wake_up(reply);
+    }
+}
+
+#[test]
+fn wake_up_with_visible_message_still_posts() {
+    for reply in [
+        "The bridge needs your attention.", "Café status: ready ☕", "👩\u{200d}💻",
+        "\u{200b}Cafe\u{301} is ready.\u{200b}",
+        "\u{600}", "\u{301}",
+    ] {
+        let root = Fixture::new();
+        let (app, calls, _, transport) = build_app(&root, vec![reply.into()]);
+        assert_eq!(app.handle_wake_up("dm:DTEST", "Check the bridge."), Ok(HandleOutcome::Posted));
+        let posted = transport.posted();
+        assert_eq!(posted.len(), 1);
+        assert_destination(&posted[0], "DTEST", None);
+        assert!(matches!(&posted[0], Outgoing::Message { text, .. } if text == reply));
+        next_call(&calls);
+        assert!(calls.try_recv().is_err(), "visible wake-up retried: {reply:?}");
+    }
+}
+
+#[test]
+fn empty_human_dm_retries_then_posts_reply_or_filler() {
+    for (first, second, expected) in [
+        ("", "", "(no response)"),
+        (" \t\n", " \t\n", "(no response)"),
+        ("", "<think>Still thinking.</think>", "Acknowledged. I will attend to it."),
+        ("", "Here is the answer.", "Here is the answer."),
+        ("\u{200b}", "Here is the answer.", "Here is the answer."),
+        ("\u{200b}", "\u{200b}", "(no response)"),
+    ] {
+        let root = Fixture::new();
+        let (app, calls, _, transport) = build_app(&root, vec![first.into(), second.into()]);
+        assert_eq!(
+            app.handle_inbound(&inbound("dm:DTEST", "DTEST", "Please answer.")),
+            Ok(HandleOutcome::Posted),
+        );
+        next_call(&calls);
+        let retry = next_call(&calls);
+        assert!(retry.prompt.starts_with(
+            "[System note: your previous reply was empty. Answer the user now, in plain text, with what they asked for.]"));
+        assert_eq!(retry.conversation_id.as_deref(), Some("created-conversation"));
+        assert!(calls.try_recv().is_err(), "human DM retried more than once");
+        let posted = transport.posted();
+        assert_eq!(posted.len(), 1);
+        assert_destination(&posted[0], "DTEST", None);
+        assert!(matches!(&posted[0], Outgoing::Message { text, .. } if text == expected), "{posted:?}");
+    }
+}
+
 #[test]
 fn tool_persists_origin_and_wake_up_resumes_its_conversation() {
     for (key, channel, thread_ts) in [

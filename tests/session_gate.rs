@@ -449,27 +449,23 @@ fn selftest_is_offline_and_does_not_read_or_rewrite_native_config() {
 }
 
 #[test]
-fn wake_up_retains_created_sessions_when_empty_retry_succeeds_or_errors() {
+fn silent_wake_up_retains_created_sessions_without_retry() {
+    use rust_supervisor_prototype::app::HandleOutcome;
     use rust_supervisor_prototype::engine::{Engine, Turn};
     use rust_supervisor_prototype::heartbeat::Decision;
 
     struct WakeUpEngine {
         calls: AtomicUsize,
         create: String,
-        retry_errors: bool,
+        reply: String,
     }
     impl Engine for WakeUpEngine {
         fn turn(&self, _prompt: &str, conversation_id: Option<&str>) -> Result<Turn, String> {
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
-            // The resumed retry path tries the engine twice, then
-            // attempts a fresh conversation once. All three must fail here.
-            if self.retry_errors && (2..=4).contains(&call) {
-                return Err("fixture retry engine failure".into());
-            }
             Ok(Turn {
                 response: match call {
                     0 => self.create.clone(),
-                    1 => String::new(),
+                    1 => self.reply.clone(),
                     _ => "The worker is making progress.".into(),
                 },
                 conversation_id: Some(conversation_id.unwrap_or("wake-up-gate-conversation").into()),
@@ -478,12 +474,12 @@ fn wake_up_retains_created_sessions_when_empty_retry_succeeds_or_errors() {
         }
     }
 
-    for retry_errors in [false, true] {
+    for reply in ["", "\u{200b}"] {
         let f = Fixture::new();
         let engine = WakeUpEngine {
             calls: AtomicUsize::new(0),
             create: format!("AGENT_TOOL_CALL {}", json!({"tool":"tmux_create","args":f.args})),
-            retry_errors,
+            reply: reply.into(),
         };
         let transport = MockTransport::default();
         let mut app = App::new(f.app.config_snapshot(), engine, transport.clone()).unwrap();
@@ -491,8 +487,8 @@ fn wake_up_retains_created_sessions_when_empty_retry_succeeds_or_errors() {
         app.tmux = f.app.tmux.clone();
         app.engine_retry_delay = std::time::Duration::ZERO;
         let result = app.handle_wake_up("wakeup-local", "Start the fixture task.");
-        assert_eq!(result.is_err(), retry_errors, "{result:?}");
-        assert_eq!(app.engine.calls.load(Ordering::Relaxed), if retry_errors { 5 } else { 3 });
+        assert_eq!(result, Ok(HandleOutcome::Silence));
+        assert_eq!(app.engine.calls.load(Ordering::Relaxed), 2, "no retry after tool result");
         let entry = app.supervision().get("wakeup-local").cloned().expect("created session retained");
         assert_eq!(entry.sessions, ["agent-demo-lane"]);
         assert_eq!(entry.channel, "");
