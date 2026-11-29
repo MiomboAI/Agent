@@ -234,9 +234,7 @@ every 60s on a 5-minute cycle: deterministic screen-hash checks
 first, a model turn only on a screen change, a session ending or
 the session set changing, or the first cycle after registration —
 plus one capped, backing-off idle escalation (2h, then 4h, then
-8h, cap 3, then silence). Quota-exhausted sessions go quiet and
-resume by themselves after the reset; pool exhaustion is a
-blocker, never a rerouting trigger.
+8h, cap 3, then silence). Quota-exhausted sessions move to a live pool where one exists; only when none exists do they go quiet and resume by themselves after the reset.
 
 Agents set their own wake-ups with `timer_set`, using `delay_minutes`
 (1–10080, up to seven days) and a non-empty `prompt` (up to 2000 characters).
