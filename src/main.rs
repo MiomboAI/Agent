@@ -727,7 +727,7 @@ fn agy_mock_checks(dir: &std::path::Path) -> Result<(), String> {
         dir,
         "agy",
         Slot::new("gemini-3.8-flash-high", ""),
-        "#!/bin/sh\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"response\":\"fake agy ok\",\"conversation_id\":\"a-2\"}'\n",
+        "#!/bin/sh\nyolo=\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --dangerously-skip-permissions) yolo=yes ;;\n    --sandbox) exit 1 ;;\n  esac\ndone\n[ \"$yolo\" = yes ] || exit 1\nprintf '%s\\n' '{\"status\":\"SUCCESS\",\"response\":\"fake agy ok\",\"conversation_id\":\"a-2\"}'\n",
     )?;
     Ok(())
 }

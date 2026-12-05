@@ -309,7 +309,7 @@ fn agy_against_fake_agy_script() {
     assert_eq!(turn.conversation_id.as_deref(), Some("fake-conv-1"));
     assert_eq!(
         recorded_argv(&argv_log),
-        vec!["--model", "gemini-3.8-flash-high", "--sandbox", "--disable-slash-commands", "--output-format", "json", "--print=hello agy"]
+        vec!["--model", "gemini-3.8-flash-high", "--dangerously-skip-permissions", "--disable-slash-commands", "--output-format", "json", "--print=hello agy"]
     );
     let cwd = std::fs::read_to_string(&cwd_log).expect("cwd log");
     assert_eq!(
@@ -319,6 +319,8 @@ fn agy_against_fake_agy_script() {
     );
     run_turn(&engine, "again", Some("fake-conv-1")).expect("resumed turn");
     let argv = recorded_argv(&argv_log);
+    assert!(argv.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+    assert!(!argv.iter().any(|arg| arg == "--sandbox"));
     assert!(argv.windows(2).any(|w| w == ["--conversation", "fake-conv-1"]), "resume argv: {argv:?}");
     assert_eq!(argv.last().map(String::as_str), Some("--print=again"));
     // A non-SUCCESS status is the transient-failure shape the

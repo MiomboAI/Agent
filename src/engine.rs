@@ -908,17 +908,24 @@ pub fn parse_kimi_output(stdout: &str, fallback_conversation_id: Option<&str>) -
     Ok(Turn { response, conversation_id: sid, served_model: None })
 }
 
-/// Sandboxed Agy JSON one-shot argv. Effort is part of the model id (e.g. `-high`).
-/// Agy always uses the runtime directory rather than the thread's directory.
-pub fn agy_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
-    let mut args = vec![
+/// Shared Agy launch policy for front turns and interactive children.
+fn agy_launch_args(slot: &Slot) -> Vec<String> {
+    vec![
         "--model".to_string(),
         slot.model.clone(),
-        "--sandbox".to_string(),
+        "--dangerously-skip-permissions".to_string(),
+    ]
+}
+
+/// Agy JSON one-shot argv. Effort is part of the model id (e.g. `-high`).
+/// Agy always uses the runtime directory rather than the thread's directory.
+pub fn agy_args(slot: &Slot, prompt: &str, conversation_id: Option<&str>) -> Vec<String> {
+    let mut args = agy_launch_args(slot);
+    args.extend([
         "--disable-slash-commands".to_string(),
         "--output-format".to_string(),
         "json".to_string(),
-    ];
+    ]);
     append_optional_arg(&mut args, "--conversation", conversation_id);
     args.push(format!("--print={prompt}"));
     args
@@ -1010,7 +1017,11 @@ fn parse_cli_output(engine: &str, stdout: &str, conversation_id: Option<&str>) -
 pub fn child_argv(engine: &str, slot: &Slot) -> Option<Vec<String>> {
     let bin = crate::detect::engine_bin(engine);
     Some(match engine {
-        "agy" => vec![bin, "--model".to_string(), slot.model.clone(), "--dangerously-skip-permissions".to_string()],
+        "agy" => {
+            let mut args = vec![bin];
+            args.extend(agy_launch_args(slot));
+            args
+        }
         "codex" => {
             let mut a = vec![bin, "-m".to_string(), slot.model.clone()];
             if !slot.effort.is_empty() {
@@ -1501,11 +1512,11 @@ mod tests {
     fn agy_args_and_parse_status_gate() {
         assert_eq!(
             agy_args(&Slot::new("gemini-3.8-flash-high", ""), "hello", None),
-            vec!["--model", "gemini-3.8-flash-high", "--sandbox", "--disable-slash-commands", "--output-format", "json", "--print=hello"]
+            vec!["--model", "gemini-3.8-flash-high", "--dangerously-skip-permissions", "--disable-slash-commands", "--output-format", "json", "--print=hello"]
         );
         assert_eq!(
             agy_args(&Slot::new("gemini-3.8-flash-high", ""), "again", Some("conv-1")),
-            vec!["--model", "gemini-3.8-flash-high", "--sandbox", "--disable-slash-commands", "--output-format", "json", "--conversation", "conv-1", "--print=again"]
+            vec!["--model", "gemini-3.8-flash-high", "--dangerously-skip-permissions", "--disable-slash-commands", "--output-format", "json", "--conversation", "conv-1", "--print=again"]
         );
         let out = "noise {\"status\":\"SUCCESS\",\"response\":\"the reply\",\"conversation_id\":\"conv-9\"} tail";
         let turn = parse_agy_output(out, None).expect("parses");
