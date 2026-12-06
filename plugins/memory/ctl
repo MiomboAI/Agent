@@ -68,17 +68,21 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
     if force_rebuild and db_path.exists():
         db_path.unlink()
 
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=15.0)
     try:
         try:
             os.chmod(db_path, 0o600)
         except OSError:
             pass
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA busy_timeout = 15000")
         con.executescript(SCHEMA_SQL)
+        con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT value FROM meta WHERE key = 'log_offset'").fetchone()
         offset = int(row[0]) if row else 0
 
         if not log_path.is_file():
+            con.commit()
             return db_path
 
         size = log_path.stat().st_size
@@ -90,6 +94,11 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
             offset = 0
 
         if size > offset:
+            insert_sql = (
+                "INSERT OR IGNORE INTO events "
+                "(seq, ts_ms, iso_utc, addr, direction, kind, sender, session_id, model, text) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
             with log_path.open("rb") as f:
                 f.seek(offset)
                 batch: list[tuple] = []
@@ -118,13 +127,12 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
                         rec.get("model"),
                         str(rec["text"]),
                     ))
+                    if len(batch) >= 2000:
+                        con.executemany(insert_sql, batch)
+                        batch.clear()
             if batch:
-                con.executemany(
-                    "INSERT OR IGNORE INTO events "
-                    "(seq, ts_ms, iso_utc, addr, direction, kind, sender, session_id, model, text) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    batch,
-                )
+                con.executemany(insert_sql, batch)
+                batch.clear()
             con.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('log_offset', ?)",
                 (str(new_offset),),
@@ -136,8 +144,9 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
 
 
 def open_readonly(db_path: Path) -> sqlite3.Connection:
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15.0)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout = 15000")
     con.execute("PRAGMA query_only = ON")
     return con
 
@@ -179,9 +188,10 @@ def cmd_search(db_path: Path, args: list[str]) -> dict:
         try:
             rows = [dict(r) for r in con.execute(sql, params).fetchall()]
         except sqlite3.OperationalError:
-            # Fallback to quoted phrase search if user passed raw punctuation.
-            escaped = '"' + query.replace('"', '""') + '"'
-            params[0] = escaped
+            # Fallback: quote each whitespace token individually so punctuated
+            # multi-word queries like `PROJECT-ORBIT-7741 Alex` match non-adjacent terms!
+            tokens = [t for t in query.split() if t]
+            params[0] = " ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)
             rows = [dict(r) for r in con.execute(sql, params).fetchall()]
         return {"query": query, "count": len(rows), "matches": rows}
     finally:
@@ -189,9 +199,10 @@ def cmd_search(db_path: Path, args: list[str]) -> dict:
 
 
 def cmd_read(db_path: Path, args: list[str]) -> dict:
-    from_seq = 1
-    to_seq = 100
+    from_seq: int | None = None
+    to_seq: int | None = None
     addr = None
+    positional: list[int] = []
     i = 0
     while i < len(args):
         if args[i] == "--from" and i + 1 < len(args):
@@ -203,8 +214,16 @@ def cmd_read(db_path: Path, args: list[str]) -> dict:
         elif args[i] == "--addr" and i + 1 < len(args):
             addr = args[i + 1]
             i += 2
+        elif args[i].isdigit():
+            positional.append(int(args[i]))
+            i += 1
         else:
             raise ValueError(f"unknown read option: {args[i]}")
+    if from_seq is None and positional:
+        from_seq = positional[0]
+        to_seq = positional[1] if len(positional) >= 2 else positional[0]
+    from_seq = 1 if from_seq is None else from_seq
+    to_seq = max(from_seq, 100) if to_seq is None else to_seq
     if to_seq < from_seq:
         raise ValueError("--to must be >= --from")
     con = open_readonly(db_path)

@@ -1,0 +1,21 @@
+{
+  "name": "sim",
+  "kind": "comms",
+  "runtime": "python3",
+  "description": "Inspectable Slack-equivalent simulator comms plugin reusing slack_lib rendering, routing, dedup, one-hop bot guard, file uploads, direct ctl, and liveness lease over local state/sim/",
+  "entrypoints": {
+    "listen": "listen",
+    "ctl": "ctl"
+  },
+  "env": {
+    "optional": [
+      "SIM_BOT_USER_ID",
+      "BRIDGE_CHANNEL_ID",
+      "SLACK_BOT_ALLOWLIST",
+      "LIVENESS_CHANNEL_ID",
+      "LIVENESS_LEASE_MINUTES",
+      "SIM_LEASE_INTERVAL_SECS",
+      "AGENT_NAME"
+    ]
+  }
+}

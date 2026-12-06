@@ -35,7 +35,7 @@ Three Rust crates (`serde`, `serde_json`, `signal-hook`), zero async runtime, ze
 | `src/engine.rs` | Universal `PluginEngine` (stdin prompt → stdout JSON or plain text, capped pipes, timeout) + `MockEngine`. |
 | `src/kernel.rs` | Inbox & timer polling loop, per-address FIFO workers, L0 `memory.md` + identity/system bootstrap, empty-reply single retry, L2 verbatim logging, outbox delivery, `run/reload` graceful drain (`EXIT_RELOAD = 75`). |
 | `src/boot.rs` | Layer 0 watchdog: `bin/current` ↔ `bin/previous`, `run/ready` PID check, automatic rollback + stderr report into `state/inbox/`. |
-| `src/ctl.rs` | Direct spool control (`status`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and generic passthrough dispatch to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, etc.). |
+| `src/ctl.rs` | Direct spool control (`status`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and zero-wrapper Unix `exec` passthrough to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, `capabilities`, etc.). |
 | `src/main.rs` | Multicall CLI: `boot`, `kernel`, `plugin`, `plugins`, `ctl`, `selftest`. |
 
 ## On-Disk Layout
@@ -46,12 +46,15 @@ Three Rust crates (`serde`, `serde_json`, `signal-hook`), zero async runtime, ze
 ├── identity.md                # Persona (read fresh per new Address)
 ├── system.md                  # Optional editable operating manual
 ├── memory.md                  # Optional L0 hot cache (agent-owned, cites L2 seq IDs)
+├── skills/                    # Optional instance-local SKILL.md guides
+├── mcp.json                   # Optional instance-local MCP server manifest
 ├── plugins/                   # Optional instance-local plugins (override bundled plugins)
 ├── bin/
 │   ├── current -> releases/...
 │   ├── previous -> releases/...
 │   └── releases/
 ├── run/
+│   ├── bin/agent              # PATH shim ensuring bare `agent` always resolves to this binary
 │   ├── ready                  # {"pid", "started_ms"} written by kernel on boot
 │   └── reload                 # Trigger file written by `agent ctl reload`
 └── state/
@@ -59,10 +62,11 @@ Three Rust crates (`serde`, `serde_json`, `signal-hook`), zero async runtime, ze
     ├── outbox/<plugin>/       # Outbound reply JSON files (removed by comms plugin after send)
     ├── threads/               # One JSON file per Address (<fnv1a64>.json)
     ├── timers/                # Lock-free one-file-per-timer (<fire_at_ms>-<id>.json)
+    ├── sim/                   # Inspectable Slack-equivalent simulator workspace (`agent plugin sim`)
     ├── memory/
-    │   ├── events.jsonl       # L2 lossless immutable verbatim event log ($0 ingest)
-    │   └── index.sqlite       # L1 deterministic rebuildable SQLite FTS5 index
+    │   ├── events.jsonl       # L2 lossless immutable verbatim event log ($0 ingest, O(1) tail seek)
+    │   └── index.sqlite       # L1 deterministic rebuildable SQLite FTS5 index (WAL, streaming sync)
     ├── workers/
-    │   └── <name>/            # Parallel multi-CLI tmux worker state (meta.json, prompt.txt, result.json, output.log)
+    │   └── <name>/            # Zero-tmux POSIX & PTY worker state (meta.json, output.log, result.json, in/, questions/, answers/)
     └── last-promote.json      # Rollback notification target
 ```

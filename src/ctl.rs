@@ -9,6 +9,7 @@ use crate::store::{
 };
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -207,7 +208,16 @@ fn run_event(layout: &Layout, args: &[String]) -> Result<()> {
                 };
                 i += 2;
             }
-            other => return Err(Error::msg(format!("unknown event option: {other}"))),
+            other if other.starts_with('-') => {
+                return Err(Error::msg(format!("unknown event option: {other}")));
+            }
+            other => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(other);
+                i += 1;
+            }
         }
     }
     if text.trim().is_empty() {
@@ -268,7 +278,19 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
                 no_reload = true;
                 i += 1;
             }
-            other => return Err(Error::msg(format!("unknown promote option: {other}"))),
+            other if other.starts_with('-') => {
+                return Err(Error::msg(format!("unknown promote option: {other}")));
+            }
+            other => {
+                match &mut note {
+                    Some(existing) => {
+                        existing.push(' ');
+                        existing.push_str(other);
+                    }
+                    None => note = Some(other.to_string()),
+                }
+                i += 1;
+            }
         }
     }
 
@@ -335,17 +357,11 @@ fn exec_comms_ctl(layout: &Layout, plugin_name: &str, args: &[String]) -> Result
             "comms plugin {plugin_name:?} does not provide a `ctl` entrypoint"
         ))
     })?;
-    let status = Command::new(&ctl)
+    let err = Command::new(&ctl)
         .args(args)
         .env("AGENT_ROOT", layout.root())
-        .status()
-        .map_err(|err| Error::msg(format!("executing {}: {err}", ctl.display())))?;
-    if !status.success() {
-        return Err(Error::msg(format!(
-            "comms plugin {plugin_name} ctl exited with {status}"
-        )));
-    }
-    Ok(())
+        .exec();
+    Err(Error::msg(format!("executing {}: {err}", ctl.display())))
 }
 
 fn is_valid_tool_name(name: &str) -> bool {
@@ -358,7 +374,7 @@ fn is_valid_tool_name(name: &str) -> bool {
 
 fn exec_tool_ctl(
     layout: &Layout,
-    name: &str,
+    _name: &str,
     ctl: &std::path::Path,
     args: &[String],
 ) -> Result<()> {
@@ -369,15 +385,8 @@ fn exec_tool_ctl(
             cmd.env("AGENT_BIN", exe);
         }
     }
-    let status = cmd
-        .status()
-        .map_err(|err| Error::msg(format!("executing {}: {err}", ctl.display())))?;
-    if !status.success() {
-        return Err(Error::msg(format!(
-            "{name} plugin ctl exited with {status}"
-        )));
-    }
-    Ok(())
+    let err = cmd.exec();
+    Err(Error::msg(format!("executing {}: {err}", ctl.display())))
 }
 
 fn default_addr(fallback_scope: &str) -> Result<Address> {
@@ -399,7 +408,8 @@ fn ctl_usage() -> &'static str {
        who <plugin>                                      List contacts via comms plugin ctl\n  \
        comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
        memory <search|read|sessions|sql|describe> [...]  Query L1/L2 verbatim event memory\n  \
-       workers <spawn|run|list|peek|read|kill> [...]     Run parallel multi-CLI workers in tmux\n  \
+       workers <spawn|run|list|peek|read|kill> [...]     Run parallel multi-CLI or shell workers in tmux\n  \
+       capabilities <skills|skill|mcps|verify|mcp-call>  Discover/verify/invoke Skills & MCP servers\n  \
        wake <delay_secs> <prompt...> [--addr <addr>]     Schedule a one-shot wake-up\n  \
        timers                                            List pending wake-ups\n  \
        cancel-timer <id>                                 Cancel a pending wake-up\n  \

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import socket
 import ssl
 import struct
@@ -133,6 +134,52 @@ def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, 
 # ---------------------------------------------------------------------------
 
 
+def engine_config(plugin_file: str | Path) -> dict[str, Any]:
+    """Resolve binary, model, effort, service_tier, and extra_args for an engine plugin.
+
+    Priority (zero allowlists — any CLI-compatible model passes straight through):
+      1) AGENT_MODEL / AGENT_EFFORT / AGENT_SERVICE_TIER (front-end .env or worker --model)
+      2) <ENGINE>_MODEL / <ENGINE>_EFFORT / <ENGINE>_SERVICE_TIER / <ENGINE>_BIN / <ENGINE>_EXTRA_ARGS
+      3) Default values from `plugin.json` beside `run` (single source of truth).
+    """
+    pdir = Path(plugin_file).resolve().parent
+    manifest_path = pdir / "plugin.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except Exception:
+            pass
+    name = str(manifest.get("name") or pdir.name).strip()
+    prefix = name.upper().replace("-", "_")
+
+    def _pick(shared_key: str, manifest_key: str) -> str:
+        val = (
+            os.environ.get(f"AGENT_{shared_key}", "").strip()
+            or os.environ.get(f"{prefix}_{shared_key}", "").strip()
+            or str(manifest.get(manifest_key) or "").strip()
+        )
+        return val
+
+    binary = (
+        os.environ.get(f"{prefix}_BIN", "").strip()
+        or str(manifest.get("binary") or name).strip()
+    )
+    raw_extra = os.environ.get(f"{prefix}_EXTRA_ARGS", "").strip()
+    extra_args = shlex.split(raw_extra) if raw_extra else []
+    return {
+        "name": name,
+        "binary": binary,
+        "model": _pick("MODEL", "default_model"),
+        "effort": _pick("EFFORT", "default_effort"),
+        "service_tier": _pick("SERVICE_TIER", "default_service_tier"),
+        "extra_args": extra_args,
+        "session_id": os.environ.get("AGENT_SESSION_ID", "").strip() or None,
+    }
+
+
 def read_prompt() -> str:
     return sys.stdin.read()
 
@@ -149,6 +196,57 @@ def emit_turn(
         payload["served_model"] = served_model
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def emit_progress(message: str) -> None:
+    """Emit one concise live progress line to stderr (captured live by detached workers)."""
+    clean = " ".join(message.strip().split())
+    if not clean:
+        return
+    if len(clean) > 220:
+        clean = clean[:217] + "..."
+    stamp = time.strftime("%H:%M:%S", time.gmtime())
+    sys.stderr.write(f"[{stamp}] {clean}\n")
+    sys.stderr.flush()
+
+
+def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
+    """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time."""
+    workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
+    proc = subprocess.Popen(
+        argv,
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    tail_lines: list[str] = []
+    assert proc.stdout is not None
+    try:
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            tail_lines.append(line)
+            if len(tail_lines) > 10:
+                tail_lines.pop(0)
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+    if rc != 0:
+        tail = "\n".join(tail_lines)[-500:]
+        detail = f": {tail}" if tail else ""
+        sys.stderr.write(f"engine exited with code {rc}: {argv[0]}{detail}\n")
+        sys.exit(rc or 1)
 
 
 def run_cli(argv: list[str]) -> str:

@@ -11,6 +11,7 @@ use agent::store::{
 };
 use serde_json::json;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -114,12 +115,11 @@ fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
             "comms plugin {name:?} lacks executable `listen` entrypoint"
         ))
     })?;
-    let status = Command::new(&listen)
+    let err = Command::new(&listen)
         .args(rest)
         .env("AGENT_ROOT", layout.root())
-        .status()
-        .map_err(|err| Error::msg(format!("launching {}: {err}", listen.display())))?;
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        .exec();
+    Err(Error::msg(format!("executing {}: {err}", listen.display())))
 }
 
 fn register_signals() -> Result<Arc<AtomicBool>> {

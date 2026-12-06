@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -269,6 +269,13 @@ impl Layout {
     #[must_use]
     pub fn run_dir(&self) -> PathBuf {
         self.root.join("run")
+    }
+
+    /// Private shim directory (`run/bin/`) prepended to `PATH` so bare `agent` always
+    /// resolves to this microkernel binary (never shadowed by unrelated CLIs on `PATH`).
+    #[must_use]
+    pub fn run_bin_dir(&self) -> PathBuf {
+        self.run_dir().join("bin")
     }
 
     /// Boot readiness handshake file (`run/ready`).
@@ -1177,20 +1184,11 @@ pub struct NewMemoryEntry<'a> {
 }
 
 impl EventLog {
-    /// Open or create an immutable event log at `path`, resuming sequence numbers from disk.
+    /// Open or create an immutable event log at `path`, resuming sequence numbers in O(1) RAM
+    /// by reading only the tail of the file.
     #[must_use]
     pub fn open(path: PathBuf) -> Self {
-        let last_seq = fs::read_to_string(&path)
-            .ok()
-            .and_then(|content| {
-                content
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .and_then(|l| serde_json::from_str::<Value>(l).ok())
-                    .and_then(|v| v.get("seq").and_then(Value::as_u64))
-            })
-            .unwrap_or(0);
+        let last_seq = read_last_event_seq(&path).unwrap_or(0);
         Self {
             path,
             next_seq: std::sync::Mutex::new(last_seq + 1),
@@ -1242,6 +1240,50 @@ impl EventLog {
             })?;
         *seq_guard = seq + 1;
         Ok(seq)
+    }
+}
+
+/// Read the last valid `seq` from a JSONL event log in O(1) memory by seeking backward from EOF.
+fn read_last_event_seq(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let mut window: u64 = 64 * 1024;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let slice = if start > 0 {
+            match text.find('\n') {
+                Some(idx) => &text[idx + 1..],
+                None => {
+                    if window >= len {
+                        return None;
+                    }
+                    window = window.saturating_mul(2).min(len);
+                    continue;
+                }
+            }
+        } else {
+            text.as_ref()
+        };
+        if let Some(seq) = slice
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+            .and_then(|v| v.get("seq").and_then(Value::as_u64))
+        {
+            return Some(seq);
+        }
+        if start == 0 {
+            return None;
+        }
+        window = window.saturating_mul(2).min(len);
     }
 }
 
@@ -1300,6 +1342,45 @@ mod tests {
         assert_eq!(store.list().expect("rest"), vec![t2.clone()]);
         assert!(store.cancel(&t2.id).expect("cancel"));
         assert!(store.list().expect("empty").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_log_tail_seek_resumes_seq_past_64kb_boundary() {
+        let dir = temp_dir("evlog");
+        let path = dir.join("events.jsonl");
+        let log = EventLog::open(path.clone());
+        let addr = Address::try_new("sim:dm:D1").expect("addr");
+        let payload = "x".repeat(4_000);
+        for _ in 0..30 {
+            log.append(NewMemoryEntry {
+                addr: &addr,
+                direction: LogDirection::In,
+                kind: EventKind::Message,
+                sender: "u",
+                session_id: None,
+                model: None,
+                text: &payload,
+                ts_ms: 1_000,
+            })
+            .expect("append");
+        }
+        assert!(fs::metadata(&path).expect("meta").len() > 100_000);
+        let reopened = EventLog::open(path);
+        assert_eq!(reopened.last_seq(), 30);
+        let next = reopened
+            .append(NewMemoryEntry {
+                addr: &addr,
+                direction: LogDirection::Out,
+                kind: EventKind::Message,
+                sender: "agent",
+                session_id: None,
+                model: Some("test"),
+                text: "done",
+                ts_ms: 2_000,
+            })
+            .expect("append next");
+        assert_eq!(next, 31);
         let _ = fs::remove_dir_all(&dir);
     }
 }

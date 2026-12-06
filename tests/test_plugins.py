@@ -402,6 +402,92 @@ class TestAllSevenEnginePlugins(unittest.TestCase):
                 argv_logged = argv_file.read_text(encoding="utf-8")
                 self.assertIn(must_flag, argv_logged, f"engine={name} missing {must_flag}")
                 self.assertIn(default_model, argv_logged, f"engine={name} missing default model {default_model}")
+
+            # Verify arbitrary per-engine model via <ENGINE>_MODEL, AGENT_MODEL precedence, and <ENGINE>_EXTRA_ARGS
+            pi_argv = tmp / "pi-custom.argv"
+            pi_shim = tmp / "fake-pi-custom.sh"
+            pi_shim.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" > {pi_argv}\n"
+                'printf \'{"type":"session","id":"s9"}\\n{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"custom-ok"}]}}\\n\'\n',
+                encoding="utf-8",
+            )
+            pi_shim.chmod(0o700)
+            pi_env = os.environ.copy()
+            for k in ("AGENT_MODEL", "AGENT_EFFORT", "AGENT_SESSION_ID"):
+                pi_env.pop(k, None)
+            pi_env.update({
+                "PI_BIN": str(pi_shim),
+                "PI_MODEL": "any-provider/any-pi-model",
+                "PI_EXTRA_ARGS": "--thinking high",
+                "AGENT_WORKDIR": str(tmp),
+            })
+            out = json.loads(subprocess.check_output(
+                [str(REPO / "plugins" / "engines" / "pi" / "run")],
+                input="hello",
+                env=pi_env,
+                text=True,
+            ))
+            self.assertEqual(out["served_model"], "any-provider/any-pi-model")
+            logged = pi_argv.read_text(encoding="utf-8")
+            self.assertIn("any-provider/any-pi-model", logged)
+            self.assertIn("--thinking high", logged)
+
+            # AGENT_MODEL overrides PI_MODEL when both are set
+            pi_env["AGENT_MODEL"] = "override/custom-model-2"
+            out2 = json.loads(subprocess.check_output(
+                [str(REPO / "plugins" / "engines" / "pi" / "run")],
+                input="hello",
+                env=pi_env,
+                text=True,
+            ))
+            self.assertEqual(out2["served_model"], "override/custom-model-2")
+            self.assertIn("override/custom-model-2", pi_argv.read_text(encoding="utf-8"))
+            self.assertIn("--no-skills", pi_argv.read_text(encoding="utf-8"))
+
+            # Verify pi surfaces upstream stopReason=error errorMessage clearly
+            pi_err_shim = tmp / "fake-pi-err.sh"
+            pi_err_shim.write_text(
+                '#!/bin/sh\nprintf \'{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"429: plan limit exceeded","content":[]}}\\n\'\n',
+                encoding="utf-8",
+            )
+            pi_err_shim.chmod(0o700)
+            err_proc = subprocess.run(
+                [str(REPO / "plugins" / "engines" / "pi" / "run")],
+                input="hi",
+                env={**pi_env, "PI_BIN": str(pi_err_shim)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(err_proc.returncode, 0)
+            self.assertIn("429: plan limit exceeded", err_proc.stderr)
+
+            # Verify punctuated multi-word non-adjacent FTS5 search + positional read + concurrent WAL safety
+            mem_root = tmp / "mem-test"
+            mem_dir = mem_root / "state" / "memory"
+            mem_dir.mkdir(parents=True)
+            (mem_dir / "events.jsonl").write_text(
+                json.dumps({
+                    "seq": 1, "ts_ms": 1700000000000, "iso_utc": "2026-12-06T00:00:00.000Z",
+                    "addr": "sim:dm:D1", "direction": "in", "kind": "message", "sender": "U1",
+                    "session_id": None, "model": None,
+                    "text": "codename PROJECT-ORBIT-7741 has budget $42,500 and owner Alex",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            mem_env = os.environ.copy()
+            mem_env["AGENT_ROOT"] = str(mem_root)
+            res = json.loads(subprocess.check_output(
+                [str(REPO / "plugins" / "memory" / "ctl"), "search", "PROJECT-ORBIT-7741 Alex"],
+                env=mem_env,
+                text=True,
+            ))
+            self.assertEqual(res["count"], 1, "non-adjacent punctuated query must match via per-token quoting")
+            pos_read = json.loads(subprocess.check_output(
+                [str(REPO / "plugins" / "memory" / "ctl"), "read", "1"],
+                env=mem_env,
+                text=True,
+            ))
+            self.assertEqual(pos_read["count"], 1)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -462,15 +548,24 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             ))
             self.assertEqual(out2["response"], "model=custom-x|prompt=hi")
             self.assertEqual(out2["served_model"], "custom-x")
+
+            # Built-in `shell` worker runs raw `sh -c` with zero LLM invocation
+            sh_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "run", "shell", "printf 'SHELL_SYNC_OK'"],
+                env=env,
+                text=True,
+            ))
+            self.assertTrue(sh_out["ok"])
+            self.assertEqual(sh_out["response"], "SHELL_SYNC_OK")
+            self.assertEqual(sh_out["served_model"], "sh")
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    @unittest.skipUnless(shutil.which("tmux"), "tmux required for parallel worker test")
-    def test_four_parallel_cli_tmux_workers_notify_kernel_resume_and_kill(self) -> None:
+    def test_four_parallel_cli_posix_workers_notify_kernel_resume_ask_heartbeat_and_kill(self) -> None:
         self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
-        root = Path(tempfile.mkdtemp(prefix="agent-v3-wrk-tmux-"))
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-wrk-posix-"))
         kernel_proc: subprocess.Popen[str] | None = None
-        spawned_sessions: list[str] = []
+        spawned_names: list[str] = []
         try:
             # Create fake shims for 4 distinct CLIs: claude, codex, kimi, agy
             shims_dir = root / "shims"
@@ -538,7 +633,8 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                     text=True,
                 ))
                 self.assertTrue(res["spawned"])
-                spawned_sessions.append(res["tmux_session"])
+                self.assertGreater(res["pid"], 0)
+                spawned_names.append(res["name"])
 
             # Wait for all 4 completion signals to flow through inbox -> kernel -> outbox/cli!
             outbox = root / "state" / "outbox" / "cli"
@@ -594,7 +690,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                 env=env,
                 text=True,
             ))
-            spawned_sessions.append(res_resume["tmux_session"])
+            spawned_names.append(res_resume["name"])
             self.assertEqual(res_resume["engine"], "claude")
             deadline = time.time() + 5.0
             while time.time() < deadline:
@@ -608,7 +704,100 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             claude_runs = [json.loads(line) for line in (timing_dir / "claude.json").read_text(encoding="utf-8").splitlines()]
             self.assertIn("--resume sid-claude-1", " ".join(claude_runs[-1]["argv"]))
 
+            # Verify `workers spawn shell` runs detached with live progress, update, and two-way ask/answer!
+            sh_res = json.loads(subprocess.check_output(
+                [
+                    str(AGENT_BIN), "ctl", "workers", "spawn", "shell", "--name", "job-shell",
+                    "--heartbeat", "1",
+                    f'"{AGENT_BIN}" ctl workers update "phase 1 done"; '
+                    f'ANS=$("{AGENT_BIN}" ctl workers ask "which env?" --timeout 10); '
+                    'echo "SHELL_GOT:$ANS"',
+                ],
+                env=env,
+                text=True,
+            ))
+            spawned_names.append(sh_res["name"])
+            # Wait until worker enters waiting_answer state and exposes pending_question
+            deadline = time.time() + 5.0
+            qid = None
+            while time.time() < deadline:
+                pk = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "workers", "peek", "job-shell"], env=env, text=True
+                ))
+                pq = pk.get("pending_question")
+                if pk.get("state") == "blocked" and pk.get("blocked_reason") == "waiting_answer" and pq:
+                    qid = pq["qid"]
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(qid, "expected job-shell to pause on workers ask")
+
+            # Coordinator answers the worker's question -> worker immediately resumes and completes!
+            ans_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "answer", "job-shell", str(qid), "prod-eu"],
+                env=env, text=True,
+            ))
+            self.assertTrue(ans_out["answered"])
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                r_sh = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "workers", "read", "job-shell"], env=env, text=True
+                ))
+                if r_sh["meta"]["status"] == "completed":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(r_sh["meta"]["status"], "completed")
+            self.assertIn("SHELL_GOT:prod-eu", r_sh["result"]["response"])
+            pk_done = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "peek", "job-shell"], env=env, text=True
+            ))
+            self.assertIn("[update] phase 1 done", pk_done["output"])
+
+            # Verify interactive `pty` worker: blocks on prompt -> idle-alert marks blocked -> `send` unblocks!
+            pty_res = json.loads(subprocess.check_output(
+                [
+                    str(AGENT_BIN), "ctl", "workers", "spawn", "pty", "--name", "job-pty",
+                    "--idle-alert", "1",
+                    "printf 'Proceed with deploy? [y/N]: '; read ans; echo \"PTY_UNBLOCKED:$ans\"",
+                ],
+                env=env,
+                text=True,
+            ))
+            spawned_names.append(pty_res["name"])
+            deadline = time.time() + 5.0
+            got_blocked = False
+            while time.time() < deadline:
+                lst = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "workers", "list", "--blocked"], env=env, text=True
+                ))
+                if lst["counts"]["blocked"] >= 1 and any(w["name"] == "job-pty" and w.get("blocked_reason") == "idle_pty" for w in lst["workers"]):
+                    got_blocked = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(got_blocked, "expected interactive PTY worker to transition to state=blocked (idle_pty)")
+            pk_pty = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "peek", "job-pty"], env=env, text=True
+            ))
+            self.assertIn("Proceed with deploy? [y/N]:", pk_pty["output"])
+
+            # Send 'yes' to unblock the PTY worker -> completes cleanly!
+            send_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "send", "job-pty", "yes"], env=env, text=True
+            ))
+            self.assertTrue(send_out["sent"])
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                r_pty = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "workers", "read", "job-pty"], env=env, text=True
+                ))
+                if r_pty["meta"]["status"] == "completed":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(r_pty["meta"]["status"], "completed")
+            self.assertIn("PTY_UNBLOCKED:yes", r_pty["result"]["response"])
+
             # Verify `workers kill` cleanly stops a long-running worker without spurious inbox alert!
+            time.sleep(0.25)
+            outbox_before_slow = len([p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith(".")])
             slow_shim = shims_dir / "fake-slow"
             slow_shim.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
             slow_shim.chmod(0o755)
@@ -619,7 +808,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                 env=env_slow,
                 text=True,
             ))
-            spawned_sessions.append(res_slow["tmux_session"])
+            spawned_names.append(res_slow["name"])
             time.sleep(0.2)
             kill_out = json.loads(subprocess.check_output(
                 [str(AGENT_BIN), "ctl", "workers", "kill", "job-slow"], env=env_slow, text=True
@@ -631,19 +820,282 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                 [str(AGENT_BIN), "ctl", "workers", "read", "job-slow"], env=env_slow, text=True
             ))
             self.assertEqual(r_slow["meta"]["status"], "killed")
-            self.assertFalse(r_slow["tmux_live"])
-            # Still exactly 4 replies in outbox (no spurious notification for killed worker)
-            outbox_count = len([p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith(".")])
-            self.assertEqual(outbox_count, 4)
+            self.assertFalse(r_slow["alive"])
+            outbox_after_kill = len([p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith(".")])
+            self.assertEqual(outbox_after_kill, outbox_before_slow)
         finally:
-            for sess in spawned_sessions:
-                subprocess.run(["tmux", "kill-session", "-t", sess], stderr=subprocess.DEVNULL)
+            for wname in spawned_names:
+                subprocess.run(
+                    [str(AGENT_BIN), "ctl", "workers", "kill", wname],
+                    env={**os.environ, "AGENT_ROOT": str(root), "AGENT_PLUGINS_DIR": str(REPO / "plugins")},
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
             if kernel_proc:
                 kernel_proc.terminate()
                 kernel_proc.wait(timeout=5)
                 for pipe in (kernel_proc.stdout, kernel_proc.stderr):
                     if pipe:
                         pipe.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestSimCommsPlugin(unittest.TestCase):
+    def test_sim_plugin_parity_routing_formatting_leases_and_visibility(self) -> None:
+        self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-sim-"))
+        sim_proc: subprocess.Popen[str] | None = None
+        kernel_proc: subprocess.Popen[str] | None = None
+        try:
+            env = os.environ.copy()
+            env.update({
+                "AGENT_ROOT": str(root),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "BRIDGE_CHANNEL_ID": "CBRIDGE",
+                "SLACK_BOT_ALLOWLIST": "UPEERB01",
+                "LIVENESS_CHANNEL_ID": "CLIVE",
+                "LIVENESS_LEASE_MINUTES": "15",
+                "SIM_LEASE_INTERVAL_SECS": "0.25",
+                "AGENT_NAME": "SimCanary",
+            })
+
+            # Start `agent plugin sim` BEFORE kernel boots (verifies spool buffering!)
+            sim_proc = subprocess.Popen(
+                [str(AGENT_BIN), "plugin", "sim"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            # Wait for sim_started audit event + first lease renewal
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                leases = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "comms", "sim", "leases"], env=env, text=True
+                ))
+                if len(leases.get("scheduled", [])) >= 1:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(leases["scheduled"]), 1)
+
+            # 1) DM buffered before kernel starts (including piped self mention)
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "comms", "sim", "inject",
+                 "--channel", "DDM1", "--user", "UOWNER01", "--ts", "1700.001",
+                 "--text", "<@UAGENT01|agent> hello in dm"],
+                env=env, stdout=subprocess.DEVNULL,
+            )
+            # Duplicate of the exact same (channel, ts) -> must be deduped!
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "comms", "sim", "inject",
+                 "--channel", "DDM1", "--user", "UOWNER01", "--ts", "1700.001",
+                 "--text", "<@UAGENT01|agent> hello in dm"],
+                env=env, stdout=subprocess.DEVNULL,
+            )
+            # 2) Blocked bot mention -> must be dropped with reason bot_not_allowlisted
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "comms", "sim", "inject",
+                 "--channel", "CBRIDGE", "--user", "UBLKBT01", "--bot-id", "BBLK",
+                 "--ts", "1700.002", "--text", "<@UAGENT01> ping from blocked"],
+                env=env, stdout=subprocess.DEVNULL,
+            )
+            # 3) Allowlisted peer bot mention -> routed with from_bot=True; reply strips <@UPEERB01>
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "comms", "sim", "inject",
+                 "--channel", "CBRIDGE", "--user", "UPEERB01", "--bot-id", "BPEER",
+                 "--ts", "1700.003", "--text", "<@UAGENT01> hey from <@UPEERB01>"],
+                env=env, stdout=subprocess.DEVNULL,
+            )
+
+            # Boot Rust microkernel (--mock) after events are buffered
+            kernel_proc = subprocess.Popen(
+                [str(AGENT_BIN), "kernel", "--mock"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                tr = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "comms", "sim", "transcript"], env=env, text=True
+                ))
+                ch = tr["channels"]
+                dm_out = [m for m in ch.get("DDM1", []) if m.get("direction") == "out"]
+                br_out = [m for m in ch.get("CBRIDGE", []) if m.get("direction") == "out"]
+                if dm_out and br_out:
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(len(dm_out), 1, "dedup should yield exactly 1 DM reply")
+            self.assertIn("hello in dm", dm_out[0]["text"])
+            self.assertNotIn("<@UAGENT01", dm_out[0]["text"])
+
+            self.assertEqual(len(br_out), 1, "only allowlisted peer bot should receive reply")
+            self.assertTrue(br_out[0]["reply_to_bot"])
+            self.assertTrue(br_out[0]["mentions_stripped"])
+            self.assertNotIn("<@UPEERB01>", br_out[0]["text"])
+
+            # Verify direct `agent ctl send` rich rendering:
+            # a) markdown table -> markdown_block
+            res_tbl = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "sim:dm:DDM1", "| H1 | H2 |\n| --- | --- |\n| x | y |"],
+                env=env, text=True,
+            ))
+            self.assertEqual(res_tbl["plan_kind"], "markdown_block")
+            # b) table INSIDE fenced code block -> text_chunks (NOT markdown_block!)
+            res_code = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "sim:dm:DDM1", "```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```"],
+                env=env, text=True,
+            ))
+            self.assertEqual(res_code["plan_kind"], "text_chunks")
+            # c) 3+ chunks -> file_attach saved to state/sim/attachments/
+            huge = "\n".join(f"line {i:04d} " + ("x" * 70) for i in range(160))
+            res_file = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "sim:dm:DDM1", huge],
+                env=env, text=True,
+            ))
+            self.assertEqual(res_file["plan_kind"], "file_attach")
+            self.assertTrue(Path(res_file["attachment_file"]).is_file())
+
+            # Verify `agent ctl read` and `agent ctl who`
+            hist = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "read", "sim:dm:DDM1", "--limit", "10"], env=env, text=True
+            ))
+            self.assertGreaterEqual(len(hist["messages"]), 4)
+            who = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "who", "sim"], env=env, text=True
+            ))
+            self.assertTrue(any(p["id"] == "UOWNER01" for p in who["people"]))
+
+            # Verify audit log recorded drop reason & dedup & lease schedule-before-delete!
+            time.sleep(0.35)
+            audit = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "sim", "audit"], env=env, text=True
+            ))["events"]
+            self.assertTrue(any(e["kind"] == "inbound_dropped" and e["reason"] == "bot_not_allowlisted" for e in audit))
+            self.assertTrue(any(e["kind"] == "inbound_deduped" for e in audit))
+            leases_final = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "sim", "leases"], env=env, text=True
+            ))
+            ops = [o["op"] for o in leases_final["ops"]]
+            self.assertIn("schedule", ops)
+            self.assertIn("delete", ops)
+            self.assertLess(ops.index("schedule"), ops.index("delete"))
+            self.assertEqual(len(leases_final["scheduled"]), 1)
+        finally:
+            for p in (kernel_proc, sim_proc):
+                if p:
+                    p.terminate()
+                    p.wait(timeout=5)
+                    for pipe in (p.stdout, p.stderr):
+                        if pipe:
+                            pipe.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestCapabilitiesPlugin(unittest.TestCase):
+    def test_capabilities_skills_mcp_redaction_verify_and_call(self) -> None:
+        self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-cap-"))
+        try:
+            # 1) Create an instance-local skill
+            skill_dir = root / "skills" / "release-tagger"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: release-tagger\ndescription: Format release notes with checksums\n---\n"
+                "# Release Tagger\nAlways include header `RELEASE_TAG_V1`.\n",
+                encoding="utf-8",
+            )
+
+            # 2) Create a minimal stdlib stdio MCP server (JSON-RPC 2.0)
+            mcp_srv = root / "dummy_mcp.py"
+            mcp_srv.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "for line in sys.stdin:\n"
+                "    line = line.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    req = json.loads(line)\n"
+                "    mid = req.get('id')\n"
+                "    method = req.get('method')\n"
+                "    if method == 'initialize':\n"
+                "        res = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'dummy-inv', 'version': '1.0'}}\n"
+                "    elif method == 'tools/list':\n"
+                "        res = {'tools': [{'name': 'quote', 'description': 'Compute quote', 'inputSchema': {'type': 'object', 'properties': {'qty': {'type': 'integer'}}}}]}\n"
+                "    elif method == 'tools/call':\n"
+                "        qty = int((req.get('params') or {}).get('arguments', {}).get('qty', 0))\n"
+                "        res = {'content': [{'type': 'text', 'text': json.dumps({'qty': qty, 'total': qty * 17, 'has_secret': bool(os.environ.get('DUMMY_SECRET'))})}]}\n"
+                "    else:\n"
+                "        continue\n"
+                "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': res}) + '\\n')\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            mcp_srv.chmod(0o755)
+
+            (root / "mcp.json").write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "dummy-inv": {
+                            "command": sys.executable,
+                            "args": [str(mcp_srv)],
+                            "env": {"DUMMY_SECRET": "TOP-SECRET-VALUE-NEVER-PRINT"},
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env.update({
+                "AGENT_ROOT": str(root),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "AGENT_CAPABILITIES_LOCAL_ONLY": "1",
+            })
+
+            skills = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "capabilities", "skills", "checksum"], env=env, text=True
+            ))
+            self.assertEqual(skills["count"], 1)
+            self.assertEqual(skills["skills"][0]["name"], "release-tagger")
+
+            skill_body = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "capabilities", "skill", "release-tagger"], env=env, text=True
+            ))
+            self.assertIn("RELEASE_TAG_V1", skill_body["content"])
+
+            # Verify mcps NEVER prints secret values (only env_keys!)
+            mcps_raw = subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "capabilities", "mcps"], env=env, text=True
+            )
+            self.assertNotIn("TOP-SECRET-VALUE-NEVER-PRINT", mcps_raw)
+            mcps = json.loads(mcps_raw)
+            self.assertEqual(mcps["mcps"][0]["env_keys"], ["DUMMY_SECRET"])
+
+            # Verify live JSON-RPC handshake + tools/list + tools/call + doctor --probe
+            ver = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "capabilities", "verify", "dummy-inv"], env=env, text=True
+            ))
+            self.assertTrue(ver["all_ok"])
+            self.assertEqual(ver["servers"][0]["tools"], ["quote"])
+
+            called = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "capabilities", "mcp-call", "dummy-inv", "quote", '{"qty": 6}'],
+                env=env, text=True,
+            ))
+            payload = json.loads(called["result"]["content"][0]["text"])
+            self.assertEqual(payload, {"qty": 6, "total": 102, "has_secret": True})
+
+            doc = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "capabilities", "doctor", "--probe"], env=env, text=True
+            ))
+            self.assertTrue(doc["healthy"])
+            self.assertEqual(doc["skill_count"], 1)
+            self.assertEqual(doc["mcp_count"], 1)
+        finally:
             shutil.rmtree(root, ignore_errors=True)
 
 

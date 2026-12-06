@@ -2,7 +2,7 @@
   "name": "workers",
   "kind": "tool",
   "runtime": "python3",
-  "description": "Parallel multi-CLI tmux worker orchestrator reusing plugins/engines/<name>/run with env isolation and automatic inbox completion signals",
+  "description": "Zero-tmux multi-day detached POSIX & interactive PTY worker orchestrator with live progress streaming, idle/blocked state detection, screen peek, stdin send, heartbeats, and two-way update/ask/answer",
   "entrypoints": {
     "ctl": "ctl"
   },
@@ -12,6 +12,10 @@
     "list",
     "peek",
     "read",
-    "kill"
+    "send",
+    "kill",
+    "update",
+    "ask",
+    "answer"
   ]
 }

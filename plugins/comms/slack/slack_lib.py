@@ -51,10 +51,15 @@ class SlackTarget:
     thread_ts: str | None = None
 
 
-def parse_slack_addr(addr: str, bridge_channel_id: str | None = None) -> SlackTarget:
-    if not addr.startswith("slack:"):
-        raise ValueError(f"expected slack:* address, got {addr!r}")
-    scope = addr[len("slack:") :]
+def parse_slack_addr(
+    addr: str,
+    bridge_channel_id: str | None = None,
+    prefix: str = "slack",
+) -> SlackTarget:
+    expected_prefix = f"{prefix}:"
+    if not addr.startswith(expected_prefix):
+        raise ValueError(f"expected {prefix}:* address, got {addr!r}")
+    scope = addr[len(expected_prefix) :]
     if scope in ("bridge", "#bridge"):
         if not bridge_channel_id:
             raise ValueError("BRIDGE_CHANNEL_ID is not configured")
@@ -68,7 +73,7 @@ def parse_slack_addr(addr: str, bridge_channel_id: str | None = None) -> SlackTa
         return SlackTarget(channel=parts[0])
     if len(parts) == 2 and parts[0] and parts[1]:
         return SlackTarget(channel=parts[0], thread_ts=parts[1])
-    raise ValueError(f"invalid slack address: {addr!r}")
+    raise ValueError(f"invalid {prefix} address: {addr!r}")
 
 
 def parse_bot_allowlist(raw: str | None) -> set[str]:
@@ -92,6 +97,7 @@ def route_slack_event(
     bot_user_id: str,
     bridge_channel_id: str | None,
     bot_allowlist: set[str],
+    prefix: str = "slack",
 ) -> tuple[dict[str, Any], str, str] | None:
     user = event.get("user")
     if not isinstance(user, str) or not user or user == bot_user_id:
@@ -132,18 +138,18 @@ def route_slack_event(
     ts = event.get("ts") if isinstance(event.get("ts"), str) else ""
     thread_ts = event.get("thread_ts") if isinstance(event.get("thread_ts"), str) else None
     if is_dm:
-        addr = f"slack:dm:{channel}:{thread_ts}" if thread_ts else f"slack:dm:{channel}"
+        addr = f"{prefix}:dm:{channel}:{thread_ts}" if thread_ts else f"{prefix}:dm:{channel}"
     elif is_bridge and not thread_ts:
-        addr = f"slack:channel:{channel}"
+        addr = f"{prefix}:channel:{channel}"
     else:
-        addr = f"slack:channel:{channel}:{thread_ts or ts}"
+        addr = f"{prefix}:channel:{channel}:{thread_ts or ts}"
 
     ambient = is_bridge and not mentions_self
     addressed_to_other = is_bridge and any(uid != bot_user_id for uid in mentioned_ids) and not mentions_self
-    clean_text = raw_text.replace(f"<@{bot_user_id}>", "").strip()
+    clean_text = re.sub(rf"<@{re.escape(bot_user_id)}(?:\|[^>]*)?>", "", raw_text).strip()
 
     normalized = {
-        "id": f"slack-{channel}-{ts}",
+        "id": f"{prefix}-{channel}-{ts}",
         "addr": addr,
         "kind": "message",
         "sender": user,
@@ -175,7 +181,8 @@ def _is_table_sep(line: str) -> bool:
 
 
 def has_markdown_table(text: str) -> bool:
-    lines = text.splitlines()
+    unquoted, _ = _hold_fences(text)
+    lines = unquoted.splitlines()
     return any(_is_table_header(lines[i]) and _is_table_sep(lines[i + 1]) for i in range(len(lines) - 1))
 
 
@@ -247,7 +254,7 @@ def _mention_safe_cut(text: str, cut: int) -> int:
     end = text.find(">", start)
     if end < 0 or end < cut:
         return cut
-    inner = text[start + 2 : end]
+    inner = text[start + 2 : end].split("|", 1)[0]
     return start if inner.isalnum() else cut
 
 

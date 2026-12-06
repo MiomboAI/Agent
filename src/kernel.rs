@@ -7,9 +7,9 @@
 use crate::engine::{Engine, TurnRequest};
 use crate::error::Result;
 use crate::store::{
-    iso_utc, next_id, now_ms, write_json_atomic, write_private_atomic, Address, Event, EventKind,
-    EventLog, InboxSpool, Layout, LogDirection, NewMemoryEntry, Outbound, OutboxSpool,
-    SpooledEvent, ThreadRecord, ThreadStore, TimerStore,
+    create_private_dirs, iso_utc, next_id, now_ms, replace_symlink_atomic, write_json_atomic,
+    write_private_atomic, Address, Event, EventKind, EventLog, InboxSpool, Layout, LogDirection,
+    NewMemoryEntry, Outbound, OutboxSpool, SpooledEvent, ThreadRecord, ThreadStore, TimerStore,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -23,28 +23,27 @@ use std::time::{Duration, Instant};
 /// Exit code returned on graceful reload so Layer 0 (`agent boot`) respawns `bin/current`.
 pub const EXIT_RELOAD: i32 = 75;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HOT_MEMORY_CHARS: usize = 8_000;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
-You are a personal agent operator running inside a minimal file-spool microkernel.
-- You have full native shell access on this host. Use tmux for persistent, long-running, or interactive sessions (and optionally wire tmux hooks to `agent ctl event` to wake yourself on completion).
-- Your environment provides `AGENT_ROOT`, `AGENT_ADDR`, and `AGENT_BIN`.
+You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`; `agent` is on `PATH`).
+- Native shell: handle quick edits/commands directly; run long or parallel work as detached workers via `agent ctl workers`:
+  - `agent ctl workers spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--heartbeat SECS] [--idle-alert SECS]` — runs any installed CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached for minutes to days, streams live progress, alerts when blocked/idle, and wakes your inbox on completion (no polling)
+  - `agent ctl workers list [--running|--blocked|--done] | peek | read | send <name> <text> | answer <name> <qid> <text> | kill | run`
 - Memory (Bitter-Lesson 3-tier):
-  - L2 immutable verbatim log: `$AGENT_ROOT/state/memory/events.jsonl` (never auto-compressed; searchable directly with `rg`/`jq`).
-  - L1 high-scent index (SQLite FTS5 + SQL): `agent ctl memory search <query>`, `agent ctl memory read --from N --to M`, `agent ctl memory sessions`, `agent ctl memory sql \"SELECT ...\"`, `agent ctl memory describe`.
-  - L0 hot cache (optional): `$AGENT_ROOT/memory.md` — keep tiny (only high-frequency facts like preferences/timezones) and cite source `seq` numbers so stale facts can be verified against L2; defer deep recall to query-time search.
-- Multi-CLI parallel workers: your configured engine only fixes the front-end coordinator. You can run any installed coding CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi` — check `agent plugins`) simultaneously in parallel tmux sessions:
-  - `agent ctl workers spawn <engine> <prompt...> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER]` — starts `<engine>` in a detached tmux session and drops a completion signal into your inbox when finished (no polling needed)
-  - `agent ctl workers run <engine> <prompt...> [--cwd DIR] [--model M]` — synchronous one-shot sub-call to any engine
-  - `agent ctl workers list|peek|read|kill` — monitor live tmux panes, read full JSON results, or stop workers
-- Use `agent ctl` for comms, wake-ups, and self-modification:
-  - `agent ctl send <addr> <text>` / `agent ctl read <addr>` / `agent ctl who <plugin>`
-  - `agent ctl wake <secs> <prompt> [--addr <addr>]` / `agent ctl timers` / `agent ctl cancel-timer <id>`
-  - `agent ctl status`
-  - `agent ctl promote <binary> [--addr <addr>] [--note <text>]` — safely deploy a rebuilt binary with automatic Layer 0 rollback
-- Your final text reply posts directly back to the originating conversation (`AGENT_ADDR`). Reply with exactly `SILENCE` to post nothing.";
+  - L2 verbatim log: `$AGENT_ROOT/state/memory/events.jsonl`
+  - L1 FTS5 + SQL index: `agent ctl memory search|read|sessions|sql|describe` (always verify stale facts against L2)
+  - L0 hot cache: `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`)
+- Skills & MCP (`agent ctl capabilities`):
+  - `skills [query]` / `skill <name>` — discover and read installed `SKILL.md` guides on demand
+  - `mcps` / `verify [server]` / `mcp-tools <server>` / `mcp-call <server> <tool> '<json>'` / `doctor` — inspect, health-check, and invoke stdio MCP servers directly
+- Control (`agent ctl`):
+  - `send <addr> <text>` / `read <addr>` / `who <plugin>` / `status`
+  - `wake <secs> <prompt> [--addr A]` / `timers` / `cancel-timer <id>`
+  - `promote <bin> [--addr A] [--note N]` (safe self-reload with automatic Layer 0 rollback)
+- Your final reply posts to `AGENT_ADDR`. Reply with exactly `SILENCE` to post nothing.";
 
 /// Clean exit reason from [`run_kernel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +72,7 @@ struct KernelCore {
     state: Mutex<QueueState>,
     drained: Condvar,
     current_exe: String,
+    path_with_shim: String,
 }
 
 impl KernelCore {
@@ -194,6 +194,7 @@ impl KernelCore {
             ),
             ("AGENT_ADDR".into(), event.addr.to_string()),
             ("AGENT_BIN".into(), self.current_exe.clone()),
+            ("PATH".into(), self.path_with_shim.clone()),
         ];
         let req = TurnRequest {
             prompt: &prompt,
@@ -204,7 +205,7 @@ impl KernelCore {
 
         let mut outcome = self.engine.run_turn(&req);
         if let Ok(ref turn) = outcome {
-            if turn.response.trim().is_empty() {
+            if strip_think_blocks(&turn.response).trim().is_empty() {
                 outcome = self.engine.run_turn(&req);
             }
         }
@@ -298,8 +299,9 @@ impl KernelCore {
     }
 
     fn deliver_reply(&self, event: &Event, raw_reply: &str) {
-        let trimmed = raw_reply.trim();
-        if trimmed.is_empty() || trimmed == "SILENCE" || trimmed == "NO_UPDATE" {
+        let visible = strip_think_blocks(raw_reply);
+        let trimmed = visible.trim();
+        if is_silence_reply(trimmed) {
             return;
         }
         if event.addr.is_system() {
@@ -362,10 +364,17 @@ pub fn run_kernel(
     layout.ensure_dirs()?;
     let _ = fs::remove_file(layout.reload_path());
     let started_ms = now_ms();
-    let current_exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("agent"))
-        .display()
-        .to_string();
+    let current_exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent"));
+    let current_exe = current_exe_path.display().to_string();
+    let run_bin = layout.run_bin_dir();
+    create_private_dirs(&run_bin)?;
+    if current_exe_path.is_absolute() {
+        let _ = replace_symlink_atomic(&run_bin.join("agent"), &current_exe_path);
+    }
+    let path_with_shim = match std::env::var("PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{}:{existing}", run_bin.display()),
+        _ => run_bin.display().to_string(),
+    };
 
     let core = Arc::new(KernelCore {
         inbox: InboxSpool::new(layout.inbox_dir()),
@@ -383,6 +392,7 @@ pub fn run_kernel(
         }),
         drained: Condvar::new(),
         current_exe,
+        path_with_shim,
     });
 
     write_json_atomic(
@@ -412,4 +422,85 @@ pub fn run_kernel(
     let _ = fs::remove_file(layout.ready_path());
     core.wait_for_drain(DRAIN_TIMEOUT);
     Ok(exit)
+}
+
+/// Strip `<think>...</think>` reasoning blocks (case-insensitive) from model output.
+fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = find_ascii_ci(rest, "<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = find_ascii_ci(after, "</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let n = needle_lower.len();
+    if n == 0 || haystack.len() < n {
+        return None;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    for i in 0..=hb.len() - n {
+        if hb[i..i + n]
+            .iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Return true if visible reply text represents intentional silence (`SILENCE` / `NO_UPDATE` / empty),
+/// tolerating common LLM wrappers like backticks, quotes, markdown asterisks, or a trailing period.
+fn is_silence_reply(visible_trimmed: &str) -> bool {
+    if visible_trimmed.is_empty() {
+        return true;
+    }
+    let cleaned = visible_trimmed.trim_matches(|c: char| {
+        matches!(c, '`' | '*' | '_' | '"' | '\'' | '.' | ' ' | '\n' | '\r')
+    });
+    cleaned.is_empty() || cleaned == "SILENCE" || cleaned == "NO_UPDATE"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_think_and_silence_detection_handle_llm_wrappers() {
+        assert_eq!(
+            strip_think_blocks("<think>hidden</think>\nHello"),
+            "\nHello"
+        );
+        assert_eq!(strip_think_blocks("<THINK>x</THINK>SILENCE"), "SILENCE");
+        for silent in [
+            "",
+            "   ",
+            "SILENCE",
+            "`SILENCE`",
+            "**SILENCE**",
+            "SILENCE.",
+            "NO_UPDATE",
+            "<think>addressed to Alex</think>\n`SILENCE`",
+        ] {
+            let visible = strip_think_blocks(silent);
+            assert!(
+                is_silence_reply(visible.trim()),
+                "expected silence for {silent:?}"
+            );
+        }
+        assert!(!is_silence_reply("SILENCE is golden"));
+        assert!(!is_silence_reply("Done."));
+    }
 }

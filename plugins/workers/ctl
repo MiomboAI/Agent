@@ -1,37 +1,51 @@
 #!/usr/bin/env python3
-"""Parallel multi-CLI tmux worker plugin (zero-dependency Python 3 stdlib).
+"""Zero-tmux multi-day detached POSIX & interactive PTY worker plugin (pure Python 3 stdlib).
 
-Allows the front-end agent (whose `AGENT_ENGINE` only fixes the coordinator LLM)
-to spawn any number of coding CLIs simultaneously in detached tmux sessions by
-reusing the exact same `plugins/engines/<engine>/run` plugins:
+Runs any installed coding CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`),
+non-interactive `shell` commands, OR interactive `pty` sessions detached in their own
+POSIX process group under `$AGENT_ROOT/state/workers/<name>/` (100% per-agent isolated,
+zero `tmux` dependency, 0 MB daemon overhead, Linux & macOS native, unlimited duration):
 
-  - spawn <engine> <prompt...> [--name X] [--cwd DIR] [--model M] [--effort E]
-                               [--session ID] [--resume WORKER] [--addr A]
-                               [--no-notify] [--timeout SECS]
-  - run   <engine> <prompt...> [--cwd DIR] [--model M] [--effort E]
-                               [--session ID] [--timeout SECS]
-  - list  [--running]
-  - peek  <name> [--lines N]
-  - read  <name>
-  - kill  <name>
+Coordinator commands:
+  - spawn  <engine|shell|pty> <prompt-or-cmd...> [--name X] [--cwd DIR] [--model M]
+                                                 [--effort E] [--session ID] [--resume WORKER]
+                                                 [--addr A] [--heartbeat SECS] [--idle-alert SECS]
+                                                 [--timeout SECS] [--no-notify]
+  - run    <engine|shell> <prompt-or-cmd...>     [--cwd DIR] [--model M] [--effort E]
+                                                 [--session ID] [--timeout SECS]
+  - list   [--running | --blocked | --done]      Fast O(N) summary counts + worker states
+  - peek   <name> [--lines N] [--raw]            Read live ANSI-cleaned screen / progress log
+  - read   <name>                                Full meta.json + verbatim result.json
+  - send   <name> [text...] [--no-enter] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]
+                                                 Send input/keystrokes to unblock an interactive PTY
+  - answer <name> <qid> <answer...>              Reply to a worker paused on `workers ask`
+  - kill   <name>                                Cleanly terminate the worker's process group
+
+Worker-to-coordinator commands:
+  - update <message...> [--name X]               Push a live milestone update to coordinator
+  - ask    <question...> [--name X] [--timeout S] Pause and wait for coordinator/user answer
 """
 
 from __future__ import annotations
 
-import hashlib
+import errno
+import fcntl
 import json
 import os
+import pty
 import re
 import secrets
-import shutil
+import select
 import signal
+import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from agent_plugin import (
@@ -45,8 +59,11 @@ from agent_plugin import (
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ENGINE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+QID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 
-# Front-end engine settings that MUST NOT leak into heterogeneous workers.
 SCRUB_FRONTEND_ENV = {
     "AGENT_ENGINE",
     "AGENT_MODEL",
@@ -56,23 +73,27 @@ SCRUB_FRONTEND_ENV = {
     "AGENT_COMMAND",
 }
 
-# Safe non-secret binary/search overrides preserved across tmux server env boundaries.
-PASSTHROUGH_LAUNCH_KEYS = (
-    "PATH",
-    "AGENT_PLUGINS_DIR",
-    "AGENT_ENV_FILE",
-    "AGENT_BIN",
-    "AGY_BIN",
-    "CLAUDE_BIN",
-    "CODEX_BIN",
-    "GROK_BIN",
-    "KIMI_BIN",
-    "MUSE_BIN",
-    "PI_BIN",
-)
+SPECIAL_KEYS: dict[str, str] = {
+    "enter": "\r",
+    "return": "\r",
+    "ctrl-c": "\x03",
+    "ctrl-d": "\x04",
+    "ctrl-z": "\x1a",
+    "ctrl-l": "\x0c",
+    "esc": "\x1b",
+    "tab": "\t",
+    "space": " ",
+    "backspace": "\x7f",
+    "up": "\x1b[A",
+    "down": "\x1b[B",
+    "right": "\x1b[C",
+    "left": "\x1b[D",
+}
 
-DEFAULT_TIMEOUT_SECS = 600
+MAX_CAPTURED_BYTES = 4 * 1024 * 1024
 MAX_NOTIFY_PREVIEW_CHARS = 1500
+DEFAULT_PTY_IDLE_ALERT_SECS = 30
+IDLE_STATE_THRESHOLD_SECS = 30
 
 
 def iso_utc(ms: int) -> str:
@@ -81,6 +102,22 @@ def iso_utc(ms: int) -> str:
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
+
+
+def strip_ansi(text: str) -> str:
+    text = ANSI_OSC_RE.sub("", text)
+    text = ANSI_CSI_RE.sub("", text)
+    text = ANSI_ESC_RE.sub("", text)
+    text = text.replace("\r\n", "\n")
+    # Resolve single-\r line overwrites (e.g. progress spinners) cleanly.
+    cleaned_lines: list[str] = []
+    for line in text.split("\n"):
+        if "\r" in line:
+            parts = [p for p in line.split("\r") if p]
+            cleaned_lines.append(parts[-1] if parts else "")
+        else:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
 
 
 def workers_root(root: Path) -> Path:
@@ -95,9 +132,9 @@ def worker_dir(root: Path, name: str) -> Path:
     return workers_root(root) / name
 
 
-def plugin_search_dirs(root: Path, explicit_plugins_dir: str | None = None) -> list[Path]:
+def plugin_search_dirs(root: Path) -> list[Path]:
     dirs: list[Path] = []
-    override = explicit_plugins_dir or os.environ.get("AGENT_PLUGINS_DIR", "").strip()
+    override = os.environ.get("AGENT_PLUGINS_DIR", "").strip()
     if override:
         dirs.append(Path(override))
     dirs.append(root / "plugins")
@@ -107,26 +144,9 @@ def plugin_search_dirs(root: Path, explicit_plugins_dir: str | None = None) -> l
     return dirs
 
 
-def find_engine_entrypoint(
-    root: Path,
-    engine: str,
-    explicit_plugins_dir: str | None = None,
-) -> Path:
-    clean = engine.strip().lower()
-    if not ENGINE_RE.match(clean):
-        raise ValueError(f"invalid engine name: {engine!r}")
-    for base in plugin_search_dirs(root, explicit_plugins_dir):
-        candidate = base / "engines" / clean / "run"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    available = discover_engine_names(root, explicit_plugins_dir)
-    hint = f" (available: {', '.join(available)})" if available else ""
-    raise ValueError(f"engine plugin not found: {clean}{hint}")
-
-
-def discover_engine_names(root: Path, explicit_plugins_dir: str | None = None) -> list[str]:
+def discover_engine_names(root: Path) -> list[str]:
     names: set[str] = set()
-    for base in plugin_search_dirs(root, explicit_plugins_dir):
+    for base in plugin_search_dirs(root):
         eng_dir = base / "engines"
         if not eng_dir.is_dir():
             continue
@@ -138,23 +158,39 @@ def discover_engine_names(root: Path, explicit_plugins_dir: str | None = None) -
     return sorted(names)
 
 
-def tmux_session_name(root: Path, worker_name: str) -> str:
-    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:6]
-    return f"w-{digest}-{worker_name}"
+def find_engine_entrypoint(root: Path, engine: str) -> Path | None:
+    clean = engine.strip().lower()
+    if clean in ("shell", "pty"):
+        return None
+    if not ENGINE_RE.match(clean):
+        raise ValueError(f"invalid engine name: {engine!r}")
+    for base in plugin_search_dirs(root):
+        candidate = base / "engines" / clean / "run"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    available = discover_engine_names(root) + ["shell", "pty"]
+    raise ValueError(f"engine plugin not found: {clean} (available: {', '.join(available)})")
 
 
-def list_live_tmux_sessions() -> set[str]:
-    if not shutil.which("tmux"):
-        return set()
-    proc = subprocess.run(
-        ["tmux", "list-sessions", "-F", "#{session_name}"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        return set()
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+def is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen > 0 and raw[rparen + 2 : rparen + 3] == "Z":
+                return False
+        except OSError:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 def write_private_text(path: Path, text: str) -> None:
@@ -173,29 +209,34 @@ def write_private_text(path: Path, text: str) -> None:
         raise
 
 
-def build_engine_env(
+def build_worker_env(
     root: Path,
     cwd: str,
     model: str | None,
     effort: str | None,
     session_id: str | None,
-    launch_overrides: dict[str, str] | None = None,
+    worker_name: str | None = None,
+    notify_addr: str | None = None,
 ) -> dict[str, str]:
-    if launch_overrides and launch_overrides.get("AGENT_ENV_FILE"):
-        os.environ.setdefault("AGENT_ENV_FILE", launch_overrides["AGENT_ENV_FILE"])
     load_env(root)
-
     env = os.environ.copy()
-    if launch_overrides:
-        for key, val in launch_overrides.items():
-            if key in PASSTHROUGH_LAUNCH_KEYS and val:
-                env[key] = val
-
     for key in SCRUB_FRONTEND_ENV:
         env.pop(key, None)
 
     env["AGENT_ROOT"] = str(root)
     env["AGENT_WORKDIR"] = cwd
+    if worker_name:
+        env["AGENT_WORKER_NAME"] = worker_name
+    if notify_addr:
+        env["AGENT_ADDR"] = notify_addr
+
+    run_bin = root / "run" / "bin"
+    if run_bin.is_dir():
+        cur_path = env.get("PATH", "")
+        parts = cur_path.split(":") if cur_path else []
+        if str(run_bin) not in parts:
+            env["PATH"] = f"{run_bin}:{cur_path}" if cur_path else str(run_bin)
+
     if model:
         env["AGENT_MODEL"] = model
     if effort:
@@ -222,31 +263,34 @@ def parse_engine_stdout(raw: str, fallback_session: str | None) -> dict[str, Any
                     "session_id": val.get("session_id") or fallback_session,
                     "served_model": val.get("served_model"),
                 }
-    return {
-        "response": trimmed,
-        "session_id": fallback_session,
-        "served_model": None,
-    }
+    return {"response": trimmed, "session_id": fallback_session, "served_model": None}
+
+
+def _append_capped(buf: bytearray, chunk: bytes) -> None:
+    buf.extend(chunk)
+    if len(buf) > MAX_CAPTURED_BYTES:
+        del buf[: len(buf) - MAX_CAPTURED_BYTES]
 
 
 def execute_engine(
-    entrypoint: Path,
+    entrypoint: Path | None,
     prompt: str,
     cwd: str,
     env: dict[str, str],
-    timeout_secs: int,
+    timeout_secs: int | None,
     log_path: Path | None = None,
-    mirror_stderr: bool = False,
+    on_activity: Callable[[str], None] | None = None,
 ) -> tuple[int, dict[str, Any], str]:
-    """Execute one engine plugin in its own process group, streaming stderr live."""
+    """Run a headless engine plugin (or non-interactive `shell`), streaming progress live."""
+    is_shell = entrypoint is None
+    argv = ["sh", "-c", prompt] if is_shell else [str(entrypoint)]
     proc = subprocess.Popen(
-        [str(entrypoint)],
+        argv,
         cwd=cwd,
         env=env,
-        stdin=subprocess.PIPE,
+        stdin=subprocess.DEVNULL if is_shell else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
     )
 
     killed_by_signal = False
@@ -255,15 +299,15 @@ def execute_engine(
         nonlocal killed_by_signal
         killed_by_signal = True
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            proc.terminate()
         except ProcessLookupError:
             pass
 
     prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
     prev_sighup = signal.signal(signal.SIGHUP, _on_term)
 
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
     log_lock = threading.Lock()
     log_file = None
     if log_path is not None:
@@ -271,13 +315,26 @@ def execute_engine(
         fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         log_file = os.fdopen(fd, "ab")
 
+    def _record_live(chunk: bytes) -> None:
+        if log_file is not None:
+            with log_lock:
+                log_file.write(chunk)
+                log_file.flush()
+        if on_activity is not None:
+            for line in strip_ansi(chunk.decode("utf-8", errors="replace")).splitlines():
+                stripped = line.strip()
+                if stripped:
+                    on_activity(stripped)
+
     def _read_stdout() -> None:
         assert proc.stdout is not None
         while True:
             chunk = proc.stdout.read(4096)
             if not chunk:
                 break
-            stdout_chunks.append(chunk)
+            _append_capped(stdout_buf, chunk)
+            if is_shell:
+                _record_live(chunk)
 
     def _read_stderr() -> None:
         assert proc.stderr is not None
@@ -285,14 +342,8 @@ def execute_engine(
             chunk = proc.stderr.read(4096)
             if not chunk:
                 break
-            stderr_chunks.append(chunk)
-            if mirror_stderr:
-                sys.stderr.buffer.write(chunk)
-                sys.stderr.buffer.flush()
-            if log_file is not None:
-                with log_lock:
-                    log_file.write(chunk)
-                    log_file.flush()
+            _append_capped(stderr_buf, chunk)
+            _record_live(chunk)
 
     t_out = threading.Thread(target=_read_stdout, daemon=True)
     t_err = threading.Thread(target=_read_stderr, daemon=True)
@@ -300,25 +351,22 @@ def execute_engine(
     t_err.start()
 
     try:
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(prompt.encode("utf-8"))
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-        finally:
-            proc.stdin.close()
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(prompt.encode("utf-8"))
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                proc.stdin.close()
 
         try:
-            rc = proc.wait(timeout=timeout_secs)
+            rc = proc.wait(timeout=timeout_secs if (timeout_secs and timeout_secs > 0) else None)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            proc.kill()
             proc.wait(timeout=5)
             rc = 124
-            stderr_chunks.append(f"\nworker timed out after {timeout_secs}s\n".encode("utf-8"))
+            _append_capped(stderr_buf, f"\nworker timed out after {timeout_secs}s\n".encode("utf-8"))
     finally:
         t_out.join(timeout=5)
         t_err.join(timeout=5)
@@ -333,21 +381,225 @@ def execute_engine(
 
     if killed_by_signal and rc == 0:
         rc = 143
-    stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-    parsed = parse_engine_stdout(stdout_text, env.get("AGENT_SESSION_ID"))
+    stdout_text = stdout_buf.decode("utf-8", errors="replace")
+    stderr_text = stderr_buf.decode("utf-8", errors="replace").strip()
+    if is_shell:
+        parsed = {"response": strip_ansi(stdout_text).strip(), "session_id": None, "served_model": "sh"}
+    else:
+        parsed = parse_engine_stdout(stdout_text, env.get("AGENT_SESSION_ID"))
     return rc, parsed, stderr_text
 
 
+def execute_pty(
+    command: str,
+    cwd: str,
+    env: dict[str, str],
+    wdir: Path,
+    meta_path: Path,
+    log_path: Path,
+    timeout_secs: int | None,
+    idle_alert_secs: int | None,
+    notify_addr: str | None,
+    root: Path,
+    name: str,
+    on_activity: Callable[[str], None],
+) -> tuple[int, dict[str, Any], str]:
+    """Run an interactive command inside a controlling PTY with atomic stdin queue & idle-block detection."""
+    in_dir = wdir / "in"
+    ensure_private_dir(in_dir)
+    pty_env = dict(env)
+    pty_env.setdefault("TERM", "xterm-256color")
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    except OSError:
+        pass
+
+    def _setup_ctty() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        ["sh", "-c", command],
+        cwd=cwd,
+        env=pty_env,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        preexec_fn=_setup_ctty,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    killed_by_signal = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal killed_by_signal
+        killed_by_signal = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    prev_sighup = signal.signal(signal.SIGHUP, _on_term)
+
+    out_buf = bytearray()
+    fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    log_file = os.fdopen(fd, "ab")
+
+    t_start = time.monotonic()
+    last_io_mono = t_start
+    idle_alerted = False
+    timed_out = False
+
+    def _set_blocked(is_blocked: bool) -> None:
+        try:
+            cur = json.loads(meta_path.read_text(encoding="utf-8"))
+            if cur.get("status") not in ("running", "blocked"):
+                return
+            cur["status"] = "blocked" if is_blocked else "running"
+            cur["blocked_reason"] = "idle_pty" if is_blocked else None
+            if is_blocked:
+                tail = strip_ansi(out_buf.decode("utf-8", errors="replace")).splitlines()
+                non_empty = [l.strip() for l in tail if l.strip()]
+                if non_empty:
+                    cur["last_activity"] = non_empty[-1][:220]
+            atomic_write_json(meta_path, cur)
+        except Exception:
+            pass
+
+    try:
+        while True:
+            # 1) Deliver any queued input files from `agent ctl workers send <name> ...`
+            for inp in sorted(p for p in in_dir.iterdir() if p.suffix == ".json" and not p.name.startswith(".")):
+                try:
+                    payload = json.loads(inp.read_text(encoding="utf-8"))
+                    data = str(payload.get("data") or "").encode("utf-8")
+                    if data:
+                        os.write(master_fd, data)
+                        last_io_mono = time.monotonic()
+                        if idle_alerted:
+                            idle_alerted = False
+                            _set_blocked(False)
+                except OSError:
+                    pass
+                finally:
+                    inp.unlink(missing_ok=True)
+
+            # 2) Read live PTY output with 50ms select tick
+            ready, _, _ = select.select([master_fd], [], [], 0.05)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        chunk = b""
+                    else:
+                        raise
+                if not chunk:
+                    break
+                _append_capped(out_buf, chunk)
+                log_file.write(chunk)
+                log_file.flush()
+                last_io_mono = time.monotonic()
+                if idle_alerted:
+                    idle_alerted = False
+                    _set_blocked(False)
+                for line in strip_ansi(chunk.decode("utf-8", errors="replace")).splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        on_activity(stripped)
+
+            if proc.poll() is not None and not ready:
+                # Drain any final unread bytes
+                while True:
+                    r2, _, _ = select.select([master_fd], [], [], 0.02)
+                    if not r2:
+                        break
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    _append_capped(out_buf, chunk)
+                    log_file.write(chunk)
+                    log_file.flush()
+                break
+
+            now_mono = time.monotonic()
+            if timeout_secs and timeout_secs > 0 and (now_mono - t_start) >= timeout_secs:
+                timed_out = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                break
+
+            # 3) Idle / blocked PTY detection -> mark status=blocked & wake coordinator with screen tail
+            if (
+                idle_alert_secs
+                and idle_alert_secs > 0
+                and not idle_alerted
+                and (now_mono - last_io_mono) >= idle_alert_secs
+            ):
+                idle_alerted = True
+                _set_blocked(True)
+                if notify_addr:
+                    clean_lines = strip_ansi(out_buf.decode("utf-8", errors="replace")).splitlines()
+                    screen_tail = "\n".join(clean_lines[-25:]).strip() or "(no output yet)"
+                    try:
+                        push_inbox(
+                            root,
+                            {
+                                "id": f"wblk-{name}-{now_ms()}",
+                                "addr": notify_addr,
+                                "kind": "signal",
+                                "sender": f"worker:{name}",
+                                "text": (
+                                    f"Worker `{name}` (pty) has been idle for {idle_alert_secs}s and may be blocked waiting for input.\n"
+                                    f"Send input: `agent ctl workers send {name} \"<text>\"` (or `--key ctrl-c`)\n"
+                                    f"Read more: `agent ctl workers peek {name}`\n\n"
+                                    f"```\n{screen_tail[-1200:]}\n```"
+                                ),
+                                "ts_ms": now_ms(),
+                                "from_bot": False,
+                                "ambient": False,
+                                "addressed_to_other": False,
+                            },
+                        )
+                    except Exception:
+                        pass
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        log_file.close()
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGHUP, prev_sighup)
+
+    rc = proc.wait(timeout=5)
+    if timed_out:
+        rc = 124
+    elif killed_by_signal and rc == 0:
+        rc = 143
+    clean_text = strip_ansi(out_buf.decode("utf-8", errors="replace")).strip()
+    err = f"pty timed out after {timeout_secs}s" if timed_out else (clean_text[-500:] if rc != 0 else "")
+    return rc, {"response": clean_text, "session_id": None, "served_model": "pty"}, err
+
+
 # ---------------------------------------------------------------------------
-# CLI flag parsing helpers
+# Argument parsing
 # ---------------------------------------------------------------------------
 
 
-def parse_spawn_or_run_args(
-    args: list[str],
-    allow_spawn_opts: bool,
-) -> dict[str, Any]:
+def parse_spawn_or_run_args(args: list[str], allow_spawn_opts: bool) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "name": None,
         "cwd": None,
@@ -357,7 +609,9 @@ def parse_spawn_or_run_args(
         "resume": None,
         "addr": None,
         "no_notify": False,
-        "timeout": DEFAULT_TIMEOUT_SECS,
+        "timeout": None,
+        "heartbeat": None,
+        "idle_alert": None,
         "prompt_file": None,
         "prompt_stdin": False,
     }
@@ -375,17 +629,24 @@ def parse_spawn_or_run_args(
             val: Any = args[i + 1]
             if key == "timeout":
                 val = int(val)
-                if val <= 0:
-                    raise ValueError("--timeout must be a positive integer")
+                if val < 0:
+                    raise ValueError("--timeout must be >= 0 (0 = unlimited)")
+                val = val or None
             opts[key] = val
             i += 2
         elif tok == "--prompt-stdin":
             opts["prompt_stdin"] = True
             i += 1
-        elif allow_spawn_opts and tok in ("--name", "--resume", "--addr"):
+        elif allow_spawn_opts and tok in ("--name", "--resume", "--addr", "--heartbeat", "--idle-alert"):
             if i + 1 >= len(args):
                 raise ValueError(f"missing value for {tok}")
-            opts[tok[2:]] = args[i + 1]
+            key = tok[2:].replace("-", "_")
+            val = args[i + 1]
+            if key in ("heartbeat", "idle_alert"):
+                val = int(val)
+                if val < 0:
+                    raise ValueError(f"{tok} must be >= 0")
+            opts[key] = val
             i += 2
         elif allow_spawn_opts and tok == "--no-notify":
             opts["no_notify"] = True
@@ -407,7 +668,7 @@ def resolve_prompt(opts: dict[str, Any], prompt_parts: list[str]) -> str:
         return sys.stdin.read()
     prompt = " ".join(prompt_parts).strip()
     if not prompt:
-        raise ValueError("prompt is required (pass text, --prompt-file <path>, or --prompt-stdin)")
+        raise ValueError("prompt/command is required (pass text, --prompt-file <path>, or --prompt-stdin)")
     return prompt
 
 
@@ -417,9 +678,6 @@ def resolve_prompt(opts: dict[str, Any], prompt_parts: list[str]) -> str:
 
 
 def cmd_spawn(root: Path, args: list[str]) -> None:
-    if not shutil.which("tmux"):
-        raise RuntimeError("tmux is required for `workers spawn` (use `workers run` for synchronous execution)")
-
     opts = parse_spawn_or_run_args(args, allow_spawn_opts=True)
     positional = opts["positional"]
 
@@ -435,7 +693,6 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
         if not opts["cwd"]:
             opts["cwd"] = resume_meta.get("cwd")
 
-    # Allow `spawn --resume <prev> <prompt...>` (infer engine) OR `spawn <engine> <prompt...>`.
     if resume_meta is not None:
         if positional and ENGINE_RE.match(positional[0].lower()):
             try:
@@ -451,8 +708,9 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
     else:
         if not positional:
             raise ValueError(
-                "usage: agent ctl workers spawn <engine> <prompt...> "
-                "[--name X] [--cwd DIR] [--model M] [--effort E] [--session ID] [--resume WORKER]"
+                "usage: agent ctl workers spawn <engine|shell|pty> <prompt-or-cmd...> "
+                "[--name X] [--cwd DIR] [--model M] [--effort E] [--session ID] "
+                "[--resume WORKER] [--heartbeat SECS] [--idle-alert SECS] [--timeout SECS]"
             )
         engine = positional[0].strip().lower()
         prompt_parts = positional[1:]
@@ -474,35 +732,39 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
     if not opts["no_notify"]:
         notify_addr = opts["addr"] or os.environ.get("AGENT_ADDR", "").strip() or None
 
-    sess = tmux_session_name(root, name)
-    if sess in list_live_tmux_sessions():
-        raise ValueError(f"tmux session {sess!r} is already active")
+    idle_alert = opts["idle_alert"]
+    if idle_alert is None and engine == "pty":
+        idle_alert = DEFAULT_PTY_IDLE_ALERT_SECS
+    elif idle_alert == 0:
+        idle_alert = None
 
-    launch_overrides = {
-        k: os.environ[k]
-        for k in PASSTHROUGH_LAUNCH_KEYS
-        if os.environ.get(k)
-    }
-
-    ensure_private_dir(wdir)
+    for sub in (wdir, wdir / "questions", wdir / "answers", wdir / "in"):
+        ensure_private_dir(sub)
     write_private_text(wdir / "prompt.txt", prompt)
-    atomic_write_json(wdir / "launch_env.json", launch_overrides)
 
     started_ms = now_ms()
     meta: dict[str, Any] = {
         "name": name,
         "engine": engine,
-        "tmux_session": sess,
+        "pid": None,
+        "pgid": None,
         "cwd": cwd,
         "model": opts["model"],
         "effort": opts["effort"],
         "session_id": opts["session"],
         "resumed_from": opts["resume"],
         "notify_addr": notify_addr,
+        "heartbeat_secs": opts["heartbeat"],
+        "idle_alert_secs": idle_alert,
         "timeout_secs": opts["timeout"],
         "status": "running",
+        "blocked_reason": None,
         "started_ms": started_ms,
         "started_iso": iso_utc(started_ms),
+        "last_activity_ms": started_ms,
+        "last_activity": "starting",
+        "step_count": 0,
+        "pending_question": None,
         "finished_ms": None,
         "duration_ms": None,
         "exit_code": None,
@@ -511,33 +773,29 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
     }
     atomic_write_json(meta_path, meta)
 
-    self_script = str(Path(__file__).resolve())
-    proc = subprocess.run(
-        [
-            "tmux",
-            "new-session",
-            "-d",
-            "-s",
-            sess,
-            "-c",
-            cwd,
-            sys.executable,
-            self_script,
-            "_run",
-            "--root",
-            str(root.resolve()),
-            name,
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
+    child_env = build_worker_env(
+        root=root,
+        cwd=cwd,
+        model=opts["model"],
+        effort=opts["effort"],
+        session_id=opts["session"],
+        worker_name=name,
+        notify_addr=notify_addr,
     )
-    if proc.returncode != 0:
-        meta["status"] = "failed"
-        meta["finished_ms"] = now_ms()
-        meta["error"] = f"tmux new-session failed: {proc.stderr.strip()}"
-        atomic_write_json(meta_path, meta)
-        raise RuntimeError(meta["error"])
+    self_script = str(Path(__file__).resolve())
+    proc = subprocess.Popen(
+        [sys.executable, self_script, "_run", "--root", str(root.resolve()), name],
+        cwd=cwd,
+        env=child_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    meta["pid"] = proc.pid
+    meta["pgid"] = proc.pid
+    atomic_write_json(meta_path, meta)
 
     print(
         json.dumps(
@@ -545,9 +803,12 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
                 "spawned": True,
                 "name": name,
                 "engine": engine,
-                "tmux_session": sess,
+                "pid": proc.pid,
                 "cwd": cwd,
                 "notify_addr": notify_addr,
+                "heartbeat_secs": opts["heartbeat"],
+                "idle_alert_secs": idle_alert,
+                "timeout_secs": opts["timeout"],
                 "state_dir": str(wdir),
             },
             indent=2,
@@ -556,7 +817,7 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
 
 
 def cmd_internal_run(args: list[str]) -> None:
-    """Internal entrypoint executed inside the worker's detached tmux session."""
+    """Detached POSIX process-group runner executed in the background."""
     root_override: Path | None = None
     positional: list[str] = []
     i = 0
@@ -574,52 +835,137 @@ def cmd_internal_run(args: list[str]) -> None:
     wdir = worker_dir(root, name)
     meta_path = wdir / "meta.json"
     meta: dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8"))
-    prompt = (wdir / "prompt.txt").read_text(encoding="utf-8")
-    launch_env_path = wdir / "launch_env.json"
-    launch_overrides: dict[str, str] = (
-        json.loads(launch_env_path.read_text(encoding="utf-8"))
-        if launch_env_path.is_file()
-        else {}
-    )
+    meta["pid"] = os.getpid()
+    meta["pgid"] = os.getpgrp()
+    atomic_write_json(meta_path, meta)
 
+    prompt = (wdir / "prompt.txt").read_text(encoding="utf-8")
     log_path = wdir / "output.log"
     engine = str(meta["engine"])
     cwd = str(meta["cwd"])
-    timeout_secs = int(meta.get("timeout_secs") or DEFAULT_TIMEOUT_SECS)
+    timeout_secs = meta.get("timeout_secs")
+    heartbeat_secs = meta.get("heartbeat_secs")
+    idle_alert_secs = meta.get("idle_alert_secs")
+    notify_addr = meta.get("notify_addr")
 
-    header = (
-        f"[worker {name}] engine={engine} cwd={cwd} started={meta.get('started_iso')}\n"
-    )
-    sys.stderr.write(header)
-    sys.stderr.flush()
+    header = f"[worker {name}] engine={engine} pid={os.getpid()} cwd={cwd} started={meta.get('started_iso')}\n"
     write_private_text(log_path, header)
+
+    state_lock = threading.Lock()
+    live_state = {
+        "last_activity": "running",
+        "last_activity_ms": now_ms(),
+        "step_count": 0,
+        "last_flush": 0.0,
+    }
+    stop_hb = threading.Event()
+
+    def _on_activity(line: str) -> None:
+        now_mono = time.monotonic()
+        with state_lock:
+            live_state["last_activity"] = line[:220]
+            live_state["last_activity_ms"] = now_ms()
+            live_state["step_count"] = int(live_state["step_count"]) + 1
+            should_flush = (now_mono - float(live_state["last_flush"])) >= 1.0
+            if should_flush:
+                live_state["last_flush"] = now_mono
+                snap = dict(live_state)
+        if should_flush:
+            try:
+                cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                if cur.get("status") in ("running", "blocked"):
+                    cur["last_activity"] = snap["last_activity"]
+                    cur["last_activity_ms"] = snap["last_activity_ms"]
+                    cur["step_count"] = snap["step_count"]
+                    atomic_write_json(meta_path, cur)
+            except Exception:
+                pass
+
+    hb_thread = None
+    if heartbeat_secs and int(heartbeat_secs) > 0 and notify_addr:
+        interval = int(heartbeat_secs)
+        t_start = time.monotonic()
+
+        def _heartbeat_loop() -> None:
+            while not stop_hb.wait(interval):
+                with state_lock:
+                    act = str(live_state["last_activity"])
+                    act_ms = int(live_state["last_activity_ms"])
+                    steps = int(live_state["step_count"])
+                elapsed_s = int(time.monotonic() - t_start)
+                idle_s = max(0, (now_ms() - act_ms) // 1000)
+                try:
+                    push_inbox(
+                        root,
+                        {
+                            "id": f"whb-{name}-{now_ms()}",
+                            "addr": notify_addr,
+                            "kind": "signal",
+                            "sender": f"worker:{name}",
+                            "text": (
+                                f"Worker `{name}` ({engine}) heartbeat: running {elapsed_s}s "
+                                f"(idle {idle_s}s, steps={steps}). Latest: {act}\n"
+                                f"Inspect: `agent ctl workers peek {name}`"
+                            ),
+                            "ts_ms": now_ms(),
+                            "from_bot": False,
+                            "ambient": False,
+                            "addressed_to_other": False,
+                        },
+                    )
+                except Exception:
+                    pass
+
+        hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
+        hb_thread.start()
 
     t0 = time.monotonic()
     rc = 1
     parsed: dict[str, Any] = {"response": "", "session_id": meta.get("session_id"), "served_model": None}
     stderr_text = ""
     try:
-        entrypoint = find_engine_entrypoint(root, engine, launch_overrides.get("AGENT_PLUGINS_DIR"))
-        env = build_engine_env(
+        env = build_worker_env(
             root=root,
             cwd=cwd,
             model=meta.get("model"),
             effort=meta.get("effort"),
             session_id=meta.get("session_id"),
-            launch_overrides=launch_overrides,
+            worker_name=name,
+            notify_addr=notify_addr,
         )
-        rc, parsed, stderr_text = execute_engine(
-            entrypoint=entrypoint,
-            prompt=prompt,
-            cwd=cwd,
-            env=env,
-            timeout_secs=timeout_secs,
-            log_path=log_path,
-            mirror_stderr=True,
-        )
+        if engine == "pty":
+            rc, parsed, stderr_text = execute_pty(
+                command=prompt,
+                cwd=cwd,
+                env=env,
+                wdir=wdir,
+                meta_path=meta_path,
+                log_path=log_path,
+                timeout_secs=int(timeout_secs) if timeout_secs else None,
+                idle_alert_secs=int(idle_alert_secs) if idle_alert_secs else None,
+                notify_addr=notify_addr,
+                root=root,
+                name=name,
+                on_activity=_on_activity,
+            )
+        else:
+            entrypoint = find_engine_entrypoint(root, engine)
+            rc, parsed, stderr_text = execute_engine(
+                entrypoint=entrypoint,
+                prompt=prompt,
+                cwd=cwd,
+                env=env,
+                timeout_secs=int(timeout_secs) if timeout_secs else None,
+                log_path=log_path,
+                on_activity=_on_activity,
+            )
     except Exception as exc:
         stderr_text = str(exc)
         rc = 1
+    finally:
+        stop_hb.set()
+        if hb_thread is not None:
+            hb_thread.join(timeout=1.0)
 
     finished_ms = now_ms()
     duration_ms = int((time.monotonic() - t0) * 1000)
@@ -631,10 +977,17 @@ def cmd_internal_run(args: list[str]) -> None:
     except Exception:
         was_killed = False
 
+    with state_lock:
+        meta["last_activity"] = live_state["last_activity"]
+        meta["last_activity_ms"] = live_state["last_activity_ms"]
+        meta["step_count"] = live_state["step_count"]
+
     meta["finished_ms"] = finished_ms
     meta["finished_iso"] = iso_utc(finished_ms)
     meta["duration_ms"] = duration_ms
     meta["exit_code"] = rc
+    meta["pending_question"] = None
+    meta["blocked_reason"] = None
     meta["session_id"] = parsed.get("session_id") or meta.get("session_id")
     meta["served_model"] = parsed.get("served_model") or meta.get("model")
     if was_killed:
@@ -655,17 +1008,14 @@ def cmd_internal_run(args: list[str]) -> None:
         f"duration={duration_ms / 1000.0:.1f}s model={meta.get('served_model')}\n"
     )
     response_text = str(parsed.get("response") or "")
-    if response_text:
+    if response_text and engine not in ("shell", "pty"):
         footer += response_text.rstrip() + "\n"
     elif meta.get("error"):
         footer += f"error: {meta['error']}\n"
-    sys.stderr.write(footer)
-    sys.stderr.flush()
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(footer)
 
-    notify_addr = None if was_killed else meta.get("notify_addr")
-    if notify_addr:
+    if notify_addr and not was_killed:
         preview_source = response_text if ok else (meta.get("error") or "(no error output)")
         preview = preview_source.strip()
         if len(preview) > MAX_NOTIFY_PREVIEW_CHARS:
@@ -692,8 +1042,8 @@ def cmd_internal_run(args: list[str]) -> None:
                     "addressed_to_other": False,
                 },
             )
-        except Exception as exc:
-            sys.stderr.write(f"[worker {name}] failed pushing completion signal: {exc}\n")
+        except Exception:
+            pass
 
     sys.exit(0 if ok else rc)
 
@@ -703,29 +1053,23 @@ def cmd_run(root: Path, args: list[str]) -> None:
     positional = opts["positional"]
     if not positional:
         raise ValueError(
-            "usage: agent ctl workers run <engine> <prompt...> [--cwd DIR] [--model M] [--effort E] [--session ID]"
+            "usage: agent ctl workers run <engine|shell> <prompt...> [--cwd DIR] [--model M] [--effort E] [--session ID]"
         )
     engine = positional[0].strip().lower()
+    if engine == "pty":
+        raise ValueError("use `workers spawn pty ...` for interactive PTY sessions")
     prompt = resolve_prompt(opts, positional[1:])
     entrypoint = find_engine_entrypoint(root, engine)
     cwd = str(Path(opts["cwd"] or os.getcwd()).resolve())
     if not Path(cwd).is_dir():
         raise ValueError(f"--cwd directory does not exist: {cwd}")
 
-    env = build_engine_env(
-        root=root,
-        cwd=cwd,
-        model=opts["model"],
-        effort=opts["effort"],
-        session_id=opts["session"],
+    env = build_worker_env(
+        root=root, cwd=cwd, model=opts["model"], effort=opts["effort"], session_id=opts["session"]
     )
     t0 = time.monotonic()
     rc, parsed, stderr_text = execute_engine(
-        entrypoint=entrypoint,
-        prompt=prompt,
-        cwd=cwd,
-        env=env,
-        timeout_secs=opts["timeout"],
+        entrypoint=entrypoint, prompt=prompt, cwd=cwd, env=env, timeout_secs=opts["timeout"]
     )
     duration_ms = int((time.monotonic() - t0) * 1000)
     if rc != 0:
@@ -748,24 +1092,69 @@ def cmd_run(root: Path, args: list[str]) -> None:
     )
 
 
+def _enrich_live_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    now = now_ms()
+    alive = is_pid_alive(meta.get("pid"))
+    raw_status = str(meta.get("status") or "unknown")
+    started = int(meta.get("started_ms") or now)
+    end_ref = now if alive else int(meta.get("finished_ms") or now)
+    elapsed_secs = round(max(0, end_ref - started) / 1000.0, 1)
+    last_act = int(meta.get("last_activity_ms") or started)
+    idle_secs = round(max(0, now - last_act) / 1000.0, 1) if alive else 0.0
+
+    if not alive and raw_status in ("running", "blocked", "waiting_answer", "idle"):
+        state = "exited"
+    elif alive:
+        if meta.get("pending_question") or raw_status == "waiting_answer":
+            state = "blocked"
+            meta.setdefault("blocked_reason", "waiting_answer")
+        elif raw_status == "blocked":
+            state = "blocked"
+        elif idle_secs >= IDLE_STATE_THRESHOLD_SECS:
+            state = "idle"
+        else:
+            state = "running"
+    else:
+        state = raw_status
+
+    meta["status"] = state
+    meta["state"] = state
+    meta["alive"] = alive
+    meta["elapsed_secs"] = elapsed_secs
+    meta["idle_secs"] = idle_secs
+    return meta
+
+
 def cmd_list(root: Path, args: list[str]) -> None:
     only_running = "--running" in args
+    only_blocked = "--blocked" in args
+    only_done = "--done" in args
     wroot = workers_root(root)
-    live_sessions = list_live_tmux_sessions()
+    counts: dict[str, int] = {
+        "running": 0,
+        "blocked": 0,
+        "idle": 0,
+        "completed": 0,
+        "failed": 0,
+        "killed": 0,
+        "exited": 0,
+    }
     workers: list[dict[str, Any]] = []
     for entry in sorted(wroot.iterdir()):
         meta_path = entry / "meta.json"
         if not entry.is_dir() or not meta_path.is_file():
             continue
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")))
         except Exception:
             continue
-        live = meta.get("tmux_session") in live_sessions
-        if meta.get("status") == "running" and not live:
-            meta["status"] = "exited"
-        meta["tmux_live"] = live
-        if only_running and not live:
+        st = meta["state"]
+        counts[st] = counts.get(st, 0) + 1
+        if only_running and not meta["alive"]:
+            continue
+        if only_blocked and st != "blocked":
+            continue
+        if only_done and meta["alive"]:
             continue
         workers.append(meta)
 
@@ -773,8 +1162,9 @@ def cmd_list(root: Path, args: list[str]) -> None:
     print(
         json.dumps(
             {
+                "counts": counts,
                 "workers": workers,
-                "available_engines": discover_engine_names(root),
+                "available_engines": discover_engine_names(root) + ["shell", "pty"],
             },
             indent=2,
             ensure_ascii=False,
@@ -784,48 +1174,47 @@ def cmd_list(root: Path, args: list[str]) -> None:
 
 def cmd_peek(root: Path, args: list[str]) -> None:
     lines = 80
+    raw_mode = False
     positional: list[str] = []
     i = 0
     while i < len(args):
         if args[i] == "--lines" and i + 1 < len(args):
             lines = max(1, int(args[i + 1]))
             i += 2
+        elif args[i] == "--raw":
+            raw_mode = True
+            i += 1
         else:
             positional.append(args[i])
             i += 1
     if not positional:
-        raise ValueError("usage: agent ctl workers peek <name> [--lines N]")
+        raise ValueError("usage: agent ctl workers peek <name> [--lines N] [--raw]")
     name = positional[0]
     wdir = worker_dir(root, name)
     meta_path = wdir / "meta.json"
     if not meta_path.is_file():
         raise ValueError(f"unknown worker: {name!r}")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    sess = str(meta["tmux_session"])
-    live = sess in list_live_tmux_sessions()
-    if live:
-        proc = subprocess.run(
-            ["tmux", "capture-pane", "-p", "-t", sess, "-S", f"-{lines}"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-        )
-        content = proc.stdout if proc.returncode == 0 else proc.stderr
-    else:
-        log_path = wdir / "output.log"
-        if log_path.is_file():
-            all_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            content = "\n".join(all_lines[-lines:])
-        else:
-            content = ""
+    meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")))
+    log_path = wdir / "output.log"
+    content = ""
+    if log_path.is_file():
+        raw_text = log_path.read_text(encoding="utf-8", errors="replace")
+        text = raw_text if raw_mode else strip_ansi(raw_text)
+        content = "\n".join(text.splitlines()[-lines:])
     print(
         json.dumps(
             {
                 "name": name,
                 "engine": meta.get("engine"),
-                "status": "running" if live else meta.get("status"),
-                "tmux_session": sess,
-                "tmux_live": live,
+                "state": meta["state"],
+                "status": meta["status"],
+                "blocked_reason": meta.get("blocked_reason"),
+                "alive": meta["alive"],
+                "pid": meta.get("pid"),
+                "elapsed_secs": meta["elapsed_secs"],
+                "idle_secs": meta["idle_secs"],
+                "last_activity": meta.get("last_activity"),
+                "pending_question": meta.get("pending_question"),
                 "output": content,
             },
             indent=2,
@@ -842,10 +1231,7 @@ def cmd_read(root: Path, args: list[str]) -> None:
     meta_path = wdir / "meta.json"
     if not meta_path.is_file():
         raise ValueError(f"unknown worker: {name!r}")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    live = meta.get("tmux_session") in list_live_tmux_sessions()
-    if meta.get("status") == "running" and not live:
-        meta["status"] = "exited"
+    meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")))
     result_path = wdir / "result.json"
     result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else None
     prompt_path = wdir / "prompt.txt"
@@ -854,7 +1240,7 @@ def cmd_read(root: Path, args: list[str]) -> None:
         json.dumps(
             {
                 "meta": meta,
-                "tmux_live": live,
+                "alive": meta["alive"],
                 "prompt": prompt,
                 "result": result,
                 "output_log": str(wdir / "output.log"),
@@ -863,6 +1249,53 @@ def cmd_read(root: Path, args: list[str]) -> None:
             ensure_ascii=False,
         )
     )
+
+
+def cmd_send(root: Path, args: list[str]) -> None:
+    if not args:
+        raise ValueError(
+            "usage: agent ctl workers send <name> [text...] [--no-enter] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]"
+        )
+    name = args[0]
+    no_enter = False
+    key_name: str | None = None
+    parts: list[str] = []
+    i = 1
+    while i < len(args):
+        if args[i] == "--no-enter":
+            no_enter = True
+            i += 1
+        elif args[i] == "--key" and i + 1 < len(args):
+            key_name = args[i + 1].strip().lower()
+            i += 2
+        else:
+            parts.append(args[i])
+            i += 1
+
+    wdir = worker_dir(root, name)
+    meta_path = wdir / "meta.json"
+    if not meta_path.is_file():
+        raise ValueError(f"unknown worker: {name!r}")
+    meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")))
+    if meta.get("engine") != "pty":
+        raise ValueError(f"worker {name!r} is engine={meta.get('engine')!r}; `send` requires a `pty` worker")
+    if not meta["alive"]:
+        raise ValueError(f"worker {name!r} is not running (state={meta['state']})")
+
+    if key_name is not None:
+        if key_name not in SPECIAL_KEYS:
+            raise ValueError(f"unknown --key {key_name!r} (valid: {', '.join(sorted(SPECIAL_KEYS))})")
+        data = SPECIAL_KEYS[key_name]
+    else:
+        text = " ".join(parts)
+        data = text if no_enter else f"{text}\r"
+
+    in_dir = wdir / "in"
+    ensure_private_dir(in_dir)
+    ts = now_ms()
+    fpath = in_dir / f"{ts:013d}-{os.getpid()}-{secrets.token_hex(4)}.json"
+    atomic_write_json(fpath, {"data": data, "ts_ms": ts})
+    print(json.dumps({"sent": True, "name": name, "bytes": len(data.encode("utf-8"))}, indent=2))
 
 
 def cmd_kill(root: Path, args: list[str]) -> None:
@@ -874,44 +1307,206 @@ def cmd_kill(root: Path, args: list[str]) -> None:
     if not meta_path.is_file():
         raise ValueError(f"unknown worker: {name!r}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    sess = str(meta["tmux_session"])
-    was_live = sess in list_live_tmux_sessions()
-    if was_live:
-        subprocess.run(
-            ["tmux", "kill-session", "-t", sess],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    if meta.get("status") == "running":
+    pid = meta.get("pid")
+    pgid = meta.get("pgid") or pid
+    was_live = is_pid_alive(pid)
+
+    if meta.get("status") in ("running", "blocked", "waiting_answer", "idle"):
         meta["status"] = "killed"
+        meta["blocked_reason"] = None
+        meta["pending_question"] = None
         meta["finished_ms"] = now_ms()
         meta["finished_iso"] = iso_utc(meta["finished_ms"])
         atomic_write_json(meta_path, meta)
-    print(
-        json.dumps(
+
+    if was_live and pgid:
+        try:
+            os.killpg(int(pgid), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and is_pid_alive(pid):
+            time.sleep(0.05)
+        if is_pid_alive(pid):
+            try:
+                os.killpg(int(pgid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            time.sleep(0.05)
+
+    print(json.dumps({"killed": True, "was_live": was_live, "name": name, "pid": pid}, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Two-way Worker <-> Coordinator updates & Q&A
+# ---------------------------------------------------------------------------
+
+
+def _resolve_worker_name_flag(args: list[str]) -> tuple[str, list[str], int | None]:
+    name = os.environ.get("AGENT_WORKER_NAME", "").strip() or None
+    timeout: int | None = None
+    rest: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--name" and i + 1 < len(args):
+            name = args[i + 1]
+            i += 2
+        elif args[i] == "--timeout" and i + 1 < len(args):
+            timeout = int(args[i + 1])
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    if not name:
+        raise ValueError("worker name required (set AGENT_WORKER_NAME or pass --name <name>)")
+    return name, rest, timeout
+
+
+def cmd_update(root: Path, args: list[str]) -> None:
+    name, parts, _ = _resolve_worker_name_flag(args)
+    message = " ".join(parts).strip()
+    if not message:
+        raise ValueError("usage: agent ctl workers update <message...> [--name X]")
+    wdir = worker_dir(root, name)
+    meta_path = wdir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    addr = meta.get("notify_addr") or os.environ.get("AGENT_ADDR", "").strip()
+    ts = now_ms()
+    stamp = time.strftime("%H:%M:%S", time.gmtime())
+    with open(wdir / "output.log", "a", encoding="utf-8") as f:
+        f.write(f"[{stamp}] [update] {message}\n")
+    if meta:
+        meta["last_activity"] = f"[update] {message[:200]}"
+        meta["last_activity_ms"] = ts
+        atomic_write_json(meta_path, meta)
+    if addr:
+        push_inbox(
+            root,
             {
-                "killed": True,
-                "was_live": was_live,
-                "name": name,
-                "tmux_session": sess,
+                "id": f"wupd-{name}-{ts}",
+                "addr": addr,
+                "kind": "signal",
+                "sender": f"worker:{name}",
+                "text": f"Worker `{name}` update: {message}",
+                "ts_ms": ts,
+                "from_bot": False,
+                "ambient": False,
+                "addressed_to_other": False,
             },
-            indent=2,
         )
+    print(json.dumps({"updated": True, "name": name, "notified": bool(addr)}, indent=2))
+
+
+def cmd_ask(root: Path, args: list[str]) -> None:
+    name, parts, timeout = _resolve_worker_name_flag(args)
+    question = " ".join(parts).strip()
+    if not question:
+        raise ValueError("usage: agent ctl workers ask <question...> [--name X] [--timeout SECS]")
+    wdir = worker_dir(root, name)
+    meta_path = wdir / "meta.json"
+    if not meta_path.is_file():
+        raise ValueError(f"unknown worker: {name!r}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    addr = meta.get("notify_addr") or os.environ.get("AGENT_ADDR", "").strip()
+    if not addr:
+        raise ValueError("worker has no notify_addr; cannot send question to coordinator")
+
+    qid = f"q-{now_ms() % 100000:05d}-{secrets.token_hex(2)}"
+    q_dir = wdir / "questions"
+    a_dir = wdir / "answers"
+    ensure_private_dir(q_dir)
+    ensure_private_dir(a_dir)
+
+    asked_ms = now_ms()
+    q_rec = {"qid": qid, "worker": name, "question": question, "asked_ms": asked_ms, "status": "pending"}
+    atomic_write_json(q_dir / f"{qid}.json", q_rec)
+
+    meta["status"] = "blocked"
+    meta["blocked_reason"] = "waiting_answer"
+    meta["pending_question"] = q_rec
+    meta["last_activity"] = f"[question {qid}] {question[:180]}"
+    meta["last_activity_ms"] = asked_ms
+    atomic_write_json(meta_path, meta)
+
+    push_inbox(
+        root,
+        {
+            "id": f"wask-{name}-{qid}",
+            "addr": addr,
+            "kind": "signal",
+            "sender": f"worker:{name}",
+            "text": (
+                f"Worker `{name}` is paused waiting for your answer [qid={qid}]:\n"
+                f"{question}\n\n"
+                f"Reply to unblock it: `agent ctl workers answer {name} {qid} \"<your answer>\"`"
+            ),
+            "ts_ms": asked_ms,
+            "from_bot": False,
+            "ambient": False,
+            "addressed_to_other": False,
+        },
     )
+
+    answer_path = a_dir / f"{qid}.json"
+    deadline = (time.monotonic() + timeout) if (timeout and timeout > 0) else None
+    while not answer_path.is_file():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for answer to {qid} after {timeout}s")
+        time.sleep(0.15)
+
+    ans = json.loads(answer_path.read_text(encoding="utf-8"))
+    q_rec["status"] = "answered"
+    q_rec["answered_ms"] = ans.get("answered_ms")
+    atomic_write_json(q_dir / f"{qid}.json", q_rec)
+    try:
+        cur = json.loads(meta_path.read_text(encoding="utf-8"))
+        if cur.get("status") in ("blocked", "waiting_answer"):
+            cur["status"] = "running"
+            cur["blocked_reason"] = None
+            cur["pending_question"] = None
+            cur["last_activity"] = f"[answered {qid}]"
+            cur["last_activity_ms"] = now_ms()
+            atomic_write_json(meta_path, cur)
+    except Exception:
+        pass
+    print(str(ans.get("answer") or ""))
+
+
+def cmd_answer(root: Path, args: list[str]) -> None:
+    if len(args) < 3:
+        raise ValueError("usage: agent ctl workers answer <name> <qid> <answer...>")
+    name, qid, answer = args[0], args[1], " ".join(args[2:]).strip()
+    if not QID_RE.match(qid):
+        raise ValueError(f"invalid question id: {qid!r}")
+    if not answer:
+        raise ValueError("answer text must not be empty")
+    wdir = worker_dir(root, name)
+    if not (wdir / "meta.json").is_file():
+        raise ValueError(f"unknown worker: {name!r}")
+    ans_path = wdir / "answers" / f"{qid}.json"
+    atomic_write_json(
+        ans_path,
+        {"qid": qid, "worker": name, "answer": answer, "answered_ms": now_ms()},
+    )
+    print(json.dumps({"answered": True, "name": name, "qid": qid}, indent=2))
 
 
 def usage() -> str:
     return (
         "Usage: agent ctl workers <command> [args]\n"
         "Commands:\n"
-        "  spawn <engine> <prompt...> [--name X] [--cwd DIR] [--model M] [--effort E]\n"
-        "                             [--session ID] [--resume WORKER] [--addr A] [--no-notify]\n"
-        "  run   <engine> <prompt...> [--cwd DIR] [--model M] [--effort E] [--session ID]\n"
-        "  list  [--running]\n"
-        "  peek  <name> [--lines N]\n"
-        "  read  <name>\n"
-        "  kill  <name>\n"
+        "  spawn  <engine|shell|pty> <prompt...> [--name X] [--cwd DIR] [--model M] [--effort E]\n"
+        "                                        [--session ID] [--resume WORKER] [--addr A]\n"
+        "                                        [--heartbeat SECS] [--idle-alert SECS] [--timeout SECS]\n"
+        "  run    <engine|shell> <prompt...>     [--cwd DIR] [--model M] [--effort E] [--session ID]\n"
+        "  list   [--running | --blocked | --done]\n"
+        "  peek   <name> [--lines N] [--raw]\n"
+        "  read   <name>\n"
+        "  send   <name> [text...] [--no-enter] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]\n"
+        "  update <message...> [--name X]\n"
+        "  ask    <question...> [--name X] [--timeout SECS]\n"
+        "  answer <name> <qid> <answer...>\n"
+        "  kill   <name>\n"
     )
 
 
@@ -936,8 +1531,16 @@ def main() -> int:
             cmd_peek(root, rest)
         elif cmd == "read":
             cmd_read(root, rest)
+        elif cmd == "send":
+            cmd_send(root, rest)
         elif cmd == "kill":
             cmd_kill(root, rest)
+        elif cmd == "update":
+            cmd_update(root, rest)
+        elif cmd == "ask":
+            cmd_ask(root, rest)
+        elif cmd == "answer":
+            cmd_answer(root, rest)
         else:
             sys.stderr.write(f"unknown workers command: {cmd}\n{usage()}")
             return 1

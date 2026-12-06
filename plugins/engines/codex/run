@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_turn, json_lines, read_prompt, run_cli
+from agent_plugin import emit_progress, emit_turn, engine_config, read_prompt, run_cli_stream
 
+cfg = engine_config(__file__)
 prompt = read_prompt()
-session_id = os.environ.get("AGENT_SESSION_ID") or None
-model = os.environ.get("AGENT_MODEL") or "gpt-6.2-sol"
-effort = os.environ.get("AGENT_EFFORT", "").strip()
-tier = os.environ.get("AGENT_SERVICE_TIER") or "fast"
-binary = os.environ.get("CODEX_BIN") or "codex"
+model = cfg["model"]
+effort = cfg["effort"]
+tier = cfg["service_tier"]
+session_id = cfg["session_id"]
 
-argv = [binary, "exec"]
+argv = [cfg["binary"], "exec"]
 if session_id:
     argv.extend(["resume", session_id])
 argv.extend([
@@ -27,18 +26,29 @@ if effort:
     argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
 if tier:
     argv.extend(["-c", f'service_tier="{tier}"'])
+argv.extend(cfg["extra_args"])
 argv.append(prompt)
 
 sid = session_id
 response = ""
-for ev in json_lines(run_cli(argv)):
+for ev in run_cli_stream(argv):
     t = ev.get("type")
     if t == "thread.started" and isinstance(ev.get("thread_id"), str):
         sid = ev["thread_id"]
+        emit_progress(f"codex session {sid[:12]}")
+    elif t == "item.started":
+        item = ev.get("item") or {}
+        if item.get("type") == "command_execution" and item.get("command"):
+            emit_progress(f"bash: {item['command']}")
     elif t == "item.completed":
         item = ev.get("item") or {}
-        if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+        itype = item.get("type")
+        if itype == "agent_message" and isinstance(item.get("text"), str):
             response = item["text"]
+        elif itype == "command_execution" and item.get("command"):
+            emit_progress(f"bash done (exit={item.get('exit_code')}): {item['command']}")
+        elif itype == "file_change":
+            emit_progress(f"file_change: {item.get('changes') or item.get('path') or ''}")
 
 if not response:
     sys.stderr.write("no agent_message in codex output\n")

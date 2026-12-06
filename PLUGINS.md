@@ -67,24 +67,43 @@ plugins/comms/telegram/
 
 ## 3. Standalone Tool Plugins (`plugins/<name>/ctl`)
 
-Any executable `plugins/<name>/ctl` with a `plugin.json` manifest is automatically discovered by `agent plugins` and dispatched by `agent ctl <name> <args...>` with zero Rust changes. Two tool plugins ship built in:
+Any executable `plugins/<name>/ctl` with a `plugin.json` manifest is automatically discovered by `agent plugins` and dispatched by `agent ctl <name> <args...>` via Unix `exec` with zero Rust changes. Three tool plugins ship built in:
 
 ### Memory Plugin (`plugins/memory/ctl`)
 
 Invoked by `agent ctl memory <subcommand>`:
-- `search <fts5-query> [--addr A] [--limit N]` — BM25-ranked FTS5 snippets with `seq` pointers
-- `read --from <seq> --to <seq> [--addr A]` — verbatim turn window
+- `search <fts5-query> [--addr A] [--limit N]` — BM25-ranked FTS5 snippets with `seq` pointers (per-token quoting fallback for punctuated queries; WAL concurrency-safe)
+- `read [--from <seq> --to <seq> | <seq> [to]] [--addr A]` — verbatim turn window
 - `sessions [--limit N] [--since ISO]` — conversation summary table
 - `sql "<SELECT ...>"` — read-only SQLite query over `events` and `events_fts`
-- `describe` / `rebuild` — schema summary and full index rebuild from immutable `state/memory/events.jsonl`
+- `describe` / `rebuild` — schema summary and streaming O(1)-RAM index rebuild from immutable `state/memory/events.jsonl`
 
-### Multi-CLI `tmux` Workers Plugin (`plugins/workers/ctl`)
+### Zero-`tmux` Multi-Day Workers Plugin (`plugins/workers/ctl`)
 
-`AGENT_ENGINE` only fixes the front-end coordinator brain. `agent ctl workers` lets the agent spin up any number of coding CLIs (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`, or custom engines) simultaneously in parallel detached `tmux` sessions, reusing `plugins/engines/<name>/run` with front-end model env scrubbing (`AGENT_MODEL` / `AGENT_EFFORT` never leak into heterogeneous workers):
+`AGENT_ENGINE` only fixes the front-end coordinator brain. `agent ctl workers` runs any mix of coding CLIs (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), non-interactive `shell` commands, or interactive `pty` sessions detached in per-agent isolated POSIX process groups under `$AGENT_ROOT/state/workers/` (zero `tmux` dependency, works on Linux & macOS, unlimited runtime by default):
 
-- `spawn <engine> <prompt...> [--name X] [--cwd DIR] [--model M] [--effort E] [--session ID] [--resume WORKER] [--addr A] [--no-notify] [--timeout SECS]` — starts `<engine>` in a detached `tmux` session (`w-<root6>-<name>`), streams live stderr to the pane and `state/workers/<name>/output.log`, writes structured JSON to `result.json`, and drops a wake-up signal into `state/inbox/` when finished
-- `run <engine> <prompt...> [--cwd DIR] [--model M] [--effort E] [--session ID]` — synchronous one-shot sub-call to any engine plugin
-- `list [--running]` — list all workers with live `tmux` status and available engines
-- `peek <name> [--lines N]` — capture live `tmux` pane output (or log tail after exit)
-- `read <name>` — inspect full `meta.json` + verbatim `result.json`
-- `kill <name>` — stop a running worker's `tmux` session cleanly without spurious alerts
+- `spawn <engine|shell|pty> <prompt-or-cmd...> [--name X] [--cwd DIR] [--model M] [--effort E] [--session ID] [--resume WORKER] [--addr A] [--heartbeat SECS] [--idle-alert SECS] [--timeout SECS] [--no-notify]`
+- `run <engine|shell> <prompt-or-cmd...> [--cwd DIR] [--model M] [--effort E] [--session ID]` — synchronous one-shot sub-call
+- `list [--running | --blocked | --done]` — fast O(N) summary `counts` (`running`, `blocked`, `idle`, `completed`, `failed`, `killed`) + per-worker state, `elapsed_secs`, `idle_secs`, and `last_activity`
+- `peek <name> [--lines N] [--raw]` — live ANSI-cleaned screen / streamed JSONL progress tail
+- `read <name>` — full `meta.json` + verbatim `result.json`
+- `send <name> [text...] [--no-enter] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]` — send input/keystrokes directly into a blocked interactive `pty` worker
+- `update <msg...>` / `ask <question...>` / `answer <name> <qid> <text...>` — two-way worker ↔ coordinator milestone updates and blocking Q&A
+- `kill <name>` — stop a worker's process group cleanly without spurious inbox alerts
+
+### Skills & MCP Capabilities Plugin (`plugins/capabilities/ctl`)
+
+Keeps front-end prompts lean (zero 15k-token skill dumps, zero idle MCP RAM) while making every installed skill and MCP server visible, verifiable, and callable across all 7 CLIs:
+
+- `skills [query]` / `skill <name>` — discover and read `SKILL.md` guides (`$AGENT_ROOT/skills/` first, then standard host skill directories)
+- `mcps` — list configured MCP servers across `$AGENT_ROOT/mcp.json` and host CLI configs (secrets strictly redacted to `env_keys` only)
+- `verify [server] [--timeout SECS]` — live stdio MCP JSON-RPC 2.0 `initialize` + `tools/list` health check
+- `mcp-tools <server>` / `mcp-call <server> <tool> '<json-args>'` — inspect tool schemas and invoke stdio MCP tools directly on demand
+- `doctor [--probe]` — full Skills + MCP visibility and health report
+
+## 4. Per-Engine Model Configuration
+
+Every engine plugin resolves settings in uniform priority order with **zero allowlists** (any model string supported by the underlying CLI passes straight through):
+1. `AGENT_MODEL` / `AGENT_EFFORT` / `AGENT_SERVICE_TIER` (front-end `.env` or per-worker `--model` / `--effort`)
+2. `<ENGINE>_MODEL` / `<ENGINE>_EFFORT` / `<ENGINE>_SERVICE_TIER` / `<ENGINE>_BIN` / `<ENGINE>_EXTRA_ARGS` (e.g. `PI_MODEL`, `CODEX_MODEL`, `KIMI_MODEL`)
+3. `plugins/engines/<name>/plugin.json` defaults (overrideable per-instance under `$AGENT_ROOT/plugins/engines/<name>/plugin.json`)

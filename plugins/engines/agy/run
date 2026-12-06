@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_turn, first_json_object, read_prompt, run_cli
+from agent_plugin import emit_turn, engine_config, first_json_object, read_prompt, run_cli
 
+cfg = engine_config(__file__)
 prompt = read_prompt()
-session_id = os.environ.get("AGENT_SESSION_ID") or None
-model = os.environ.get("AGENT_MODEL") or os.environ.get("AGY_MODEL") or "Gemini 4 Neon (High)"
-binary = os.environ.get("AGY_BIN") or "agy"
+model = cfg["model"]
+session_id = cfg["session_id"]
 
 argv = [
-    binary,
+    cfg["binary"],
     "--model",
     model,
     "--dangerously-skip-permissions",
     "--disable-slash-commands",
     "--output-format",
     "json",
+    *cfg["extra_args"],
 ]
 if session_id:
     argv.extend(["--conversation", session_id])

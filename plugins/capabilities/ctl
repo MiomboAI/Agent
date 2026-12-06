@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""Progressive-disclosure Skills & MCP plugin (`agent ctl capabilities`).
+
+Solves the tradeoff between lean/fast front-end turns (no 15k-token skill dumps
+and zero idle MCP RAM) and complete cross-CLI visibility:
+  - skills [query]                      Discover installed SKILL.md files (instance-local first)
+  - skill <name>                        Read full SKILL.md instructions on demand
+  - mcps                                List configured MCP servers (secrets redacted, binary check)
+  - verify [server] [--timeout SECS]    Live JSON-RPC initialize + tools/list health probe
+  - mcp-tools <server>                  Inspect tool names, descriptions, and input schemas
+  - mcp-call <server> <tool> [json]     Invoke any stdio MCP tool directly (works from any CLI)
+  - doctor [--probe]                    Full visibility & installation health report
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from agent_plugin import agent_root, load_env
+
+DEFAULT_MCP_TIMEOUT_SECS = 15.0
+
+
+# ---------------------------------------------------------------------------
+# Skills discovery (pure stdlib YAML frontmatter parser)
+# ---------------------------------------------------------------------------
+
+
+def skill_search_dirs(root: Path) -> list[tuple[str, Path]]:
+    dirs: list[tuple[str, Path]] = [("instance", root / "skills")]
+    extra = os.environ.get("AGENT_SKILLS_DIRS", "").strip()
+    if extra:
+        for raw in extra.split(":"):
+            p = raw.strip()
+            if p:
+                dirs.append(("env", Path(p).expanduser()))
+    if os.environ.get("AGENT_CAPABILITIES_LOCAL_ONLY", "").strip().lower() not in ("1", "true", "yes"):
+        home = Path.home()
+        for label, rel in (
+            ("agents", home / ".agents" / "skills"),
+            ("agy", home / ".gemini" / "antigravity-cli" / "skills"),
+            ("claude", home / ".claude" / "skills"),
+            ("codex", home / ".codex" / "skills"),
+        ):
+            dirs.append((label, rel))
+    seen: set[Path] = set()
+    unique: list[tuple[str, Path]] = []
+    for label, path in dirs:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append((label, path))
+    return unique
+
+
+def parse_skill_frontmatter(text: str, fallback_name: str) -> tuple[str, str]:
+    lines = text.splitlines()
+    name = fallback_name
+    desc = ""
+    if lines and lines[0].strip() == "---":
+        fm_lines: list[str] = []
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            fm_lines.append(line)
+        key = None
+        val_parts: list[str] = []
+
+        def _commit() -> None:
+            nonlocal name, desc
+            if not key:
+                return
+            joined = " ".join(p.strip() for p in val_parts if p.strip()).strip()
+            if len(joined) >= 2 and joined[0] == joined[-1] and joined[0] in ("'", '"'):
+                joined = joined[1:-1]
+            if key == "name" and joined:
+                name = joined
+            elif key == "description" and joined:
+                desc = joined
+
+        for line in fm_lines:
+            if not line.startswith((" ", "\t")) and ":" in line:
+                _commit()
+                k, rest = line.split(":", 1)
+                key = k.strip().lower()
+                rest = rest.strip()
+                val_parts = [] if rest in ("|", ">", "|-", ">-") else [rest]
+            elif key is not None:
+                val_parts.append(line)
+        _commit()
+
+    if not desc:
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith(("#", "---")):
+                desc = stripped[:200]
+                break
+    return name, desc
+
+
+def _iter_skill_files(base: Path, max_depth: int = 3) -> list[Path]:
+    if not base.is_dir():
+        return []
+    found: list[Path] = []
+    stack: list[tuple[Path, int]] = [(base, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            entries = sorted(cur.iterdir())
+        except OSError:
+            continue
+        skill_md = cur / "SKILL.md"
+        if depth > 0 and skill_md.is_file():
+            found.append(skill_md)
+            continue
+        if depth < max_depth:
+            for entry in entries:
+                if entry.is_dir() and not entry.name.startswith("."):
+                    stack.append((entry, depth + 1))
+    return sorted(found)
+
+
+def discover_skills(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    by_name: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+    for source, base in skill_search_dirs(root):
+        for skill_md in _iter_skill_files(base):
+            try:
+                raw = skill_md.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                warnings.append(f"unreadable {skill_md}: {exc}")
+                continue
+            name, desc = parse_skill_frontmatter(raw, skill_md.parent.name)
+            if name in by_name:
+                continue
+            by_name[name] = {
+                "name": name,
+                "description": desc,
+                "source": source,
+                "dir": str(skill_md.parent),
+                "path": str(skill_md),
+            }
+    return [by_name[k] for k in sorted(by_name)], warnings
+
+
+# ---------------------------------------------------------------------------
+# MCP server discovery (never leaks secrets)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_mcp_entry(name: str, cfg: dict[str, Any], source: str) -> dict[str, Any] | None:
+    if cfg.get("disabled") is True or cfg.get("enabled") is False:
+        return None
+    cmd = cfg.get("command")
+    url = cfg.get("url") or cfg.get("serverUrl") or cfg.get("httpUrl")
+    if isinstance(cmd, str) and cmd.strip():
+        args = [str(a) for a in (cfg.get("args") or [])]
+        raw_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        env = {str(k): str(v) for k, v in raw_env.items()}
+        resolved_bin = shutil.which(cmd.strip())
+        return {
+            "name": name,
+            "source": source,
+            "transport": "stdio",
+            "command": cmd.strip(),
+            "args": args,
+            "cwd": str(cfg["cwd"]) if cfg.get("cwd") else None,
+            "env": env,
+            "installed": resolved_bin is not None or Path(cmd.strip()).is_file(),
+            "resolved_bin": resolved_bin or (cmd.strip() if Path(cmd.strip()).is_file() else None),
+        }
+    if isinstance(url, str) and url.strip():
+        return {
+            "name": name,
+            "source": source,
+            "transport": "http",
+            "url": url.strip(),
+            "env": {},
+            "installed": True,
+            "resolved_bin": None,
+        }
+    return None
+
+
+def _load_json_mcps(path: Path, source: str) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    block = data.get("mcpServers") or data.get("mcp_servers") or data.get("servers")
+    if not isinstance(block, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for name, cfg in block.items():
+        if isinstance(cfg, dict):
+            norm = _normalize_mcp_entry(str(name), cfg, source)
+            if norm:
+                out.append(norm)
+    return out
+
+
+def _load_toml_mcps(path: Path, source: str) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    block = data.get("mcp_servers") or data.get("mcpServers")
+    if not isinstance(block, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for name, cfg in block.items():
+        if isinstance(cfg, dict):
+            norm = _normalize_mcp_entry(str(name), cfg, source)
+            if norm:
+                out.append(norm)
+    return out
+
+
+def discover_mcps(root: Path) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    sources: list[tuple[str, Path, str]] = [
+        ("instance", root / "mcp.json", "json"),
+    ]
+    override = os.environ.get("AGENT_MCP_CONFIG", "").strip()
+    if override:
+        sources.insert(0, ("env", Path(override).expanduser(), "json"))
+    if os.environ.get("AGENT_CAPABILITIES_LOCAL_ONLY", "").strip().lower() not in ("1", "true", "yes"):
+        home = Path.home()
+        sources.extend([
+            ("agy", home / ".gemini" / "config" / "mcp_config.json", "json"),
+            ("agy", home / ".gemini" / "antigravity-cli" / "mcp_config.json", "json"),
+            ("claude", home / ".claude.json", "json"),
+            ("codex", home / ".codex" / "config.toml", "toml"),
+            ("kimi", home / ".kimi" / "mcp.json", "json"),
+        ])
+
+    for label, path, kind in sources:
+        entries = _load_json_mcps(path, label) if kind == "json" else _load_toml_mcps(path, label)
+        for entry in entries:
+            if entry["name"] not in found:
+                found[entry["name"]] = entry
+    return found
+
+
+def public_mcp_view(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return a secret-safe public view of an MCP server entry (never prints env values)."""
+    out: dict[str, Any] = {
+        "name": entry["name"],
+        "source": entry["source"],
+        "transport": entry["transport"],
+        "installed": entry["installed"],
+    }
+    if entry["transport"] == "stdio":
+        out["command"] = entry["command"]
+        out["args"] = entry["args"]
+        out["resolved_bin"] = entry["resolved_bin"]
+        if entry.get("cwd"):
+            out["cwd"] = entry["cwd"]
+        out["env_keys"] = sorted(entry.get("env", {}).keys())
+    else:
+        out["url"] = entry["url"]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Zero-idle-RAM stdio MCP JSON-RPC 2.0 client
+# ---------------------------------------------------------------------------
+
+
+def _read_rpc_message(stream: Any) -> dict[str, Any] | None:
+    """Read one JSON-RPC message supporting both newline-delimited JSON and Content-Length framing."""
+    while True:
+        raw = stream.readline()
+        if not raw:
+            return None
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                continue
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1].strip())
+            # Consume remaining header lines until blank line
+            while True:
+                hdr = stream.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = stream.read(length)
+            if not body:
+                return None
+            obj = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(obj, dict):
+                return obj
+
+
+def _mcp_stdio_session(
+    entry: dict[str, Any],
+    root: Path,
+    request_method: str,
+    request_params: dict[str, Any],
+    timeout_secs: float = DEFAULT_MCP_TIMEOUT_SECS,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if entry["transport"] != "stdio":
+        raise RuntimeError(f"direct probe/call only supports stdio MCP servers (got {entry['transport']})")
+    if not entry["installed"]:
+        raise RuntimeError(f"MCP command not found on PATH: {entry['command']!r}")
+
+    env = os.environ.copy()
+    env.update(entry.get("env") or {})
+    cwd = entry.get("cwd") or str(root)
+    proc = subprocess.Popen(
+        [entry["command"], *entry["args"]],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    def _send(msg: dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+    def _await_id(target_id: int, deadline: float) -> dict[str, Any]:
+        import select
+
+        assert proc.stdout is not None
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"MCP server {entry['name']!r} timed out waiting for response id={target_id}")
+            ready, _, _ = select.select([proc.stdout], [], [], rem)
+            if not ready:
+                raise TimeoutError(f"MCP server {entry['name']!r} timed out waiting for response id={target_id}")
+            msg = _read_rpc_message(proc.stdout)
+            if msg is None:
+                stderr = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+                raise RuntimeError(f"MCP server {entry['name']!r} closed stdout prematurely: {stderr[-300:]}")
+            if msg.get("id") == target_id:
+                if "error" in msg and msg["error"] is not None:
+                    raise RuntimeError(f"MCP error from {entry['name']!r}: {msg['error']}")
+                return msg.get("result") if isinstance(msg.get("result"), dict) else {"value": msg.get("result")}
+
+    deadline = time.monotonic() + timeout_secs
+    try:
+        _send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "agent-capabilities", "version": "0.3.0"},
+            },
+        })
+        init_res = _await_id(1, deadline)
+        _send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        _send({"jsonrpc": "2.0", "id": 2, "method": request_method, "params": request_params})
+        call_res = _await_id(2, deadline)
+        return init_res, call_res
+    finally:
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.5)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
+def probe_mcp_server(entry: dict[str, Any], root: Path, timeout_secs: float) -> dict[str, Any]:
+    view = public_mcp_view(entry)
+    if entry["transport"] != "stdio":
+        view["status"] = "configured_http"
+        return view
+    if not entry["installed"]:
+        view["status"] = "missing_binary"
+        return view
+    t0 = time.monotonic()
+    try:
+        init_res, tools_res = _mcp_stdio_session(entry, root, "tools/list", {}, timeout_secs)
+        tools = tools_res.get("tools") if isinstance(tools_res.get("tools"), list) else []
+        view["status"] = "ok"
+        view["latency_ms"] = int((time.monotonic() - t0) * 1000)
+        view["server_info"] = init_res.get("serverInfo")
+        view["tool_count"] = len(tools)
+        view["tools"] = [str(t.get("name")) for t in tools if isinstance(t, dict) and t.get("name")]
+    except Exception as exc:
+        view["status"] = "error"
+        view["latency_ms"] = int((time.monotonic() - t0) * 1000)
+        view["error"] = str(exc)
+    return view
+
+
+# ---------------------------------------------------------------------------
+# CLI subcommands
+# ---------------------------------------------------------------------------
+
+
+def usage() -> str:
+    return (
+        "Usage: agent ctl capabilities <command> [args]\n"
+        "Commands:\n"
+        "  skills [query]                      List installed skills (or filter by keyword)\n"
+        "  skill <name>                        Read full SKILL.md content for one skill\n"
+        "  mcps                                List configured MCP servers (secrets redacted)\n"
+        "  verify [server] [--timeout SECS]    Live JSON-RPC handshake + tools/list health check\n"
+        "  mcp-tools <server> [--timeout S]    List full tool schemas for one stdio MCP server\n"
+        "  mcp-call <server> <tool> [json]     Call a tool on a stdio MCP server directly\n"
+        "  doctor [--probe]                    Full skills + MCP visibility & health report\n"
+    )
+
+
+def main() -> int:
+    root = agent_root()
+    load_env(root)
+
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(usage(), end="")
+        return 0
+    cmd, rest = args[0], args[1:]
+
+    try:
+        if cmd == "skills":
+            query = " ".join(rest).strip().lower()
+            skills, warnings = discover_skills(root)
+            if query:
+                skills = [
+                    s for s in skills
+                    if query in s["name"].lower() or query in s["description"].lower()
+                ]
+            print(json.dumps({"count": len(skills), "skills": skills, "warnings": warnings}, indent=2, ensure_ascii=False))
+        elif cmd == "skill":
+            if not rest:
+                raise ValueError("usage: agent ctl capabilities skill <name>")
+            target = rest[0].strip()
+            skills, _ = discover_skills(root)
+            match = next((s for s in skills if s["name"] == target), None)
+            if not match:
+                raise ValueError(f"skill not found: {target!r}")
+            content = Path(match["path"]).read_text(encoding="utf-8", errors="replace")
+            print(json.dumps({**match, "content": content}, indent=2, ensure_ascii=False))
+        elif cmd == "mcps":
+            mcps = discover_mcps(root)
+            rows = [public_mcp_view(mcps[k]) for k in sorted(mcps)]
+            print(json.dumps({"count": len(rows), "mcps": rows}, indent=2, ensure_ascii=False))
+        elif cmd == "verify":
+            timeout = DEFAULT_MCP_TIMEOUT_SECS
+            names: list[str] = []
+            i = 0
+            while i < len(rest):
+                if rest[i] == "--timeout" and i + 1 < len(rest):
+                    timeout = float(rest[i + 1])
+                    i += 2
+                else:
+                    names.append(rest[i])
+                    i += 1
+            mcps = discover_mcps(root)
+            selected = names if names else sorted(mcps)
+            results = []
+            for n in selected:
+                if n not in mcps:
+                    results.append({"name": n, "status": "not_found"})
+                else:
+                    results.append(probe_mcp_server(mcps[n], root, timeout))
+            all_ok = all(r.get("status") in ("ok", "configured_http") for r in results)
+            print(json.dumps({"all_ok": all_ok, "servers": results}, indent=2, ensure_ascii=False))
+            return 0 if all_ok else 1
+        elif cmd == "mcp-tools":
+            if not rest:
+                raise ValueError("usage: agent ctl capabilities mcp-tools <server> [--timeout SECS]")
+            server = rest[0]
+            timeout = DEFAULT_MCP_TIMEOUT_SECS
+            if len(rest) >= 3 and rest[1] == "--timeout":
+                timeout = float(rest[2])
+            mcps = discover_mcps(root)
+            if server not in mcps:
+                raise ValueError(f"MCP server not found: {server!r}")
+            init_res, tools_res = _mcp_stdio_session(mcps[server], root, "tools/list", {}, timeout)
+            print(json.dumps({
+                "server": server,
+                "server_info": init_res.get("serverInfo"),
+                "tools": tools_res.get("tools") or [],
+            }, indent=2, ensure_ascii=False))
+        elif cmd == "mcp-call":
+            if len(rest) < 2:
+                raise ValueError("usage: agent ctl capabilities mcp-call <server> <tool> [json-args]")
+            server, tool = rest[0], rest[1]
+            tool_args: dict[str, Any] = {}
+            if len(rest) >= 3:
+                raw_json = " ".join(rest[2:])
+                parsed_args = json.loads(raw_json)
+                if not isinstance(parsed_args, dict):
+                    raise ValueError("mcp-call arguments must be a JSON object")
+                tool_args = parsed_args
+            mcps = discover_mcps(root)
+            if server not in mcps:
+                raise ValueError(f"MCP server not found: {server!r}")
+            _, result = _mcp_stdio_session(
+                mcps[server], root, "tools/call", {"name": tool, "arguments": tool_args}
+            )
+            print(json.dumps({"server": server, "tool": tool, "result": result}, indent=2, ensure_ascii=False))
+        elif cmd == "doctor":
+            probe = "--probe" in rest
+            skills, warnings = discover_skills(root)
+            mcps = discover_mcps(root)
+            mcp_rows = [
+                probe_mcp_server(mcps[k], root, DEFAULT_MCP_TIMEOUT_SECS) if probe else public_mcp_view(mcps[k])
+                for k in sorted(mcps)
+            ]
+            healthy = (
+                not warnings
+                and all(
+                    (r.get("status") in ("ok", "configured_http") if probe else r.get("installed", False))
+                    for r in mcp_rows
+                )
+            )
+            print(json.dumps({
+                "healthy": healthy,
+                "skill_count": len(skills),
+                "skills": [s["name"] for s in skills],
+                "skill_warnings": warnings,
+                "mcp_count": len(mcp_rows),
+                "mcps": mcp_rows,
+            }, indent=2, ensure_ascii=False))
+            return 0 if healthy else 1
+        else:
+            sys.stderr.write(f"unknown capabilities command: {cmd}\n{usage()}")
+            return 1
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"capabilities: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

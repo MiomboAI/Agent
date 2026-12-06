@@ -19,13 +19,15 @@
 
 ## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
 
-- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve`), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as parallel `tmux` workers (with optional per-worker `--model` overrides).
+- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve --thinking low`, lean headless flags), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). Every plugin accepts **any CLI-compatible model** via `AGENT_MODEL`, `<ENGINE>_MODEL`, or `plugin.json` (zero allowlists). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as detached parallel workers.
 - **Comms (`plugins/comms/`):**
   - `cli` — interactive local terminal chat (`agent plugin cli`).
+  - `sim` — inspectable Slack-equivalent local simulator (`agent plugin sim`) reusing `slack_lib` routing, dedup, one-hop guard, rich rendering, and leases over `state/sim/` for offline & live hill-climbing.
   - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).
-- **Tools (`plugins/<name>/ctl`):**
+- **Tools (`plugins/<name>/ctl` — generic dispatch via `agent ctl <tool> ...`):**
   - `memory` — SQLite FTS5 + read-only SQL closed-loop search (`agent ctl memory ...`).
-  - `workers` — parallel multi-CLI `tmux` worker orchestrator (`agent ctl workers spawn|run|list|peek|read|kill`) reusing `plugins/engines/<name>/run` with env isolation and automatic `state/inbox/` wake-up signals on completion.
+  - `workers` — zero-`tmux` multi-day detached POSIX & interactive PTY worker orchestrator (`agent ctl workers spawn|run|list|peek|read|send|update|ask|answer|kill`) with live JSONL progress streaming, `running`/`blocked`/`idle`/`completed` state counts, heartbeats, and automatic `state/inbox/` wake-ups.
+  - `capabilities` — progressive-disclosure Skills & MCP registry, live JSON-RPC `verify`, and zero-idle-RAM stdio `mcp-call` (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`).
 
 See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Python, Node, Bash, or Rust.
 
