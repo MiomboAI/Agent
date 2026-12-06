@@ -114,7 +114,7 @@ impl CliKind {
     #[must_use]
     pub const fn default_model(self) -> &'static str {
         match self {
-            Self::Agy => "Gemini 4 Carbon (High)",
+            Self::Agy => "Gemini 4 Neon (High)",
             Self::Claude => "claude-sonnet-5-5",
             Self::Codex => "gpt-6.1-sol",
             Self::Pi => "zai/glm-5.3-flash",
