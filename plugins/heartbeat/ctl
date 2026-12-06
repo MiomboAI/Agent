@@ -35,7 +35,15 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from agent_plugin import agent_root, atomic_write_json, ensure_private_dir, load_env, now_ms, push_signal
+from agent_plugin import (
+    agent_root,
+    atomic_write_json,
+    ensure_private_dir,
+    is_pid_alive,
+    load_env,
+    now_ms,
+    push_signal,
+)
 
 DEFAULT_TICK_SECS = 30
 DEFAULT_CHECKLIST_SECS = 1800
@@ -162,18 +170,6 @@ def resolve_default_addr(root: Path) -> str | None:
     return best[1] if best else None
 
 
-def _pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def _env_int(key: str, default: int) -> int:
     raw = os.environ.get(key, "").strip()
     try:
@@ -241,7 +237,7 @@ def evaluate_once(
             status = str(meta.get("status") or "")
             if status in ("completed", "failed", "killed"):
                 continue
-            if not _pid_alive(meta.get("pid")):
+            if not is_pid_alive(meta.get("pid")):
                 continue
 
             seen_names.add(name)

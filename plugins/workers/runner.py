@@ -1,0 +1,333 @@
+"""Headless CLI / shell and interactive PTY execution runners for `plugins/workers/ctl`."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import subprocess
+import termios
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from agent_plugin import atomic_write_json, ensure_private_dir, now_ms, push_signal
+
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+MAX_CAPTURED_BYTES = 4 * 1024 * 1024
+
+
+def strip_ansi(text: str) -> str:
+    text = ANSI_ESC_RE.sub("", ANSI_CSI_RE.sub("", ANSI_OSC_RE.sub("", text))).replace("\r\n", "\n")
+    return "\n".join(
+        ([p for p in line.split("\r") if p][-1] if any(line.split("\r")) else "") if "\r" in line else line
+        for line in text.split("\n")
+    )
+
+
+def parse_engine_stdout(raw: str, fallback_session: str | None) -> dict[str, Any]:
+    trimmed = raw.strip()
+    for line in reversed(trimmed.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            val = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(val, dict) and isinstance(val.get("response"), str):
+            return {
+                "response": val["response"],
+                "session_id": val.get("session_id") or fallback_session,
+                "served_model": val.get("served_model"),
+            }
+    return {"response": trimmed, "session_id": fallback_session, "served_model": None}
+
+
+def _append_capped(buf: bytearray, chunk: bytes) -> None:
+    buf.extend(chunk)
+    if len(buf) > MAX_CAPTURED_BYTES:
+        del buf[: len(buf) - MAX_CAPTURED_BYTES]
+
+
+def execute_engine(
+    entrypoint: Path | None,
+    prompt: str,
+    cwd: str,
+    env: dict[str, str],
+    timeout_secs: int | None,
+    log_path: Path | None = None,
+    on_activity: Callable[[str], None] | None = None,
+) -> tuple[int, dict[str, Any], str]:
+    """Run a headless engine plugin (or non-interactive `shell`), streaming progress live."""
+    is_shell = entrypoint is None
+    proc = subprocess.Popen(
+        ["sh", "-c", prompt] if is_shell else [str(entrypoint)],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL if is_shell else subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    killed_by_signal = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal killed_by_signal
+        killed_by_signal = True
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    prev_sighup = signal.signal(signal.SIGHUP, _on_term)
+
+    stdout_buf, stderr_buf = bytearray(), bytearray()
+    log_lock = threading.Lock()
+    log_file = None
+    if log_path is not None:
+        ensure_private_dir(log_path.parent)
+        log_file = os.fdopen(os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab")
+
+    def _record_live(chunk: bytes) -> None:
+        if log_file is not None:
+            with log_lock:
+                log_file.write(chunk)
+                log_file.flush()
+        if on_activity is not None:
+            for line in strip_ansi(chunk.decode("utf-8", errors="replace")).splitlines():
+                if line.strip():
+                    on_activity(line.strip())
+
+    def _pump(stream: Any, buf: bytearray, stream_live: bool) -> None:
+        while chunk := stream.read(4096):
+            _append_capped(buf, chunk)
+            if stream_live:
+                _record_live(chunk)
+
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_buf, is_shell), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_buf, True), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(prompt.encode("utf-8"))
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                proc.stdin.close()
+        try:
+            rc = proc.wait(timeout=timeout_secs if (timeout_secs and timeout_secs > 0) else None)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            rc = 124
+            _append_capped(stderr_buf, f"\nworker timed out after {timeout_secs}s\n".encode("utf-8"))
+    finally:
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        for fh in (proc.stdout, proc.stderr, log_file):
+            if fh is not None:
+                fh.close()
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGHUP, prev_sighup)
+
+    if killed_by_signal and rc == 0:
+        rc = 143
+    stdout_text = stdout_buf.decode("utf-8", errors="replace")
+    stderr_text = stderr_buf.decode("utf-8", errors="replace").strip()
+    parsed = (
+        {"response": strip_ansi(stdout_text).strip(), "session_id": None, "served_model": "sh"}
+        if is_shell
+        else parse_engine_stdout(stdout_text, env.get("AGENT_SESSION_ID"))
+    )
+    return rc, parsed, stderr_text
+
+
+def execute_pty(
+    command: str,
+    cwd: str,
+    env: dict[str, str],
+    wdir: Path,
+    meta_path: Path,
+    log_path: Path,
+    timeout_secs: int | None,
+    idle_alert_secs: int | None,
+    notify_addr: str | None,
+    root: Path,
+    name: str,
+    on_activity: Callable[[str], None],
+) -> tuple[int, dict[str, Any], str]:
+    """Run an interactive command inside a controlling PTY with atomic stdin queue & idle detection."""
+    in_dir = wdir / "in"
+    ensure_private_dir(in_dir)
+    pty_env = {**env, "TERM": env.get("TERM") or "xterm-256color"}
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    except OSError:
+        pass
+
+    def _setup_ctty() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        ["sh", "-c", command],
+        cwd=cwd,
+        env=pty_env,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        preexec_fn=_setup_ctty,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    killed_by_signal = False
+
+    def _on_term(_signum: int, _frame: Any) -> None:
+        nonlocal killed_by_signal
+        killed_by_signal = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    prev_sighup = signal.signal(signal.SIGHUP, _on_term)
+
+    out_buf = bytearray()
+    log_file = os.fdopen(os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab")
+    t_start = last_io_mono = time.monotonic()
+    idle_alerted = timed_out = False
+
+    def _set_blocked(is_blocked: bool) -> None:
+        try:
+            cur = json.loads(meta_path.read_text(encoding="utf-8"))
+            if cur.get("status") not in ("running", "blocked"):
+                return
+            cur["status"] = "blocked" if is_blocked else "running"
+            cur["blocked_reason"] = "idle_pty" if is_blocked else None
+            if is_blocked:
+                non_empty = [
+                    l.strip() for l in strip_ansi(out_buf.decode("utf-8", errors="replace")).splitlines() if l.strip()
+                ]
+                if non_empty:
+                    cur["last_activity"] = non_empty[-1][:220]
+            atomic_write_json(meta_path, cur)
+        except Exception:
+            pass
+
+    try:
+        while True:
+            for inp in sorted(p for p in in_dir.iterdir() if p.suffix == ".json" and not p.name.startswith(".")):
+                try:
+                    data = str(json.loads(inp.read_text(encoding="utf-8")).get("data") or "").encode("utf-8")
+                    if data:
+                        os.write(master_fd, data)
+                        last_io_mono = time.monotonic()
+                        if idle_alerted:
+                            idle_alerted = False
+                            _set_blocked(False)
+                except OSError:
+                    pass
+                finally:
+                    inp.unlink(missing_ok=True)
+
+            ready, _, _ = select.select([master_fd], [], [], 0.05)
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        chunk = b""
+                    else:
+                        raise
+                if not chunk:
+                    break
+                _append_capped(out_buf, chunk)
+                log_file.write(chunk)
+                log_file.flush()
+                last_io_mono = time.monotonic()
+                if idle_alerted:
+                    idle_alerted = False
+                    _set_blocked(False)
+                for line in strip_ansi(chunk.decode("utf-8", errors="replace")).splitlines():
+                    if line.strip():
+                        on_activity(line.strip())
+
+            if proc.poll() is not None and not ready:
+                while select.select([master_fd], [], [], 0.02)[0]:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    _append_capped(out_buf, chunk)
+                    log_file.write(chunk)
+                    log_file.flush()
+                break
+
+            now_mono = time.monotonic()
+            if timeout_secs and timeout_secs > 0 and (now_mono - t_start) >= timeout_secs:
+                timed_out = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                break
+
+            if idle_alert_secs and idle_alert_secs > 0 and not idle_alerted and (now_mono - last_io_mono) >= idle_alert_secs:
+                idle_alerted = True
+                _set_blocked(True)
+                if notify_addr:
+                    tail = "\n".join(strip_ansi(out_buf.decode("utf-8", errors="replace")).splitlines()[-25:]).strip()
+                    try:
+                        push_signal(
+                            root,
+                            notify_addr,
+                            f"wblk-{name}-{now_ms()}",
+                            f"worker:{name}",
+                            (
+                                f"Worker `{name}` (pty) has been idle for {idle_alert_secs}s and may be blocked waiting for input.\n"
+                                f"Send input: `agent ctl workers send {name} \"<text>\"` (or `--key ctrl-c`)\n"
+                                f"Read more: `agent ctl workers peek {name}`\n\n"
+                                f"```\n{(tail or '(no output yet)')[-1200:]}\n```"
+                            ),
+                        )
+                    except Exception:
+                        pass
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        log_file.close()
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGHUP, prev_sighup)
+
+    rc = 124 if timed_out else proc.wait(timeout=5)
+    if not timed_out and killed_by_signal and rc == 0:
+        rc = 143
+    clean_text = strip_ansi(out_buf.decode("utf-8", errors="replace")).strip()
+    err = f"pty timed out after {timeout_secs}s" if timed_out else (clean_text[-500:] if rc != 0 else "")
+    return rc, {"response": clean_text, "session_id": None, "served_model": "pty"}, err

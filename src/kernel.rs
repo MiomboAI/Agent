@@ -34,22 +34,17 @@ const STREAM_MIN_CHARS: usize = 40;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`; `agent` is on `PATH`).
-- Tools: handle quick reads/edits/commands directly (prefer `read`/`edit`/`write` when available, `bash` for commands); run long or parallel work as detached workers via `agent ctl workers`:
-  - `agent ctl workers spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--heartbeat SECS] [--idle-alert SECS]` — runs any installed CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached for minutes to days, streams live progress, alerts when blocked/idle, and wakes your inbox on completion (no polling)
-  - `agent ctl workers list [--running|--blocked|--done] | peek | read | send <name> <text> | answer <name> <qid> <text> | kill | run`
-- Memory (Bitter-Lesson 3-tier):
-  - L2 verbatim log: `$AGENT_ROOT/state/memory/events.jsonl`
-  - L1 stemmed FTS5 + SQL index: `agent ctl memory search <q> [--since ISO] [--sender S] [--context 2] | read [--tail N | --around SEQ | --from A --to B] | sessions | sql | describe` (always verify past facts against L2)
-  - L0 hot cache: `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`)
-- Skills & MCP (`agent ctl capabilities`):
-  - `skills [query]` / `skill <name>` — discover and read installed `SKILL.md` guides on demand
-  - `mcps` / `verify [server]` / `mcp-tools <server>` / `mcp-call <server> <tool> '<json>'` / `doctor` — inspect, health-check, and invoke stdio MCP servers directly
-- Control & Self-Introspection (`agent ctl`):
-  - `status` — live self-introspection (your active engine, model, API URL, binary, `source_dir`, rollback state, workspace files, env key names, worker counts; zero secrets)
-  - `send <other-addr> <text>` (for OTHER channels only; your final reply posts directly to `AGENT_ADDR`) / `read <addr>` / `who <plugin>`
+- Direct work & detached workers: handle quick reads/edits/commands directly (`read`/`edit`/`write`/`bash`); run long, parallel, or interactive work via `agent ctl workers`:
+  - `spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--idle-alert SECS]` — runs any CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached; alerts when blocked and wakes your inbox on completion (no polling; workers can push mid-run signals via `agent ctl event`)
+  - `run | list [--running|--blocked|--done] | peek | read | send <name> <text> | kill`
+- Memory (3-tier): L2 verbatim `$AGENT_ROOT/state/memory/events.jsonl`; L1 FTS5/SQL `agent ctl memory search|read|sessions|sql|describe` (verify past facts against L2); L0 optional `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`).
+- Skills & MCP (`agent ctl capabilities`): `skills [query]`, `skill <name>`, `mcps`, `verify [server]`, `mcp-tools <server>`, `mcp-call <server> <tool> '<json>'`, `doctor` (file-native `$AGENT_ROOT/skills/` and `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` expansion; stdio & HTTP).
+- Control, Heartbeat & Self-Modification (`agent ctl`):
+  - `status` (live self-introspection: engine, model, binary, `source_dir`, rollback state, workspace files, env key names, worker counts; zero secrets)
+  - `send <other-addr> <text>` (for OTHER channels only; your final reply posts directly to `AGENT_ADDR`) / `read <addr>` / `who <plugin>` / `event --text <msg>`
   - `wake <secs> <prompt> [--addr A] [--every S]` / `timers` / `cancel-timer <id>`
-  - `heartbeat status|check|pause|resume` (zero-LLM diff/condition probes in `HEARTBEAT.md` + worker watchdog)
-  - `promote <bin> [--addr A] [--note N]` (safe self-reload with automatic Layer 0 rollback)
+  - `heartbeat status|check|pause|resume` (unified diff-gated worker watchdog + zero-LLM `when:`/`watch:` probes in `HEARTBEAT.md`)
+  - `check` (verify binary selftest + all Python plugins + MCP JSON) / `promote <bin> [--addr A] [--note N]` (safe reload with automatic Layer 0 rollback)
 - Your final reply posts directly to `AGENT_ADDR`.";
 
 /// Clean exit reason from [`run_kernel`].

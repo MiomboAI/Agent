@@ -82,14 +82,13 @@ Invoked by `agent ctl memory <subcommand>` (fast read-only check skips SQLite wr
 
 `AGENT_ENGINE` only fixes the front-end coordinator brain. `agent ctl workers` runs any mix of coding CLIs (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), non-interactive `shell` commands, or interactive `pty` sessions detached in per-agent isolated POSIX process groups under `$AGENT_ROOT/state/workers/` (zero `tmux` dependency, works on Linux & macOS, unlimited runtime by default):
 
-- `spawn <engine|shell|pty> <prompt-or-cmd...> [--name X] [--cwd DIR] [--model M] [--effort E] [--session ID] [--resume WORKER] [--addr A] [--heartbeat SECS] [--idle-alert SECS] [--timeout SECS] [--no-notify]`
+- `spawn <engine|shell|pty> <prompt-or-cmd...> [--name X] [--cwd DIR] [--model M] [--effort E] [--session ID] [--resume WORKER] [--addr A] [--idle-alert SECS] [--timeout SECS] [--no-notify]`
 - `run <engine|shell> <prompt-or-cmd...> [--cwd DIR] [--model M] [--effort E] [--session ID]` — synchronous one-shot sub-call
 - `list [--running | --blocked | --done]` — fast O(N) summary `counts` (`running`, `blocked`, `idle`, `completed`, `failed`, `killed`) + per-worker state, `elapsed_secs`, `idle_secs`, and `last_activity`
-- `peek <name> [--lines N] [--raw]` — live ANSI-cleaned screen / streamed JSONL progress tail
+- `peek <name> [--lines N] [--raw]` — live ANSI-cleaned O(1) tail-seek screen / progress log
 - `read <name>` — full `meta.json` + verbatim `result.json`
 - `send <name> [text...] [--no-enter] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]` — send input/keystrokes directly into a blocked interactive `pty` worker
-- `update <msg...>` / `ask <question...>` / `answer <name> <qid> <text...>` — two-way worker ↔ coordinator milestone updates and blocking Q&A
-- `kill <name>` — stop a worker's process group cleanly without spurious inbox alerts
+- `kill <name>` — stop a worker's process group cleanly without spurious inbox alerts (workers push mid-run signals via `agent ctl event`, and unified stall monitoring lives in `agent ctl heartbeat`)
 
 ### Skills & MCP Capabilities Plugin (`plugins/capabilities/ctl`)
 

@@ -569,7 +569,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    def test_four_parallel_cli_posix_workers_notify_kernel_resume_ask_heartbeat_and_kill(self) -> None:
+    def test_four_parallel_cli_posix_workers_notify_kernel_resume_pty_and_kill(self) -> None:
         self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
         root = Path(tempfile.mkdtemp(prefix="agent-v3-wrk-posix-"))
         kernel_proc: subprocess.Popen[str] | None = None
@@ -712,39 +712,19 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             claude_runs = [json.loads(line) for line in (timing_dir / "claude.json").read_text(encoding="utf-8").splitlines()]
             self.assertIn("--resume sid-claude-1", " ".join(claude_runs[-1]["argv"]))
 
-            # Verify `workers spawn shell` runs detached with live progress, update, and two-way ask/answer!
+            # Verify `workers spawn shell` runs detached with live progress and pushes mid-run signals via `agent ctl event`!
+            outbox_before_shell = len([p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith(".")])
             sh_res = json.loads(subprocess.check_output(
                 [
                     str(AGENT_BIN), "ctl", "workers", "spawn", "shell", "--name", "job-shell",
-                    "--heartbeat", "1",
-                    f'"{AGENT_BIN}" ctl workers update "phase 1 done"; '
-                    f'ANS=$("{AGENT_BIN}" ctl workers ask "which env?" --timeout 10); '
-                    'echo "SHELL_GOT:$ANS"',
+                    f'echo "phase 1 starting"; '
+                    f'"{AGENT_BIN}" ctl event --sender "worker:$AGENT_WORKER_NAME" --text "MILESTONE_SIGNAL"; '
+                    'echo "SHELL_DONE_OK"',
                 ],
                 env=env,
                 text=True,
             ))
             spawned_names.append(sh_res["name"])
-            # Wait until worker enters waiting_answer state and exposes pending_question
-            deadline = time.time() + 5.0
-            qid = None
-            while time.time() < deadline:
-                pk = json.loads(subprocess.check_output(
-                    [str(AGENT_BIN), "ctl", "workers", "peek", "job-shell"], env=env, text=True
-                ))
-                pq = pk.get("pending_question")
-                if pk.get("state") == "blocked" and pk.get("blocked_reason") == "waiting_answer" and pq:
-                    qid = pq["qid"]
-                    break
-                time.sleep(0.05)
-            self.assertIsNotNone(qid, "expected job-shell to pause on workers ask")
-
-            # Coordinator answers the worker's question -> worker immediately resumes and completes!
-            ans_out = json.loads(subprocess.check_output(
-                [str(AGENT_BIN), "ctl", "workers", "answer", "job-shell", str(qid), "prod-eu"],
-                env=env, text=True,
-            ))
-            self.assertTrue(ans_out["answered"])
             deadline = time.time() + 5.0
             while time.time() < deadline:
                 r_sh = json.loads(subprocess.check_output(
@@ -754,11 +734,23 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(r_sh["meta"]["status"], "completed")
-            self.assertIn("SHELL_GOT:prod-eu", r_sh["result"]["response"])
+            self.assertIn("SHELL_DONE_OK", r_sh["result"]["response"])
             pk_done = json.loads(subprocess.check_output(
                 [str(AGENT_BIN), "ctl", "workers", "peek", "job-shell"], env=env, text=True
             ))
-            self.assertIn("[update] phase 1 done", pk_done["output"])
+            self.assertIn("phase 1 starting", pk_done["output"])
+            # Kernel received both the worker's mid-run `agent ctl event` signal AND completion signal!
+            deadline = time.time() + 5.0
+            got_milestone = False
+            while time.time() < deadline:
+                files = sorted(p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+                if len(files) >= outbox_before_shell + 2:
+                    texts = [json.loads(p.read_text(encoding="utf-8")).get("text", "") for p in files]
+                    if any("MILESTONE_SIGNAL" in t for t in texts):
+                        got_milestone = True
+                        break
+                time.sleep(0.05)
+            self.assertTrue(got_milestone, "expected kernel to process mid-run signal from `agent ctl event`")
 
             # Verify interactive `pty` worker: blocks on prompt -> idle-alert marks blocked -> `send` unblocks!
             pty_res = json.loads(subprocess.check_output(

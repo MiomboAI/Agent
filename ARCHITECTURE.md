@@ -32,12 +32,12 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 | Module | Role |
 | --- | --- |
 | `src/error.rs` | Single typed crate `Error` (`Display + std::error::Error + Send + Sync + 'static`). |
-| `src/store.rs` | `Address`, `Event`, `Outbound`, `Layout`, atomic `0600`/`0700` I/O, atomic symlink swap, `.env` loader, `InboxSpool`, `OutboxSpool`, `ThreadStore`, lock-free `TimerStore`, L2 `EventLog`, and plugin discovery. |
+| `src/store/` | Modular file-spool & persistence layer (`mod.rs`: `Address`, `Event`, `Outbound`, `Layout`; `fs.rs`: atomic `0600`/`0700` I/O, atomic symlink swap, `.env` loader; `plugins.rs`: plugin discovery; `spools.rs`: `InboxSpool`, `OutboxSpool`, `ThreadStore`, lock-free `TimerStore`, L2 `EventLog`). |
 | `src/engine.rs` | Universal `PluginEngine` (stdin prompt → stdout JSON or plain text, capped pipes, timeout), `MockEngine`, and `resolve_engine` dispatch. |
 | `src/api_engine/` | Modular native in-process Rust direct-API engine (`mod.rs`: config, keep-alive TLS warmup, turn loops, 3-breakpoint Anthropic prompt caching, async `SessionSaver`; `wire.rs`: OpenAI & Anthropic SSE/JSON streaming parsers + mid-stream tool-ready hooks; `tools.rs`: in-process `read`/`edit`/`write`, speculative parallel process-group `bash`, zero-fork in-process `agent ctl` fast-path, timeout & 16 KB output spilling). |
 | `src/kernel.rs` | Adaptive-poll inbox & timer loop (`2ms` active → `20ms` idle), per-address FIFO workers, throttled progressive streaming (`stream_id` / `partial`), L0 `memory.md` + identity/system bootstrap, empty-reply single retry, L2 verbatim logging, outbox delivery, `run/reload` graceful drain (`EXIT_RELOAD = 75`). |
 | `src/boot.rs` | Layer 0 watchdog: `bin/current` ↔ `bin/previous`, `run/ready` PID check, automatic rollback + stderr report into `state/inbox/`. |
-| `src/ctl.rs` | Direct spool control (`status`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and zero-wrapper Unix `exec` passthrough to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, `capabilities`, etc.). |
+| `src/ctl.rs` | Direct spool control (`status`, `check`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and zero-wrapper Unix `exec` passthrough to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, `capabilities`, `heartbeat`, etc.). |
 | `src/main.rs` | Multicall CLI: `boot`, `kernel`, `plugin`, `plugins`, `ctl`, `selftest`. |
 
 ## On-Disk Layout
@@ -72,6 +72,6 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
     │   ├── events.jsonl       # L2 lossless immutable verbatim event log ($0 ingest, O(1) tail seek)
     │   └── index.sqlite       # L1 deterministic rebuildable SQLite FTS5 index (WAL, streaming sync)
     ├── workers/
-    │   └── <name>/            # Zero-tmux POSIX & PTY worker state (meta.json, output.log, result.json, in/, questions/, answers/)
+    │   └── <name>/            # Zero-tmux POSIX & PTY worker state (meta.json, output.log, result.json, in/)
     └── last-promote.json      # Rollback notification target
 ```
