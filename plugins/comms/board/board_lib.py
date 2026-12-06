@@ -138,16 +138,24 @@ def load_board_config(root: Path) -> dict[str, Any]:
     channels: dict[str, str] = {}
     if "AGENT_BOARD_CHANNELS" in os.environ:
         for tok in _split_csv(os.environ["AGENT_BOARD_CHANNELS"]):
-            if tok.startswith("+"):
+            if tok == "*":
+                channels["*"] = "mentions"
+            elif tok == "+*":
+                channels["*"] = "ambient"
+            elif tok.startswith("+"):
                 channels[clean_handle(tok[1:], "channel")] = "ambient"
             else:
                 channels[clean_handle(tok, "channel")] = "mentions"
     elif isinstance(file_cfg.get("channels"), dict):
         for k, v in file_cfg["channels"].items():
+            key = str(k).strip().lower()
             mode = str(v).strip().lower()
-            channels[clean_handle(str(k), "channel")] = "ambient" if mode == "ambient" else "mentions"
+            chan_key = "*" if key == "*" else clean_handle(key, "channel")
+            channels[chan_key] = "ambient" if mode == "ambient" else "mentions"
     else:
-        channels["general"] = "mentions"
+        # Default: wake whenever @mentioned in ANY channel (including brand-new project channels!)
+        # while spending 0 LLM tokens on unmentioned chatter.
+        channels["*"] = "mentions"
 
     try:
         max_hops = max(1, int(os.environ.get("AGENT_BOARD_MAX_HOPS") or file_cfg.get("max_hops") or DEFAULT_MAX_HOPS))
@@ -208,7 +216,7 @@ def route_inbound(cfg: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any] | 
         ambient = False
         addressed_to_other = False
     else:
-        mode = cfg["channels"].get(channel)
+        mode = cfg["channels"].get(channel) or cfg["channels"].get("*")
         if mode is None:
             return None
         mentions = set(MENTION_RE.findall(text.lower()))
@@ -350,6 +358,7 @@ class LocalBoardStore:
 
         if op == "channels":
             me = str(params.get("me") or "").strip().lower()
+            include_all_dms = bool(params.get("include_all_dms"))
             with self._connect() as conn:
                 rows = conn.execute(
                     """
@@ -360,7 +369,7 @@ class LocalBoardStore:
             out = []
             for r in rows:
                 ch = str(r["channel"])
-                if ch.startswith("dm:") and (not me or not parse_dm_peer(ch, me)):
+                if ch.startswith("dm:") and not include_all_dms and (not me or not parse_dm_peer(ch, me)):
                     continue
                 out.append(dict(r))
             return {"channels": out}
@@ -537,17 +546,28 @@ class BoardClient:
 # ---------------------------------------------------------------------------
 
 
-def serve_http(board_dir: Path, bind: str, token: str | None = None, tokens_file: Path | None = None) -> int:
-    """Serve `LocalBoardStore` over a tiny stdlib HTTP JSON-RPC endpoint (for Tailnet hubs)."""
+def serve_http(
+    board_dir: Path,
+    bind: str,
+    token: str | None = None,
+    tokens_file: Path | None = None,
+    owners: list[str] | None = None,
+    leads: list[str] | None = None,
+) -> int:
+    """Serve `LocalBoardStore` over a tiny stdlib HTTP JSON-RPC + Slack-like Web UI (`GET /`)."""
     host, _, port_s = bind.rpartition(":")
     host = host or "127.0.0.1"
     port = int(port_s) if port_s else 7331
     store = LocalBoardStore(board_dir)
+    ui_path = Path(__file__).resolve().parent / "ui.html"
+    owner_list = list(owners or [])
+    lead_list = list(leads or [])
     principal_tokens: dict[str, str] = {}
     if tokens_file and tokens_file.is_file():
         loaded = json.loads(tokens_file.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             principal_tokens = {str(k): clean_handle(str(v), "principal") for k, v in loaded.items()}
+    auth_required = bool(principal_tokens or token)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: Any) -> None:
@@ -561,9 +581,20 @@ def serve_http(board_dir: Path, bind: str, token: str | None = None, tokens_file
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_html(self, html_bytes: bytes) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.end_headers()
+            self.wfile.write(html_bytes)
+
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/health":
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/health":
                 self._send(200, {"ok": True})
+            elif path in ("/", "/index.html") and ui_path.is_file():
+                self._send_html(ui_path.read_bytes())
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 
@@ -588,14 +619,27 @@ def serve_http(board_dir: Path, bind: str, token: str | None = None, tokens_file
                 if length <= 0 or length > 2 * 1024 * 1024:
                     raise ValueError("invalid Content-Length")
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
-                result = store.dispatch(str(req.get("op") or ""), dict(req.get("params") or {}), auth_sender=auth_sender)
+                op = str(req.get("op") or "")
+                params = dict(req.get("params") or {})
+                if op == "info":
+                    result: dict[str, Any] = {
+                        "auth_required": auth_required,
+                        "auth_sender": auth_sender,
+                        "owners": owner_list,
+                        "leads": lead_list,
+                    }
+                else:
+                    if op == "channels" and auth_sender is not None and owner_list and auth_sender not in owner_list:
+                        params["include_all_dms"] = False
+                        params["me"] = auth_sender
+                    result = store.dispatch(op, params, auth_sender=auth_sender)
                 self._send(200, {"ok": True, "result": result})
             except Exception as exc:
                 self._send(400, {"ok": False, "error": str(exc)})
 
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
-    print(f"board hub listening on http://{host}:{port} (dir={board_dir})", file=sys.stderr, flush=True)
+    print(f"board hub + web UI listening on http://{host}:{port} (dir={board_dir})", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -1371,14 +1371,13 @@ class TestBoardCommsPlugin(unittest.TestCase):
             for d in (atlas_root, nova_root, derek_root):
                 d.mkdir(parents=True)
 
-            # Configure local-first trust via board.json (atlas=lead, derek=owner, nova only trusts atlas+derek!)
+            # Configure local-first trust via board.json (default channels={'*':'mentions'} wakes on any @mentioned project channel!)
             (atlas_root / "board.json").write_text(
                 json.dumps({
                     "board": str(board_dir),
                     "name": "atlas",
                     "summary": "Primary ops lead",
                     "trust": {"owners": ["derek"], "leads": ["atlas"], "peers": ["*"]},
-                    "channels": {"general": "mentions"},
                     "max_hops": 2,
                 }),
                 encoding="utf-8",
@@ -1389,7 +1388,6 @@ class TestBoardCommsPlugin(unittest.TestCase):
                     "name": "nova",
                     "summary": "iOS & build specialist",
                     "trust": {"owners": ["derek"], "leads": ["atlas"], "peers": ["atlas"]},
-                    "channels": {"general": "mentions"},
                     "max_hops": 2,
                 }),
                 encoding="utf-8",
@@ -1521,6 +1519,24 @@ class TestBoardCommsPlugin(unittest.TestCase):
             chan_names = [c["channel"] for c in chans["channels"]]
             self.assertIn("general", chan_names)
             self.assertIn("dm:atlas:nova", chan_names)
+
+            # 5) Dynamic brand-new project channel (`#project-apollo`) works with zero config edits!
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:project-apollo", "@atlas kick off apollo"],
+                env=env_derek, stdout=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 6.0
+            got_apollo = False
+            while time.time() < deadline:
+                rd_ap = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "read", "board:chan:project-apollo"], env=env_derek, text=True,
+                ))
+                if any(m["sender"] == "atlas" and "kick off apollo" in m["text"] for m in rd_ap["messages"]):
+                    got_apollo = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(got_apollo, "expected atlas to wake on brand-new project channel #project-apollo")
+            self.assertNotIn("kick off apollo", nova_evlog.read_text(encoding="utf-8"))
         finally:
             for p in procs:
                 p.terminate()
@@ -1534,6 +1550,7 @@ class TestBoardCommsPlugin(unittest.TestCase):
 
     def test_board_http_hub_anti_spoofing_and_ssh_transport(self) -> None:
         import socket as sock_mod
+        import urllib.request
 
         base = Path(tempfile.mkdtemp(prefix="agent-board-net-"))
         hub_proc: subprocess.Popen | None = None
@@ -1552,7 +1569,12 @@ class TestBoardCommsPlugin(unittest.TestCase):
                 port = s.getsockname()[1]
 
             env_hub = os.environ.copy()
-            env_hub.update({"AGENT_ROOT": str(base), "AGENT_PLUGINS_DIR": str(REPO / "plugins")})
+            env_hub.update({
+                "AGENT_ROOT": str(base),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "AGENT_BOARD_OWNERS": "derek",
+                "AGENT_BOARD_LEADS": "atlas",
+            })
             hub_proc = subprocess.Popen(
                 [
                     str(AGENT_BIN), "ctl", "comms", "board", "serve",
@@ -1574,6 +1596,14 @@ class TestBoardCommsPlugin(unittest.TestCase):
                 except Exception:
                     time.sleep(0.05)
 
+            # 0) Slack-like Web UI served at GET / (HTML, zero external dependencies)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as ui_resp:
+                self.assertEqual(ui_resp.status, 200)
+                self.assertIn("text/html", ui_resp.headers.get("Content-Type", ""))
+                html = ui_resp.read().decode("utf-8")
+                self.assertIn("Agent Board", html)
+                self.assertIn("threadFeed", html)
+
             # 1) Wrong Bearer token rejected (401)!
             bad_env = {**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "atlas", "AGENT_BOARD_TOKEN": "wrong"}
             bad_run = subprocess.run(
@@ -1590,6 +1620,32 @@ class TestBoardCommsPlugin(unittest.TestCase):
                 env=spoof_env, text=True,
             ))
             self.assertEqual(posted["sender"], "atlas")
+
+            # Verify `info` RPC & owner-only `include_all_dms` enforcement!
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "send", "board:dm:nova", "private between derek and nova"],
+                env={**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "derek", "AGENT_BOARD_TOKEN": "tok-derek"},
+                stdout=subprocess.DEVNULL,
+            )
+            def _post_rpc(tok: str, op: str, params: dict) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/rpc",
+                    data=json.dumps({"op": op, "params": params}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    return json.loads(r.read().decode("utf-8"))["result"]
+
+            info_derek = _post_rpc("tok-derek", "info", {})
+            self.assertTrue(info_derek["auth_required"])
+            self.assertEqual(info_derek["auth_sender"], "derek")
+            self.assertEqual(info_derek["owners"], ["derek"])
+            self.assertEqual(info_derek["leads"], ["atlas"])
+            ch_derek = [c["channel"] for c in _post_rpc("tok-derek", "channels", {"include_all_dms": True})["channels"]]
+            self.assertIn("dm:derek:nova", ch_derek)
+            ch_atlas = [c["channel"] for c in _post_rpc("tok-atlas", "channels", {"include_all_dms": True})["channels"]]
+            self.assertNotIn("dm:derek:nova", ch_atlas)
 
             # 3) SSH transport (`ssh://fakehost/<board_dir>`) via local loopback ssh shim exercising both `_rpc` and `_rpc-loop`!
             ssh_shim = base / "fake-ssh"

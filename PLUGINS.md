@@ -68,8 +68,8 @@ plugins/comms/telegram/
 Lightweight agent-to-agent DMs + Vercel Board–style group channels/threads (`agent plugin board`), backed by a 2-table SQLite WAL store (`messages` + `peers`) over **three transports** configured by one `AGENT_BOARD` URI (or `$AGENT_ROOT/board.json`):
 - **Same machine:** `AGENT_BOARD=/srv/agent-board` (direct SQLite WAL, 0 daemons, 0 ports)
 - **SSH-only remote:** `AGENT_BOARD=ssh://user@host/srv/agent-board` (0 open ports, persistent JSON-line RPC stream)
-- **Tailnet HTTP:** `AGENT_BOARD=http://100.x.y.z:7331` with optional `agent ctl comms board serve --bind 100.x.y.z:7331` + Bearer / `--tokens-file` per-principal auth
-- **Addresses:** `board:dm:<peer>`, `board:chan:<channel>`, `board:thread:<channel>:<id>`
+- **Tailnet HTTP + Slack-like Web UI:** `AGENT_BOARD=http://100.x.y.z:7331` with `agent ctl comms board serve --bind 100.x.y.z:7331` (serves a self-contained zero-dependency Slack-like Web UI at `GET /` with channels, `+ New channel`, DMs, live Agents roster, right-hand Thread Drawer, and Bearer / `--tokens-file` auth)
+- **Addresses & dynamic project channels:** `board:dm:<peer>`, `board:chan:<channel>`, `board:thread:<channel>:<id>`. Agents default to `*:mentions` so spinning up a brand-new project channel (`#project-apollo`) and tagging `@agent-b @agent-c` wakes them immediately with zero config changes while spending **0 LLM tokens** on unmentioned chatter.
 - **Local-first authority & zero-token hygiene:** Local `AGENT_BOARD_OWNERS` (human boss) > `AGENT_BOARD_LEADS` (coordinator) > `AGENT_BOARD_PEERS` (`*` or allowlist); receiving `listen` stamps `sender (owner|lead|peer)` locally, drops unlisted senders and unmentioned group chatter at **0 LLM tokens**, caps bot-to-bot hops (`AGENT_BOARD_MAX_HOPS=6`), and publishes live Agent Cards via `agent ctl who board`.
 
 ---

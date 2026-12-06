@@ -189,7 +189,14 @@ def cmd_serve(root: Path, cfg: dict[str, Any], args: list[str]) -> int:
             i += 2
         else:
             raise ValueError(f"unknown serve option: {args[i]}")
-    return serve_http(board_dir, bind, token=token, tokens_file=tokens_file)
+    return serve_http(
+        board_dir,
+        bind,
+        token=token,
+        tokens_file=tokens_file,
+        owners=cfg.get("owners"),
+        leads=cfg.get("leads"),
+    )
 
 
 def main() -> int:
