@@ -23,7 +23,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tools::{execute_one_tool, truncate_chars};
@@ -36,8 +36,137 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const DEFAULT_MAX_TOOL_STEPS: usize = 40;
 const DEFAULT_MAX_HISTORY_MSGS: usize = 80;
-const DEFAULT_HTTP_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_HTTP_TIMEOUT_MS: u64 = 60_000;
 const MAX_RETRY_AFTER_MS: u64 = 5_000;
+
+fn openai_tools_schema() -> &'static Value {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "description": "Read a UTF-8 file with line numbers (fast, in-process).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path (relative to AGENT_ROOT or absolute)" },
+                            "offset": { "type": "integer", "description": "1-based start line (default 1)" },
+                            "limit": { "type": "integer", "description": "Max lines to read (default 250)" }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "description": "Replace one unique exact substring in an existing file atomically.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path" },
+                            "old_text": { "type": "string", "description": "Exact existing text to replace (must be unique)" },
+                            "new_text": { "type": "string", "description": "Replacement text" }
+                        },
+                        "required": ["path", "old_text", "new_text"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write",
+                    "description": "Create or overwrite a file atomically (creates parent dirs).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path" },
+                            "content": { "type": "string", "description": "Full file contents" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Execute a POSIX sh -c command in AGENT_ROOT (also runs `agent ctl ...`). Returns stdout, stderr, and exit_code.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string", "description": "Shell command to execute" },
+                            "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }
+        ])
+    })
+}
+
+fn anthropic_tools_schema() -> &'static Value {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        json!([
+            {
+                "name": "read",
+                "description": "Read a UTF-8 file with line numbers (fast, in-process).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path (relative to AGENT_ROOT or absolute)" },
+                        "offset": { "type": "integer", "description": "1-based start line (default 1)" },
+                        "limit": { "type": "integer", "description": "Max lines to read (default 250)" }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "edit",
+                "description": "Replace one unique exact substring in an existing file atomically.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path" },
+                        "old_text": { "type": "string", "description": "Exact existing text to replace (must be unique)" },
+                        "new_text": { "type": "string", "description": "Replacement text" }
+                    },
+                    "required": ["path", "old_text", "new_text"]
+                }
+            },
+            {
+                "name": "write",
+                "description": "Create or overwrite a file atomically (creates parent dirs).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path" },
+                        "content": { "type": "string", "description": "Full file contents" }
+                    },
+                    "required": ["path", "content"]
+                }
+            },
+            {
+                "name": "bash",
+                "description": "Execute a POSIX sh -c command in AGENT_ROOT (also runs `agent ctl ...`). Returns stdout, stderr, and exit_code.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to execute" },
+                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
+                    },
+                    "required": ["command"]
+                },
+                "cache_control": { "type": "ephemeral" }
+            }
+        ])
+    })
+}
 
 /// Supported direct wire protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,21 +505,7 @@ impl ApiEngine {
         req: &TurnRequest<'_>,
     ) -> Result<(String, Option<String>)> {
         let url = self.cfg.endpoint_url();
-        let tools = json!([{
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": "Execute a POSIX sh -c command in AGENT_ROOT (use python3 or standard Unix tools like cat <<'EOF' for file edits; apply_patch is not installed). Returns stdout, stderr, and exit_code.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute via sh -c" },
-                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
-                    },
-                    "required": ["command"]
-                }
-            }
-        }]);
+        let tools = openai_tools_schema();
 
         let mut served_model: Option<String> = None;
         for _step in 0..self.cfg.max_tool_steps {
@@ -482,19 +597,7 @@ impl ApiEngine {
         req: &TurnRequest<'_>,
     ) -> Result<(String, Option<String>)> {
         let url = self.cfg.endpoint_url();
-        let tools = json!([{
-            "name": "bash",
-            "description": "Execute a POSIX sh -c command in AGENT_ROOT (use python3 or standard Unix tools like cat <<'EOF' for file edits; apply_patch is not installed). Returns stdout, stderr, and exit_code.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute via sh -c" },
-                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
-                },
-                "required": ["command"]
-            },
-            "cache_control": { "type": "ephemeral" }
-        }]);
+        let tools = anthropic_tools_schema();
 
         let mut served_model: Option<String> = None;
         for _step in 0..self.cfg.max_tool_steps {
@@ -845,5 +948,89 @@ mod tests {
         assert_eq!(oa.len(), 2);
         assert_eq!(oa[0]["role"], "user");
         assert_eq!(oa[0]["content"], "u2");
+    }
+
+    #[test]
+    fn native_file_tools_and_process_group_bash_timeout_work_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-v3-tools-test-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let layout = Layout::new(dir.clone());
+        let req = TurnRequest {
+            system: None,
+            prompt: "",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+        };
+        let call = |name: &str, input: Value| ToolCall {
+            id: "t".into(),
+            name: name.into(),
+            raw_arguments: input.to_string(),
+            input,
+            parse_error: None,
+        };
+
+        // write -> preserves executable mode on subsequent edit
+        let w = execute_one_tool(
+            &call(
+                "write",
+                json!({"path": "sub/run.sh", "content": "#!/bin/sh\necho OLD\n"}),
+            ),
+            &req,
+            &layout,
+        );
+        assert!(w.contains("wrote sub/run.sh"), "got {w}");
+        let script_path = dir.join("sub/run.sh");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let r = execute_one_tool(&call("read", json!({"path": "sub/run.sh"})), &req, &layout);
+        assert!(r.contains("   2: echo OLD"), "got {r}");
+
+        let e = execute_one_tool(
+            &call(
+                "edit",
+                json!({"path": "sub/run.sh", "old_text": "echo OLD", "new_text": "echo NEW"}),
+            ),
+            &req,
+            &layout,
+        );
+        assert!(e.contains("edited sub/run.sh"), "got {e}");
+        assert_eq!(
+            fs::metadata(&script_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(&script_path).expect("read"),
+            "#!/bin/sh\necho NEW\n"
+        );
+
+        // Process-group kill: `sleep 5` with timeout_secs=1 must finish in <1.8s (never wait 5s!)
+        let t0 = Instant::now();
+        let b = execute_one_tool(
+            &call("bash", json!({"command": "sleep 5", "timeout_secs": 1})),
+            &req,
+            &layout,
+        );
+        let dt = t0.elapsed();
+        assert!(b.contains("exit_code: 124"), "got {b}");
+        assert!(
+            dt < Duration::from_millis(1800),
+            "process-group timeout hung waiting for grandchild: {dt:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -34,7 +34,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 | `src/error.rs` | Single typed crate `Error` (`Display + std::error::Error + Send + Sync + 'static`). |
 | `src/store.rs` | `Address`, `Event`, `Outbound`, `Layout`, atomic `0600`/`0700` I/O, atomic symlink swap, `.env` loader, `InboxSpool`, `OutboxSpool`, `ThreadStore`, lock-free `TimerStore`, L2 `EventLog`, and plugin discovery. |
 | `src/engine.rs` | Universal `PluginEngine` (stdin prompt → stdout JSON or plain text, capped pipes, timeout), `MockEngine`, and `resolve_engine` dispatch. |
-| `src/api_engine/` | Modular native in-process Rust direct-API engine (`mod.rs`: config, keep-alive TLS warmup, turn loops, 3-breakpoint Anthropic prompt caching, async `SessionSaver`; `wire.rs`: OpenAI & Anthropic SSE/JSON streaming parsers + mid-stream tool-ready hooks; `tools.rs`: speculative parallel `bash`, zero-fork in-process `agent ctl` fast-path, timeout & 16 KB output spilling). |
+| `src/api_engine/` | Modular native in-process Rust direct-API engine (`mod.rs`: config, keep-alive TLS warmup, turn loops, 3-breakpoint Anthropic prompt caching, async `SessionSaver`; `wire.rs`: OpenAI & Anthropic SSE/JSON streaming parsers + mid-stream tool-ready hooks; `tools.rs`: in-process `read`/`edit`/`write`, speculative parallel process-group `bash`, zero-fork in-process `agent ctl` fast-path, timeout & 16 KB output spilling). |
 | `src/kernel.rs` | Adaptive-poll inbox & timer loop (`2ms` active → `20ms` idle), per-address FIFO workers, throttled progressive streaming (`stream_id` / `partial`), L0 `memory.md` + identity/system bootstrap, empty-reply single retry, L2 verbatim logging, outbox delivery, `run/reload` graceful drain (`EXIT_RELOAD = 75`). |
 | `src/boot.rs` | Layer 0 watchdog: `bin/current` ↔ `bin/previous`, `run/ready` PID check, automatic rollback + stderr report into `state/inbox/`. |
 | `src/ctl.rs` | Direct spool control (`status`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and zero-wrapper Unix `exec` passthrough to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, `capabilities`, etc.). |
@@ -48,6 +48,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 ├── identity.md                # Persona (read fresh per new Address)
 ├── system.md                  # Optional editable operating manual
 ├── memory.md                  # Optional L0 hot cache (agent-owned, cites L2 seq IDs)
+├── HEARTBEAT.md               # Optional proactive checklist for `agent plugin heartbeat`
 ├── skills/                    # Optional instance-local SKILL.md guides
 ├── mcp.json / .mcp.json       # Optional instance-local MCP server manifest
 ├── plugins/                   # Optional instance-local plugins (override bundled plugins)
@@ -64,7 +65,8 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
     ├── outbox/<plugin>/       # Outbound reply JSON files (removed by comms plugin after send)
     ├── threads/               # One JSON file per Address (<fnv1a64>.json)
     ├── sessions/              # Direct-API session histories (`state/sessions/<id>.json`, mode 0600)
-    ├── timers/                # Lock-free one-file-per-timer (<fire_at_ms>-<id>.json)
+    ├── timers/                # Lock-free one-file-per-timer (<fire_at_ms>-<id>.json; one-shot or --every recurring)
+    ├── heartbeat/             # Watchdog state (`state.json`: worker idle trackers, pause flag, last checklist)
     ├── sim/                   # Inspectable Slack-equivalent simulator workspace (`agent plugin sim`)
     ├── memory/
     │   ├── events.jsonl       # L2 lossless immutable verbatim event log ($0 ingest, O(1) tail seek)

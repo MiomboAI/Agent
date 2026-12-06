@@ -184,11 +184,18 @@ fn status_value(layout: &Layout) -> Value {
 
 fn wake_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {
     let mut addr: Option<Address> = None;
+    let mut every_secs: Option<u64> = None;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--addr" && i + 1 < args.len() {
             addr = Some(Address::try_new(&args[i + 1])?);
+            i += 2;
+        } else if args[i] == "--every" && i + 1 < args.len() {
+            let secs = args[i + 1]
+                .parse::<u64>()
+                .map_err(|_| Error::msg("--every must be a positive integer (seconds)"))?;
+            every_secs = Some(secs);
             i += 2;
         } else {
             positional.push(args[i].clone());
@@ -197,7 +204,7 @@ fn wake_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> 
     }
     if positional.len() < 2 {
         return Err(Error::msg(
-            "usage: agent ctl wake <delay_secs> <prompt...> [--addr <addr>]",
+            "usage: agent ctl wake <delay_secs> <prompt...> [--addr <addr>] [--every <secs>]",
         ));
     }
     let delay_secs = positional[0]
@@ -208,8 +215,13 @@ fn wake_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> 
         Some(a) => a,
         None => default_addr("wake", fallback_addr)?,
     };
-    let entry =
-        TimerStore::new(layout.timers_dir()).schedule(addr, delay_secs, &prompt, now_ms())?;
+    let entry = TimerStore::new(layout.timers_dir()).schedule_with_interval(
+        addr,
+        delay_secs,
+        every_secs,
+        &prompt,
+        now_ms(),
+    )?;
     Ok(serde_json::to_value(&entry)?)
 }
 
@@ -429,7 +441,7 @@ fn ctl_usage() -> &'static str {
        memory <search|read|sessions|sql|describe> [...]  Query L1/L2 verbatim event memory\n  \
        workers <spawn|run|list|peek|read|kill> [...]     Run parallel multi-CLI or shell workers in tmux\n  \
        capabilities <skills|skill|mcps|verify|mcp-call>  Discover/verify/invoke Skills & MCP servers\n  \
-       wake <delay_secs> <prompt...> [--addr <addr>]     Schedule a one-shot wake-up\n  \
+       wake <delay_secs> <prompt...> [--addr A] [--every S]  Schedule one-shot or recurring wake-up\n  \
        timers                                            List pending wake-ups\n  \
        cancel-timer <id>                                 Cancel a pending wake-up\n  \
        event --text <text> [--addr <addr>] [--sender S]  Drop an event directly into state/inbox/\n  \

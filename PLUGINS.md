@@ -65,9 +65,9 @@ plugins/comms/telegram/
 
 ---
 
-## 3. Standalone Tool Plugins (`plugins/<name>/ctl`)
+## 3. Standalone Tool Plugins (`plugins/<name>/ctl` and optional `listen`)
 
-Any executable `plugins/<name>/ctl` with a `plugin.json` manifest is automatically discovered by `agent plugins` and dispatched by `agent ctl <name> <args...>` via Unix `exec` with zero Rust changes. Three tool plugins ship built in:
+Any executable `plugins/<name>/ctl` with a `plugin.json` manifest is automatically discovered by `agent plugins` and dispatched by `agent ctl <name> <args...>` via Unix `exec` with zero Rust changes. If a tool plugin also ships an executable `listen`, `agent plugin <name>` runs it as a long-lived daemon. Four tool plugins ship built in:
 
 ### Memory Plugin (`plugins/memory/ctl`)
 
@@ -100,6 +100,13 @@ Keeps front-end prompts lean (zero 15k-token skill dumps, zero idle MCP RAM) whi
 - `verify [server] [--timeout SECS]` — live stdio MCP JSON-RPC 2.0 `initialize` + `tools/list` health check
 - `mcp-tools <server>` / `mcp-call <server> <tool> '<json-args>'` — inspect tool schemas and invoke stdio MCP tools directly on demand
 - `doctor [--probe]` — full Skills + MCP visibility and health report
+
+### Proactive Heartbeat & Worker Watchdog Plugin (`plugins/heartbeat/`)
+
+Runs either on-demand (`agent ctl heartbeat status|check|pause|resume`) or as a lightweight daemon (`agent plugin heartbeat`) with **zero LLM cost when nothing needs attention**:
+
+- **Diff-gated worker watchdog:** stats `state/workers/*/output.log` on a cheap local tick (`AGENT_HEARTBEAT_TICK_SECS=30`). Healthy progressing workers earn silence; stalled running workers escalate on exponential backoff (`2h → 4h → 8h → silence`, configurable via `AGENT_IDLE_ESCALATION_SECS`); newly `blocked` workers alert immediately.
+- **Periodic `HEARTBEAT.md` checklist + quiet hours:** fires every `AGENT_HEARTBEAT_SECS` (default `1800`) to `AGENT_HEARTBEAT_ADDR` (or most recent non-system thread), skipped at 0 tokens if `HEARTBEAT.md` is missing/empty/checked-only, paused, or within `AGENT_QUIET_HOURS=HH:MM-HH:MM`. Signal turns suppress outbound replies whenever the agent replies `NO_UPDATE` or `SILENCE`.
 
 ## 4. Per-Engine Model Configuration
 

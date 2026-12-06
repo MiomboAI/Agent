@@ -436,12 +436,13 @@ impl PluginInfo {
     }
 }
 
-/// Discover all plugins of `kind` across [`Layout::plugin_search_dirs`] (first match wins).
-#[must_use]
-pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
+fn scan_plugin_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    require_manifest: bool,
+    exclude: &[&str],
+) -> Vec<PluginInfo> {
     let mut found: BTreeMap<String, PluginInfo> = BTreeMap::new();
-    for base in layout.plugin_search_dirs() {
-        let dir = base.join(kind.dir_name());
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -457,11 +458,17 @@ pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
             else {
                 continue;
             };
-            if name.starts_with('.') || found.contains_key(&name) {
+            if name.starts_with('.')
+                || exclude.contains(&name.as_str())
+                || found.contains_key(&name)
+            {
                 continue;
             }
-            let manifest = fs::read_to_string(path.join("plugin.json"))
-                .ok()
+            let raw = fs::read_to_string(path.join("plugin.json")).ok();
+            if require_manifest && raw.is_none() {
+                continue;
+            }
+            let manifest = raw
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null);
             found.insert(
@@ -475,6 +482,16 @@ pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
         }
     }
     found.into_values().collect()
+}
+
+/// Discover all plugins of `kind` across [`Layout::plugin_search_dirs`] (first match wins).
+#[must_use]
+pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
+    let dirs = layout
+        .plugin_search_dirs()
+        .into_iter()
+        .map(|base| base.join(kind.dir_name()));
+    scan_plugin_dirs(dirs, false, &[])
 }
 
 /// Resolve one named plugin of `kind`.
@@ -938,6 +955,9 @@ pub struct TimerEntry {
     pub fire_at_ms: u64,
     /// Unix milliseconds when scheduled.
     pub created_ms: u64,
+    /// Optional recurrence interval in seconds (`None` = one-shot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
 }
 
 /// Lock-free one-file-per-timer store (`state/timers/<fire_at_ms>-<id>.json`).
@@ -983,10 +1003,33 @@ impl TimerStore {
         prompt: &str,
         now: u64,
     ) -> Result<TimerEntry> {
+        self.schedule_with_interval(addr, delay_secs, None, prompt, now)
+    }
+
+    /// Validate and atomically create a one-shot or recurring (`interval_secs = Some(s)`) wake-up file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if arguments are out of range, the pending cap is reached, or I/O fails.
+    pub fn schedule_with_interval(
+        &self,
+        addr: Address,
+        delay_secs: u64,
+        interval_secs: Option<u64>,
+        prompt: &str,
+        now: u64,
+    ) -> Result<TimerEntry> {
         if !(1..=MAX_TIMER_DELAY_SECS).contains(&delay_secs) {
             return Err(Error::msg(format!(
                 "delay_secs must be between 1 and {MAX_TIMER_DELAY_SECS}"
             )));
+        }
+        if let Some(every) = interval_secs {
+            if !(1..=MAX_TIMER_DELAY_SECS).contains(&every) {
+                return Err(Error::msg(format!(
+                    "interval_secs must be between 1 and {MAX_TIMER_DELAY_SECS}"
+                )));
+            }
         }
         let prompt = prompt.trim();
         if prompt.is_empty() || prompt.chars().count() > MAX_TIMER_PROMPT_CHARS {
@@ -1009,6 +1052,7 @@ impl TimerStore {
             prompt: prompt.to_string(),
             fire_at_ms,
             created_ms: now,
+            interval_secs,
         };
         let path = self
             .dir
@@ -1018,6 +1062,7 @@ impl TimerStore {
     }
 
     /// Atomically claim (remove) and return all timers with `fire_at_ms <= now`.
+    /// Recurring timers (`interval_secs = Some(s)`) are atomically rescheduled before removal.
     ///
     /// # Errors
     ///
@@ -1031,8 +1076,22 @@ impl TimerStore {
             let Ok(entry) = serde_json::from_str::<TimerEntry>(&raw) else {
                 continue;
             };
-            if entry.fire_at_ms <= now && fs::remove_file(&path).is_ok() {
-                due.push(entry);
+            if entry.fire_at_ms <= now {
+                if let Some(every) = entry.interval_secs.filter(|&s| s > 0) {
+                    let next_fire = now.saturating_add(every.saturating_mul(1_000));
+                    let next_entry = TimerEntry {
+                        fire_at_ms: next_fire,
+                        ..entry.clone()
+                    };
+                    let next_path = self.dir.join(format!(
+                        "{:013}-{}.json",
+                        next_entry.fire_at_ms, next_entry.id
+                    ));
+                    let _ = write_json_atomic(&next_path, &next_entry);
+                }
+                if fs::remove_file(&path).is_ok() {
+                    due.push(entry);
+                }
             }
         }
         Ok(due)
@@ -1065,45 +1124,11 @@ impl TimerStore {
 /// manifest so helper folders are not misreported as plugins.
 #[must_use]
 pub fn discover_tool_plugins(layout: &Layout) -> Vec<PluginInfo> {
-    let mut found: BTreeMap<String, PluginInfo> = BTreeMap::new();
-    for base in layout.plugin_search_dirs() {
-        let Ok(entries) = fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if name.starts_with('.')
-                || matches!(name.as_str(), "engines" | "comms" | "lib")
-                || found.contains_key(&name)
-            {
-                continue;
-            }
-            let manifest_path = path.join("plugin.json");
-            let Ok(raw) = fs::read_to_string(&manifest_path) else {
-                continue;
-            };
-            let manifest = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            found.insert(
-                name.clone(),
-                PluginInfo {
-                    name,
-                    dir: path,
-                    manifest,
-                },
-            );
-        }
-    }
-    found.into_values().collect()
+    scan_plugin_dirs(
+        layout.plugin_search_dirs(),
+        true,
+        &["engines", "comms", "lib"],
+    )
 }
 
 /// Locate an optional standalone plugin entrypoint under `<plugins_dir>/<subdir>/<entrypoint>`
@@ -1348,10 +1373,18 @@ mod tests {
         assert!(store.schedule(addr.clone(), 0, "bad", 1_000).is_err());
         let t1 = store.schedule(addr.clone(), 5, "first", 1_000).expect("t1");
         let t2 = store
-            .schedule(addr.clone(), 60, "second", 1_000)
+            .schedule_with_interval(addr.clone(), 10, Some(30), "recurring", 1_000)
             .expect("t2");
         assert_eq!(store.pop_due(6_000).expect("pop"), vec![t1]);
         assert_eq!(store.list().expect("rest"), vec![t2.clone()]);
+        // Popping recurring timer emits it and atomically schedules next occurrence +30s out.
+        let due2 = store.pop_due(11_000).expect("pop recurring");
+        assert_eq!(due2, vec![t2.clone()]);
+        let after = store.list().expect("rescheduled");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, t2.id);
+        assert_eq!(after[0].fire_at_ms, 41_000);
+        assert_eq!(after[0].interval_secs, Some(30));
         assert!(store.cancel(&t2.id).expect("cancel"));
         assert!(store.list().expect("empty").is_empty());
         let _ = fs::remove_dir_all(&dir);

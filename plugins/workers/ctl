@@ -46,7 +46,7 @@ from agent_plugin import (
     ensure_private_dir,
     load_env,
     now_ms,
-    push_inbox,
+    push_signal,
 )
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -183,6 +183,34 @@ def is_pid_alive(pid: int | None) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def emit_json(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def load_worker(root: Path, name: str) -> tuple[Path, Path, dict[str, Any]]:
+    wdir = worker_dir(root, name)
+    meta_path = wdir / "meta.json"
+    if not meta_path.is_file():
+        raise ValueError(f"unknown worker: {name!r}")
+    return wdir, meta_path, json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def read_tail_text(path: Path, max_bytes: int = 128 * 1024) -> str:
+    """Read up to the last `max_bytes` of a potentially multi-day log in O(1) memory."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        start = max(0, size - max_bytes)
+        fh.seek(start)
+        data = fh.read()
+    text = data.decode("utf-8", errors="replace")
+    if start > 0:
+        nl = text.find("\n")
+        if nl >= 0:
+            text = text[nl + 1 :]
+    return text
 
 
 def write_private_text(path: Path, text: str) -> None:
@@ -558,24 +586,17 @@ def execute_pty(
                     clean_lines = strip_ansi(out_buf.decode("utf-8", errors="replace")).splitlines()
                     screen_tail = "\n".join(clean_lines[-25:]).strip() or "(no output yet)"
                     try:
-                        push_inbox(
+                        push_signal(
                             root,
-                            {
-                                "id": f"wblk-{name}-{now_ms()}",
-                                "addr": notify_addr,
-                                "kind": "signal",
-                                "sender": f"worker:{name}",
-                                "text": (
-                                    f"Worker `{name}` (pty) has been idle for {idle_alert_secs}s and may be blocked waiting for input.\n"
-                                    f"Send input: `agent ctl workers send {name} \"<text>\"` (or `--key ctrl-c`)\n"
-                                    f"Read more: `agent ctl workers peek {name}`\n\n"
-                                    f"```\n{screen_tail[-1200:]}\n```"
-                                ),
-                                "ts_ms": now_ms(),
-                                "from_bot": False,
-                                "ambient": False,
-                                "addressed_to_other": False,
-                            },
+                            notify_addr,
+                            f"wblk-{name}-{now_ms()}",
+                            f"worker:{name}",
+                            (
+                                f"Worker `{name}` (pty) has been idle for {idle_alert_secs}s and may be blocked waiting for input.\n"
+                                f"Send input: `agent ctl workers send {name} \"<text>\"` (or `--key ctrl-c`)\n"
+                                f"Read more: `agent ctl workers peek {name}`\n\n"
+                                f"```\n{screen_tail[-1200:]}\n```"
+                            ),
                         )
                     except Exception:
                         pass
@@ -904,23 +925,16 @@ def cmd_internal_run(args: list[str]) -> None:
                 elapsed_s = int(time.monotonic() - t_start)
                 idle_s = max(0, (now_ms() - act_ms) // 1000)
                 try:
-                    push_inbox(
+                    push_signal(
                         root,
-                        {
-                            "id": f"whb-{name}-{now_ms()}",
-                            "addr": notify_addr,
-                            "kind": "signal",
-                            "sender": f"worker:{name}",
-                            "text": (
-                                f"Worker `{name}` ({engine}) heartbeat: running {elapsed_s}s "
-                                f"(idle {idle_s}s, steps={steps}). Latest: {act}\n"
-                                f"Inspect: `agent ctl workers peek {name}`"
-                            ),
-                            "ts_ms": now_ms(),
-                            "from_bot": False,
-                            "ambient": False,
-                            "addressed_to_other": False,
-                        },
+                        notify_addr,
+                        f"whb-{name}-{now_ms()}",
+                        f"worker:{name}",
+                        (
+                            f"Worker `{name}` ({engine}) heartbeat: running {elapsed_s}s "
+                            f"(idle {idle_s}s, steps={steps}). Latest: {act}\n"
+                            f"Inspect: `agent ctl workers peek {name}`"
+                        ),
                     )
                 except Exception:
                     pass
@@ -1037,19 +1051,13 @@ def cmd_internal_run(args: list[str]) -> None:
             preview or "(empty output)",
         ]
         try:
-            push_inbox(
+            push_signal(
                 root,
-                {
-                    "id": f"wrk-{name}-{finished_ms}",
-                    "addr": notify_addr,
-                    "kind": "signal",
-                    "sender": f"worker:{name}",
-                    "text": "\n".join(summary_lines),
-                    "ts_ms": finished_ms,
-                    "from_bot": False,
-                    "ambient": False,
-                    "addressed_to_other": False,
-                },
+                notify_addr,
+                f"wrk-{name}-{finished_ms}",
+                f"worker:{name}",
+                "\n".join(summary_lines),
+                ts_ms=finished_ms,
             )
         except Exception:
             pass
@@ -1199,65 +1207,47 @@ def cmd_peek(root: Path, args: list[str]) -> None:
     if not positional:
         raise ValueError("usage: agent ctl workers peek <name> [--lines N] [--raw]")
     name = positional[0]
-    wdir = worker_dir(root, name)
-    meta_path = wdir / "meta.json"
-    if not meta_path.is_file():
-        raise ValueError(f"unknown worker: {name!r}")
-    meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")))
+    wdir, _meta_path, raw_meta = load_worker(root, name)
+    meta = _enrich_live_meta(raw_meta)
     log_path = wdir / "output.log"
     content = ""
     if log_path.is_file():
-        raw_text = log_path.read_text(encoding="utf-8", errors="replace")
+        raw_text = read_tail_text(log_path)
         text = raw_text if raw_mode else strip_ansi(raw_text)
         content = "\n".join(text.splitlines()[-lines:])
-    print(
-        json.dumps(
-            {
-                "name": name,
-                "engine": meta.get("engine"),
-                "state": meta["state"],
-                "status": meta["status"],
-                "blocked_reason": meta.get("blocked_reason"),
-                "alive": meta["alive"],
-                "pid": meta.get("pid"),
-                "elapsed_secs": meta["elapsed_secs"],
-                "idle_secs": meta["idle_secs"],
-                "last_activity": meta.get("last_activity"),
-                "pending_question": meta.get("pending_question"),
-                "output": content,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
+    emit_json({
+        "name": name,
+        "engine": meta.get("engine"),
+        "state": meta["state"],
+        "status": meta["status"],
+        "blocked_reason": meta.get("blocked_reason"),
+        "alive": meta["alive"],
+        "pid": meta.get("pid"),
+        "elapsed_secs": meta["elapsed_secs"],
+        "idle_secs": meta["idle_secs"],
+        "last_activity": meta.get("last_activity"),
+        "pending_question": meta.get("pending_question"),
+        "output": content,
+    })
 
 
 def cmd_read(root: Path, args: list[str]) -> None:
     if not args:
         raise ValueError("usage: agent ctl workers read <name>")
     name = args[0]
-    wdir = worker_dir(root, name)
-    meta_path = wdir / "meta.json"
-    if not meta_path.is_file():
-        raise ValueError(f"unknown worker: {name!r}")
-    meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")))
+    wdir, _meta_path, raw_meta = load_worker(root, name)
+    meta = _enrich_live_meta(raw_meta)
     result_path = wdir / "result.json"
     result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else None
     prompt_path = wdir / "prompt.txt"
     prompt = prompt_path.read_text(encoding="utf-8") if prompt_path.is_file() else ""
-    print(
-        json.dumps(
-            {
-                "meta": meta,
-                "alive": meta["alive"],
-                "prompt": prompt,
-                "result": result,
-                "output_log": str(wdir / "output.log"),
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
+    emit_json({
+        "meta": meta,
+        "alive": meta["alive"],
+        "prompt": prompt,
+        "result": result,
+        "output_log": str(wdir / "output.log"),
+    })
 
 
 def cmd_send(root: Path, args: list[str]) -> None:
@@ -1391,21 +1381,8 @@ def cmd_update(root: Path, args: list[str]) -> None:
         meta["last_activity_ms"] = ts
         atomic_write_json(meta_path, meta)
     if addr:
-        push_inbox(
-            root,
-            {
-                "id": f"wupd-{name}-{ts}",
-                "addr": addr,
-                "kind": "signal",
-                "sender": f"worker:{name}",
-                "text": f"Worker `{name}` update: {message}",
-                "ts_ms": ts,
-                "from_bot": False,
-                "ambient": False,
-                "addressed_to_other": False,
-            },
-        )
-    print(json.dumps({"updated": True, "name": name, "notified": bool(addr)}, indent=2))
+        push_signal(root, addr, f"wupd-{name}-{ts}", f"worker:{name}", f"Worker `{name}` update: {message}", ts_ms=ts)
+    emit_json({"updated": True, "name": name, "notified": bool(addr)})
 
 
 def cmd_ask(root: Path, args: list[str]) -> None:
@@ -1413,11 +1390,7 @@ def cmd_ask(root: Path, args: list[str]) -> None:
     question = " ".join(parts).strip()
     if not question:
         raise ValueError("usage: agent ctl workers ask <question...> [--name X] [--timeout SECS]")
-    wdir = worker_dir(root, name)
-    meta_path = wdir / "meta.json"
-    if not meta_path.is_file():
-        raise ValueError(f"unknown worker: {name!r}")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    wdir, meta_path, meta = load_worker(root, name)
     addr = meta.get("notify_addr") or os.environ.get("AGENT_ADDR", "").strip()
     if not addr:
         raise ValueError("worker has no notify_addr; cannot send question to coordinator")
@@ -1441,23 +1414,17 @@ def cmd_ask(root: Path, args: list[str]) -> None:
     meta["last_activity_ms"] = asked_ms
     atomic_write_json(meta_path, meta)
 
-    push_inbox(
+    push_signal(
         root,
-        {
-            "id": f"wask-{name}-{qid}",
-            "addr": addr,
-            "kind": "signal",
-            "sender": f"worker:{name}",
-            "text": (
-                f"Worker `{name}` is paused waiting for your answer [qid={qid}]:\n"
-                f"{question}\n\n"
-                f"Reply to unblock it: `agent ctl workers answer {name} {qid} \"<your answer>\"`"
-            ),
-            "ts_ms": asked_ms,
-            "from_bot": False,
-            "ambient": False,
-            "addressed_to_other": False,
-        },
+        addr,
+        f"wask-{name}-{qid}",
+        f"worker:{name}",
+        (
+            f"Worker `{name}` is paused waiting for your answer [qid={qid}]:\n"
+            f"{question}\n\n"
+            f"Reply to unblock it: `agent ctl workers answer {name} {qid} \"<your answer>\"`"
+        ),
+        ts_ms=asked_ms,
     )
 
     answer_path = a_dir / f"{qid}.json"

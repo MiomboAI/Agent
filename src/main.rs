@@ -6,8 +6,8 @@ use agent::engine::{resolve_engine, EngineMode, MockEngine};
 use agent::error::{Error, Result};
 use agent::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
 use agent::store::{
-    discover_plugins, discover_tool_plugins, find_plugin, load_env_file, next_id, now_ms, Address,
-    Event, EventKind, InboxSpool, Layout, Outbound, PluginKind,
+    discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin, load_env_file, next_id,
+    now_ms, Address, Event, EventKind, InboxSpool, Layout, Outbound, PluginKind,
 };
 use serde_json::json;
 use std::fs;
@@ -106,15 +106,22 @@ fn dispatch(layout: &Layout, args: &[String]) -> Result<ExitCode> {
 
 fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
     let Some((name, rest)) = args.split_first() else {
-        return Err(Error::msg("usage: agent plugin <comms-name> [args...]"));
+        return Err(Error::msg("usage: agent plugin <name> [args...]"));
     };
     layout.ensure_dirs()?;
-    let plugin = find_plugin(layout, PluginKind::Comms, name)?;
-    let listen = plugin.entrypoint("listen").ok_or_else(|| {
-        Error::msg(format!(
-            "comms plugin {name:?} lacks executable `listen` entrypoint"
-        ))
-    })?;
+    let listen = if let Ok(plugin) = find_plugin(layout, PluginKind::Comms, name) {
+        plugin.entrypoint("listen").ok_or_else(|| {
+            Error::msg(format!(
+                "comms plugin {name:?} lacks executable `listen` entrypoint"
+            ))
+        })?
+    } else if let Some(tool_listen) = find_tool_plugin(layout, name, "listen") {
+        tool_listen
+    } else {
+        return Err(Error::msg(format!(
+            "plugin {name:?} not found (no comms or tool plugin with executable `listen`)"
+        )));
+    };
     let err = Command::new(&listen)
         .args(rest)
         .env("AGENT_ROOT", layout.root())

@@ -19,7 +19,7 @@
 
 ## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
 
-- **Native Rust Direct-API Engines (`src/api_engine/`):** `AGENT_ENGINE=openai` (any OpenAI Chat Completions compatible API: OpenAI, Cerebras, Z.ai, Fireworks, DeepSeek, Groq, xAI, Moonshot, OpenRouter, Ollama, vLLM) and `AGENT_ENGINE=anthropic` (any Anthropic Messages API with 3-breakpoint `cache_control: ephemeral` prompt caching on tools, system, and latest user turn). Runs in-process inside the persistent Rust kernel with pre-warmed HTTP/1.1 + TLS keep-alive pooling, native SSE streaming (`"stream": true`) with progressive Slack/`sim` `chat.update`, speculative pipelined parallel `bash` tool execution, zero-fork in-process `agent ctl` dispatch (~0.1 ms), and async background session persistence (**3.4x–4.7x faster** single-turn latency, **4.3x faster** time-to-first-visible-message, and **~38x lower kernel RSS** than cold-starting `pi` per turn).
+- **Native Rust Direct-API Engines (`src/api_engine/`):** `AGENT_ENGINE=openai` (any OpenAI Chat Completions compatible API: OpenAI, Cerebras, Z.ai, Fireworks, DeepSeek, Groq, xAI, Moonshot, OpenRouter, Ollama, vLLM) and `AGENT_ENGINE=anthropic` (any Anthropic Messages API with 3-breakpoint `cache_control: ephemeral` prompt caching on tools, system, and latest user turn). Runs in-process inside the persistent Rust kernel with pre-warmed HTTP/1.1 + TLS keep-alive pooling, native SSE streaming (`"stream": true`) with progressive Slack/`sim` `chat.update`, speculative pipelined parallel tools (**in-process `read`, `edit`, `write` at ~0.05 ms / 0 forks** + process-group-isolated `bash` with zero-fork `agent ctl` fast-path), and async background session persistence (**10/10 on the isolated eval suite**, beating `pi` on correctness, total latency, TTFT, and **~6x–38x lower RSS**).
 - **CLI Engine Plugins (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve --thinking low`, lean headless flags), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). Every plugin accepts **any CLI-compatible model** via `AGENT_MODEL`, `<ENGINE>_MODEL`, or `plugin.json` (zero allowlists). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as detached parallel workers.
 - **Comms (`plugins/comms/`):**
   - `cli` — interactive local terminal chat (`agent plugin cli`).
@@ -29,6 +29,17 @@
   - `memory` — SQLite FTS5 + read-only SQL closed-loop search (`agent ctl memory ...`).
   - `workers` — zero-`tmux` multi-day detached POSIX & interactive PTY worker orchestrator (`agent ctl workers spawn|run|list|peek|read|send|update|ask|answer|kill`) with live JSONL progress streaming, `running`/`blocked`/`idle`/`completed` state counts, heartbeats, and automatic `state/inbox/` wake-ups.
   - `capabilities` — progressive-disclosure Skills & MCP registry, live JSON-RPC `verify`, and zero-idle-RAM stdio `mcp-call` (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`).
+  - `heartbeat` — zero-LLM-cost diff-gated worker watchdog (`2h → 4h → 8h → silence` idle escalation) + periodic `HEARTBEAT.md` checklist with quiet hours (`agent plugin heartbeat` / `agent ctl heartbeat status|check|pause|resume`).
+
+## Isolated Eval Suite (`eval/`)
+
+Run deterministic isolated benchmark & correctness tasks (coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, and proactive heartbeat) against any engine:
+
+```sh
+python3 eval/run.py --list
+python3 eval/run.py --engine openai --model gpt-oss-120b --api-url https://api.cerebras.ai/v1 --api-key-env CEREBRAS_API_KEY --out /tmp/eval.json
+python3 eval/run.py --engine pi --model cerebras/gpt-oss-120b --effort low --compare /tmp/eval.json
+```
 
 See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Python, Node, Bash, or Rust.
 

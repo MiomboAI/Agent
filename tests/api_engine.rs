@@ -334,7 +334,13 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
                 .iter()
                 .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
             assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
-            assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+            assert_eq!(
+                body["tools"]
+                    .as_array()
+                    .and_then(|arr| arr.last())
+                    .and_then(|t| t["cache_control"]["type"].as_str()),
+                Some("ephemeral")
+            );
 
             let mut n = step_bg.lock().expect("step");
             *n += 1;

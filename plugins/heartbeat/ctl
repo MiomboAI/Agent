@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Proactive heartbeat daemon & control CLI (`agent ctl heartbeat` / `agent plugin heartbeat`).
+
+Zero LLM cost when nothing needs attention:
+  1. Diff-gated worker watchdog: stats `state/workers/*/output.log` on a cheap local tick.
+     Healthy progressing workers produce zero turns; stalled running workers escalate on an
+     exponential backoff (`base * 2^k` for k=0,1,2 -> default 2h, 4h, 8h, then silence).
+  2. Optional `HEARTBEAT.md` periodic checklist + quiet hours (`AGENT_HEARTBEAT_SECS`,
+     `AGENT_HEARTBEAT_ADDR`, `AGENT_QUIET_HOURS=HH:MM-HH:MM`): skipped with zero tokens if
+     missing, empty, comments/checked-only, paused, or inside quiet hours.
+
+Commands:
+  - status                         Show watchdog state, quiet hours, and tracked workers
+  - check [--dry-run] [--force]    Run one evaluation pass immediately
+  - pause / resume                 Pause or resume periodic HEARTBEAT.md checklist wakes
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from agent_plugin import agent_root, atomic_write_json, ensure_private_dir, load_env, now_ms, push_signal
+
+DEFAULT_TICK_SECS = 30
+DEFAULT_CHECKLIST_SECS = 1800
+DEFAULT_IDLE_BASE_SECS = 2 * 60 * 60
+IDLE_MAX_ESCALATIONS = 3
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_DONE_CHECKBOX_RE = re.compile(r"^[-*+]\s*\[[xX]\]\s*")
+
+
+def state_path(root: Path) -> Path:
+    return root / "state" / "heartbeat" / "state.json"
+
+
+def load_state(root: Path) -> dict[str, Any]:
+    path = state_path(root)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("paused", False)
+                data.setdefault("last_checklist_ms", 0)
+                data.setdefault("workers", {})
+                return data
+        except Exception:
+            pass
+    return {"paused": False, "last_checklist_ms": 0, "workers": {}}
+
+
+def save_state(root: Path, state: dict[str, Any]) -> None:
+    p = state_path(root)
+    ensure_private_dir(p.parent)
+    atomic_write_json(p, state)
+
+
+def idle_escalation_delay_ms(escalations: int, base_secs: int) -> int | None:
+    """Return delay in ms before next idle escalation (base, 2*base, 4*base, then None)."""
+    if escalations >= IDLE_MAX_ESCALATIONS or base_secs <= 0:
+        return None
+    return base_secs * 1000 * (2**escalations)
+
+
+def has_actionable_checklist(text: str) -> bool:
+    """True only when `HEARTBEAT.md` contains at least one open, non-heading, non-comment item."""
+    cleaned = _HTML_COMMENT_RE.sub("", text)
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or _DONE_CHECKBOX_RE.match(line):
+            continue
+        return True
+    return False
+
+
+def in_quiet_hours(spec: str, now_dt: datetime | None = None) -> bool:
+    """Check whether `now_dt` falls inside `HH:MM-HH:MM` (supports overnight ranges like 23:00-07:00)."""
+    spec = spec.strip()
+    if not spec or "-" not in spec:
+        return False
+    try:
+        start_s, end_s = spec.split("-", 1)
+        sh, sm = (int(x) for x in start_s.strip().split(":", 1))
+        eh, em = (int(x) for x in end_s.strip().split(":", 1))
+        start_m, end_m = sh * 60 + sm, eh * 60 + em
+        if not (0 <= sh < 24 and 0 <= sm < 60 and 0 <= eh < 24 and 0 <= em < 60):
+            return False
+    except ValueError:
+        return False
+    dt = now_dt or datetime.now()
+    cur_m = dt.hour * 60 + dt.minute
+    if start_m == end_m:
+        return False
+    return (start_m <= cur_m < end_m) if start_m < end_m else (cur_m >= start_m or cur_m < end_m)
+
+
+def resolve_default_addr(root: Path) -> str | None:
+    configured = os.environ.get("AGENT_HEARTBEAT_ADDR", "").strip()
+    if configured:
+        return configured
+    threads_dir = root / "state" / "threads"
+    if not threads_dir.is_dir():
+        return None
+    best: tuple[int, str] | None = None
+    for p in threads_dir.glob("*.json"):
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        addr = str(rec.get("addr") or "")
+        if not addr or addr.startswith("system:"):
+            continue
+        updated = int(rec.get("updated_ms") or 0)
+        if best is None or updated > best[0]:
+            best = (updated, addr)
+    return best[1] if best else None
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _env_int(key: str, default: int) -> int:
+    raw = os.environ.get(key, "").strip()
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def evaluate_once(
+    root: Path,
+    *,
+    now: int | None = None,
+    now_dt: datetime | None = None,
+    dry_run: bool = False,
+    force_checklist: bool = False,
+) -> dict[str, Any]:
+    """Run one zero-LLM-cost evaluation pass over active workers and `HEARTBEAT.md`."""
+    ts = now if now is not None else now_ms()
+    state = load_state(root)
+    idle_base_secs = _env_int("AGENT_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
+    checklist_secs = _env_int("AGENT_HEARTBEAT_SECS", DEFAULT_CHECKLIST_SECS)
+    quiet_spec = os.environ.get("AGENT_QUIET_HOURS", "").strip()
+    quiet = in_quiet_hours(quiet_spec, now_dt)
+    default_addr = resolve_default_addr(root)
+
+    emitted: list[dict[str, Any]] = []
+    tracked: dict[str, Any] = state.get("workers", {})
+    seen_names: set[str] = set()
+
+    # 1) Diff-gated worker watchdog (0 tokens while workers are progressing or finished).
+    workers_dir = root / "state" / "workers"
+    if workers_dir.is_dir():
+        for entry in sorted(workers_dir.iterdir()):
+            meta_path = entry / "meta.json"
+            if not entry.is_dir() or not meta_path.is_file():
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            name = str(meta.get("name") or entry.name)
+            status = str(meta.get("status") or "")
+            if status in ("completed", "failed", "killed"):
+                continue
+            if not _pid_alive(meta.get("pid")):
+                continue
+
+            seen_names.add(name)
+            log_path = entry / "output.log"
+            try:
+                log_bytes = log_path.stat().st_size
+            except OSError:
+                log_bytes = 0
+            target_addr = str(meta.get("notify_addr") or default_addr or "").strip()
+            prev = tracked.get(name)
+
+            if prev is None or prev.get("log_bytes") != log_bytes:
+                tracked[name] = {
+                    "status": status,
+                    "log_bytes": log_bytes,
+                    "unchanged_since_ms": ts,
+                    "escalations": 0,
+                    "blocked_notified": status == "blocked" and bool(prev and prev.get("blocked_notified")),
+                }
+                continue
+
+            prev["status"] = status
+            if status == "blocked" and not prev.get("blocked_notified") and target_addr:
+                prev["blocked_notified"] = True
+                emitted.append({"reason": "worker_blocked", "worker": name, "addr": target_addr})
+                if not dry_run:
+                    push_signal(
+                        root,
+                        target_addr,
+                        f"hb-blk-{name}-{ts}",
+                        "heartbeat",
+                        (
+                            f"Heartbeat watchdog: worker `{name}` is blocked awaiting input.\n"
+                            f"Inspect with `agent ctl workers peek {name}` and unblock with `agent ctl workers send`."
+                        ),
+                        ts_ms=ts,
+                    )
+                continue
+
+            if status == "running" and target_addr:
+                escalations = int(prev.get("escalations") or 0)
+                delay = idle_escalation_delay_ms(escalations, idle_base_secs)
+                since = int(prev.get("unchanged_since_ms") or ts)
+                if delay is not None and (ts - since) >= delay:
+                    idle_s = max(1, (ts - since) // 1000)
+                    prev["escalations"] = escalations + 1
+                    prev["unchanged_since_ms"] = ts
+                    emitted.append({
+                        "reason": "worker_idle_escalation",
+                        "worker": name,
+                        "escalation": escalations + 1,
+                        "addr": target_addr,
+                    })
+                    if not dry_run:
+                        push_signal(
+                            root,
+                            target_addr,
+                            f"hb-idle-{name}-{ts}",
+                            "heartbeat",
+                            (
+                                f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) has produced no output "
+                                f"for {idle_s}s (escalation {escalations + 1}/{IDLE_MAX_ESCALATIONS}).\n"
+                                f"Check `agent ctl workers peek {name}`; reply NO_UPDATE if healthy."
+                            ),
+                            ts_ms=ts,
+                        )
+
+    for stale in [k for k in tracked if k not in seen_names]:
+        tracked.pop(stale, None)
+    state["workers"] = tracked
+
+    # 2) Optional periodic HEARTBEAT.md checklist (skipped with 0 tokens if empty, paused, or quiet).
+    hb_file = root / "HEARTBEAT.md"
+    checklist_status = "skipped_missing"
+    if state.get("paused"):
+        checklist_status = "skipped_paused"
+    elif checklist_secs <= 0 and not force_checklist:
+        checklist_status = "skipped_disabled"
+    elif quiet and not force_checklist:
+        checklist_status = "skipped_quiet_hours"
+    elif hb_file.is_file():
+        body = hb_file.read_text(encoding="utf-8", errors="replace").strip()
+        if not has_actionable_checklist(body):
+            checklist_status = "skipped_empty"
+        elif not default_addr:
+            checklist_status = "skipped_no_addr"
+        else:
+            last_ms = int(state.get("last_checklist_ms") or 0)
+            due = force_checklist or last_ms == 0 or (ts - last_ms) >= (checklist_secs * 1000)
+            if due:
+                checklist_status = "triggered"
+                state["last_checklist_ms"] = ts
+                emitted.append({"reason": "heartbeat_checklist", "addr": default_addr})
+                if not dry_run:
+                    push_signal(
+                        root,
+                        default_addr,
+                        f"hb-chk-{ts}",
+                        "heartbeat",
+                        (
+                            "Periodic HEARTBEAT.md check-in. Review these items and take action or update "
+                            "the user only if something needs attention; otherwise reply NO_UPDATE.\n\n"
+                            f"{body[:6000]}"
+                        ),
+                        ts_ms=ts,
+                    )
+            else:
+                checklist_status = "not_due"
+
+    if not dry_run:
+        save_state(root, state)
+
+    return {
+        "ts_ms": ts,
+        "paused": bool(state.get("paused")),
+        "quiet_hours": quiet_spec or None,
+        "in_quiet_hours": quiet,
+        "checklist_secs": checklist_secs,
+        "idle_escalation_base_secs": idle_base_secs,
+        "default_addr": default_addr,
+        "checklist_status": checklist_status,
+        "tracked_workers": tracked,
+        "emitted": emitted,
+        "dry_run": dry_run,
+    }
+
+
+def run_daemon(root: Path) -> int:
+    stop = False
+
+    def _stop(*_args: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    tick_secs = max(1, _env_int("AGENT_HEARTBEAT_TICK_SECS", DEFAULT_TICK_SECS))
+    print(f"heartbeat plugin ready (root={root}, tick={tick_secs}s)", file=sys.stderr, flush=True)
+    while not stop:
+        try:
+            evaluate_once(root)
+        except Exception as exc:
+            print(f"heartbeat: tick error: {exc}", file=sys.stderr, flush=True)
+        deadline = time.monotonic() + tick_secs
+        while not stop and time.monotonic() < deadline:
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    return 0
+
+
+def main() -> int:
+    root = agent_root()
+    load_env(root)
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print("Usage: agent ctl heartbeat <status|check [--dry-run] [--force]|pause|resume>")
+        return 0
+    cmd, rest = args[0], args[1:]
+    if cmd == "_daemon":
+        return run_daemon(root)
+    if cmd == "status":
+        print(json.dumps(evaluate_once(root, dry_run=True), indent=2))
+        return 0
+    if cmd == "check":
+        dry = "--dry-run" in rest
+        force = "--force" in rest
+        print(json.dumps(evaluate_once(root, dry_run=dry, force_checklist=force), indent=2))
+        return 0
+    if cmd in ("pause", "resume"):
+        st = load_state(root)
+        st["paused"] = cmd == "pause"
+        save_state(root, st)
+        print(json.dumps({"paused": st["paused"]}, indent=2))
+        return 0
+    print(f"heartbeat: unknown subcommand: {cmd}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
