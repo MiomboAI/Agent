@@ -81,6 +81,7 @@ struct KernelCore {
     timers: TimerStore,
     event_log: EventLog,
     state: Mutex<QueueState>,
+    active_file_lock: Mutex<()>,
     drained: Condvar,
     current_exe: String,
     path_with_shim: String,
@@ -123,6 +124,11 @@ impl KernelCore {
     }
 
     fn write_active_snapshot(&self) {
+        // Serialize (snapshot -> atomic rename) so an older snapshot can never overwrite a newer one.
+        let _file_guard = self
+            .active_file_lock
+            .lock()
+            .expect("active file lock poisoned");
         let mut turns: Vec<ActiveTurn> = {
             let guard = self.state.lock().expect("queue lock poisoned");
             guard
@@ -510,6 +516,7 @@ pub fn run_kernel(
             in_flight_files: HashSet::new(),
             accepting: true,
         }),
+        active_file_lock: Mutex::new(()),
         drained: Condvar::new(),
         current_exe,
         path_with_shim,
