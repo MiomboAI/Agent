@@ -114,7 +114,7 @@ impl CliKind {
     #[must_use]
     pub const fn default_model(self) -> &'static str {
         match self {
-            Self::Agy => "gemini-3.8-flash-high",
+            Self::Agy => "Gemini 4 Carbon (High)",
             Self::Claude => "claude-sonnet-5-5",
             Self::Codex => "gpt-6.1-sol",
             Self::Pi => "zai/glm-5.3-flash",
@@ -618,6 +618,22 @@ fn agy_args(slot: &Slot, prompt: &str, session_id: Option<&str>) -> Vec<String> 
     args
 }
 
+const CLAUDE_ROOT_ALLOWED_TOOLS: &str =
+    "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Skill,Agent";
+
+fn running_as_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("Uid:"))
+                .and_then(|line| line.split_whitespace().nth(2))
+                .map(|euid| euid == "0")
+        })
+        .unwrap_or(false)
+}
+
 fn claude_args(
     slot: &Slot,
     prompt: &str,
@@ -636,6 +652,11 @@ fn claude_args(
         Some(mode) => {
             args.push("--permission-mode".into());
             args.push(mode.trim().to_string());
+        }
+        None if running_as_root() => {
+            // Claude Code refuses --dangerously-skip-permissions under root; pre-allow tools explicitly.
+            args.push("--allowedTools".into());
+            args.push(CLAUDE_ROOT_ALLOWED_TOOLS.into());
         }
         None => args.push("--dangerously-skip-permissions".into()),
     }
@@ -689,8 +710,8 @@ fn pi_args(slot: &Slot, prompt: &str, session_id: Option<&str>) -> Vec<String> {
 }
 
 fn kimi_args(slot: &Slot, prompt: &str, session_id: Option<&str>) -> Vec<String> {
+    // Kimi rejects --auto/--yolo alongside --prompt; headless -p executes tools directly.
     let mut args = vec![
-        "--auto".into(),
         "-p".into(),
         prompt.into(),
         "-m".into(),
@@ -1068,7 +1089,11 @@ mod tests {
         assert!(!codex.contains(&"read-only".to_string()));
 
         let claude = CliKind::Claude.build_args(&slot, "hi", Some("s1"), None);
-        assert!(claude.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(
+            claude.contains(&"--dangerously-skip-permissions".to_string())
+                || claude.contains(&"--allowedTools".to_string()),
+            "claude preset must pre-approve tools"
+        );
         let claude_custom =
             CliKind::Claude.build_args(&slot, "hi", None, Some("bypassPermissions"));
         assert!(claude_custom.contains(&"--permission-mode".to_string()));
@@ -1078,7 +1103,9 @@ mod tests {
         assert!(!pi.contains(&"--no-tools".to_string()));
 
         let kimi = CliKind::Kimi.build_args(&slot, "hi", Some("k1"), None);
-        assert!(kimi.contains(&"--auto".to_string()));
+        assert!(!kimi.contains(&"--auto".to_string()));
+        assert!(!kimi.contains(&"--yolo".to_string()));
+        assert!(kimi.contains(&"-p".to_string()));
 
         let grok = CliKind::Grok.build_args(&slot, "hi", Some("g1"), None);
         assert!(grok.contains(&"--always-approve".to_string()));

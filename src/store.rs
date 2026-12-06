@@ -28,23 +28,39 @@ pub const MAX_TIMER_PROMPT_CHARS: usize = 4000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     root: PathBuf,
+    socket_override: Option<PathBuf>,
+    env_override: Option<PathBuf>,
 }
 
 impl Layout {
-    /// Construct a layout rooted at `root`.
+    /// Construct an isolated layout rooted at `root` (ignores process env overrides).
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            socket_override: None,
+            env_override: None,
+        }
     }
 
-    /// Resolve `AGENT_ROOT` from the environment, falling back to the current directory.
+    /// Resolve `AGENT_ROOT`, `AGENT_SOCK`, and `AGENT_ENV_FILE` from the process environment.
     #[must_use]
     pub fn from_env() -> Self {
         let root = std::env::var_os("AGENT_ROOT")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        Self::new(root)
+        let socket_override = std::env::var_os("AGENT_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let env_override = std::env::var_os("AGENT_ENV_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self {
+            root,
+            socket_override,
+            env_override,
+        }
     }
 
     /// Root directory of this agent instance.
@@ -65,12 +81,11 @@ impl Layout {
         self.root.join("system.md")
     }
 
-    /// Path to `.env` (overridable by `AGENT_ENV_FILE`).
+    /// Path to `.env` (overridable by `AGENT_ENV_FILE` via [`Layout::from_env`]).
     #[must_use]
     pub fn env_path(&self) -> PathBuf {
-        std::env::var_os("AGENT_ENV_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        self.env_override
+            .clone()
             .unwrap_or_else(|| self.root.join(".env"))
     }
 
@@ -80,12 +95,11 @@ impl Layout {
         self.root.join("run")
     }
 
-    /// Comms Bus Unix socket (`run/agent.sock`, overridable by `AGENT_SOCK`).
+    /// Comms Bus Unix socket (`run/agent.sock`, overridable by `AGENT_SOCK` via [`Layout::from_env`]).
     #[must_use]
     pub fn socket_path(&self) -> PathBuf {
-        std::env::var_os("AGENT_SOCK")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        self.socket_override
+            .clone()
             .unwrap_or_else(|| self.run_dir().join("agent.sock"))
     }
 

@@ -230,3 +230,31 @@ fn layer0_rolls_back_hung_binary_that_misses_ready_timeout_and_ctl_promote_guard
     drop(_guard);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn selftest_ignores_inherited_agent_sock_and_preserves_live_socket() {
+    let layout = temp_layout("selftest-isolation");
+    let bin = agent_bin();
+    let sentinel = layout.socket_path();
+    fs::create_dir_all(sentinel.parent().expect("parent")).expect("dir");
+    fs::write(&sentinel, b"live-socket-sentinel").expect("write sentinel");
+
+    let out = Command::new(&bin)
+        .arg("selftest")
+        .env("AGENT_ROOT", layout.root())
+        .env("AGENT_SOCK", &sentinel)
+        .output()
+        .expect("run selftest");
+    assert!(
+        out.status.success(),
+        "selftest failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SELFTEST_OK"));
+    assert_eq!(
+        fs::read(&sentinel).expect("sentinel must still exist"),
+        b"live-socket-sentinel"
+    );
+
+    let _ = fs::remove_dir_all(layout.root());
+}

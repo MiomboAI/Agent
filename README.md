@@ -19,10 +19,10 @@ Start from a simple thought experiment: *suppose the underlying model is fully t
 | Engine (`AGENT_ENGINE`) | Mode | Notes |
 | --- | --- | --- |
 | `agy` | `--dangerously-skip-permissions` | JSON one-shot, `--conversation` resume |
-| `claude` | `--dangerously-skip-permissions` (or `AGENT_CLAUDE_PERMISSION_MODE`) | JSON one-shot, `--resume` |
+| `claude` | `--dangerously-skip-permissions` (`--allowedTools` under `root`, or `AGENT_CLAUDE_PERMISSION_MODE`) | JSON one-shot, `--resume` |
 | `codex` | `--dangerously-bypass-approvals-and-sandbox` | JSONL stream, `exec resume` |
 | `pi` | `--approve` (native tools enabled) | JSONL stream, `--session` resume |
-| `kimi` | `--auto` | `stream-json`, `-S` resume |
+| `kimi` | Headless `-p` (native tools enabled) | `stream-json`, `-S` resume |
 | `grok` | `--always-approve` | JSON one-shot, `--resume` |
 | `muse` | `--yolo` | JSONL stream, `--session-id` resume |
 | `command` | Pluggable `AGENT_COMMAND` | Prompt on stdin; stdout plain text or `{"response","session_id"}` |

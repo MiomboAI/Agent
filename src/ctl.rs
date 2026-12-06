@@ -248,12 +248,18 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
     }
 
     if !skip_selftest {
-        let out = Command::new(&bin).arg("selftest").output().map_err(|err| {
-            Error::boot(format!(
-                "running candidate selftest {}: {err}",
-                bin.display()
-            ))
-        })?;
+        let out = Command::new(&bin)
+            .arg("selftest")
+            .env_remove("AGENT_ROOT")
+            .env_remove("AGENT_SOCK")
+            .env_remove("AGENT_ENV_FILE")
+            .output()
+            .map_err(|err| {
+                Error::boot(format!(
+                    "running candidate selftest {}: {err}",
+                    bin.display()
+                ))
+            })?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || !stdout.contains("SELFTEST_OK") {
             let stderr = String::from_utf8_lossy(&out.stderr);
