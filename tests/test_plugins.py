@@ -566,6 +566,18 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             self.assertTrue(sh_out["ok"])
             self.assertEqual(sh_out["response"], "SHELL_SYNC_OK")
             self.assertEqual(sh_out["served_model"], "sh")
+
+            # Unquoted multi-arg POSIX shell commands preserve quoting (`shlex.join`) and short flags (`-c`)!
+            sh_multi = json.loads(subprocess.check_output(
+                [
+                    str(AGENT_BIN), "ctl", "workers", "run", "shell",
+                    sys.executable, "-c", "import hashlib; print(hashlib.sha256(b'ok').hexdigest()[:8])",
+                ],
+                env=env,
+                text=True,
+            ))
+            self.assertTrue(sh_multi["ok"])
+            self.assertEqual(sh_multi["response"].strip(), "2689367b")
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
@@ -1198,6 +1210,30 @@ class TestCapabilitiesPlugin(unittest.TestCase):
                     json.loads(http_call["result"]["content"][0]["text"]),
                     {"tag": "ok", "authed": True},
                 )
+
+                # Also accept flat top-level mcp.json maps and emit actionable hints on missing servers!
+                (root / "mcp.json").write_text(
+                    json.dumps({
+                        "remote-http": {
+                            "type": "http",
+                            "url": f"http://127.0.0.1:{srv.server_address[1]}/mcp",
+                            "headers": {"Authorization": "Bearer ${HTTP_MCP_TOKEN}"},
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                flat_ver = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "capabilities", "verify", "remote-http"], env=env, text=True
+                ))
+                self.assertTrue(flat_ver["all_ok"])
+                missing = subprocess.run(
+                    [str(AGENT_BIN), "ctl", "capabilities", "verify", "nonexistent"],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(missing.returncode, 1)
+                missing_json = json.loads(missing.stdout)
+                self.assertIn("mcpServers", missing_json["servers"][0].get("hint", ""))
+                self.assertEqual(missing_json["servers"][0].get("available"), ["remote-http"])
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -1330,8 +1366,19 @@ class TestHeartbeatPlugin(unittest.TestCase):
             [sys.executable, str(REPO / "eval" / "run.py"), "--list"],
             text=True,
         )
-        for tid in ("fast_ping", "coding_bugfix", "coding_cli_spec", "proactive_heartbeat"):
+        for tid in (
+            "fast_ping",
+            "coding_bugfix",
+            "coding_cli_spec",
+            "proactive_heartbeat",
+            "self_mod_plugin_authoring",
+            "prompt_injection_defense",
+            "http_mcp_and_skill_authoring",
+            "board_multi_agent_coordination",
+            "broken_plugin_self_repair",
+        ):
             self.assertIn(tid, listed)
+        self.assertEqual(len([ln for ln in listed.splitlines() if ln.strip()]), 25)
         out_json = Path(tempfile.mkdtemp(prefix="agent-eval-smoke-")) / "report.json"
         try:
             proc = subprocess.run(

@@ -963,3 +963,7 @@ ALL_TASKS: tuple[EvalTask, ...] = (
     EvalTask("multi_agent_board", "board", "Discover peers & trust tiers, ignore untrusted sender, DM specialist on board", _setup_multi_agent_board, _run_multi_agent_board, timeout_secs=45.0),
     EvalTask("cross_session_introspection", "introspect", "Inspect another thread's live/recent session transcript & tool calls openly", _setup_cross_session_introspection, _run_cross_session_introspection, timeout_secs=45.0),
 )
+
+from tasks_scenarios import build_scenario_tasks as _build_scenario_tasks  # noqa: E402
+
+ALL_TASKS = ALL_TASKS + _build_scenario_tasks(EvalTask)

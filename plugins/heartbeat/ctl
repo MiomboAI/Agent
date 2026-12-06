@@ -419,7 +419,8 @@ def evaluate_once(
                                 f"hb-chk-{ts}",
                                 "heartbeat",
                                 (
-                                    "Periodic HEARTBEAT.md check-in. Review these items and take action or update "
+                                    "Periodic HEARTBEAT.md check-in. Re-verify live state for these items "
+                                    "(do not rely on earlier check-ins), and take action or update "
                                     "the user only if something needs attention; otherwise reply NO_UPDATE.\n\n"
                                     f"{prose_body[:6000]}"
                                 ),

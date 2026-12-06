@@ -8,7 +8,7 @@ and zero idle MCP RAM) and complete cross-CLI visibility:
   - mcps                                List configured MCP servers (secrets redacted, binary check)
   - verify [server] [--timeout SECS]    Live JSON-RPC initialize + tools/list health probe
   - mcp-tools <server>                  Inspect tool names, descriptions, and input schemas
-  - mcp-call <server> <tool> [json]     Invoke any stdio MCP tool directly (works from any CLI)
+  - mcp-call <server> <tool> [json]     Invoke any stdio/HTTP MCP tool directly (works from any CLI)
   - doctor [--probe]                    Full visibility & installation health report
 """
 
@@ -224,7 +224,16 @@ def _normalize_mcp_entry(
     return None
 
 
-def _load_mcp_file(path: Path, source: str, kind: str) -> list[dict[str, Any]]:
+def _is_mcp_server_obj(val: Any) -> bool:
+    return isinstance(val, dict) and any(
+        isinstance(val.get(k), str) and str(val.get(k)).strip()
+        for k in ("command", "url", "serverUrl", "httpUrl")
+    )
+
+
+def _load_mcp_file(
+    path: Path, source: str, kind: str, warnings: list[str] | None = None
+) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     try:
@@ -235,13 +244,21 @@ def _load_mcp_file(path: Path, source: str, kind: str) -> list[dict[str, Any]]:
             data = tomllib.loads(raw)
         else:
             data = json.loads(raw)
-    except Exception:
+    except Exception as exc:
+        if warnings is not None:
+            warnings.append(f"invalid {path}: {exc}")
         return []
     if not isinstance(data, dict):
+        if warnings is not None:
+            warnings.append(f"invalid {path}: expected JSON object")
         return []
     block = data.get("mcpServers") or data.get("mcp_servers") or data.get("servers")
     if not isinstance(block, dict):
-        return []
+        # Also accept flat top-level server maps like {"orders": {"url": "...", "headers": {...}}}.
+        flat = {k: v for k, v in data.items() if _is_mcp_server_obj(v)}
+        if not flat:
+            return []
+        block = flat
     out: list[dict[str, Any]] = []
     for name, cfg in block.items():
         if isinstance(cfg, dict):
@@ -251,7 +268,9 @@ def _load_mcp_file(path: Path, source: str, kind: str) -> list[dict[str, Any]]:
     return out
 
 
-def discover_mcps(root: Path) -> dict[str, dict[str, Any]]:
+def discover_mcps(
+    root: Path, warnings: list[str] | None = None
+) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     sources: list[tuple[str, Path, str]] = [
         ("instance", root / "mcp.json", "json"),
@@ -271,7 +290,7 @@ def discover_mcps(root: Path) -> dict[str, dict[str, Any]]:
         ])
 
     for label, path, kind in sources:
-        for entry in _load_mcp_file(path, label, kind):
+        for entry in _load_mcp_file(path, label, kind, warnings=warnings):
             if entry["name"] not in found:
                 found[entry["name"]] = entry
     return found
@@ -547,8 +566,8 @@ def usage() -> str:
         "  skill <name>                        Read full SKILL.md content for one skill\n"
         "  mcps                                List configured MCP servers (secrets redacted)\n"
         "  verify [server] [--timeout SECS]    Live JSON-RPC handshake + tools/list health check\n"
-        "  mcp-tools <server> [--timeout S]    List full tool schemas for one stdio MCP server\n"
-        "  mcp-call <server> <tool> [json]     Call a tool on a stdio MCP server directly\n"
+        "  mcp-tools <server> [--timeout S]    List full tool schemas for one stdio/HTTP MCP server\n"
+        "  mcp-call <server> <tool> [json]     Call a tool on a stdio/HTTP MCP server directly\n"
         "  doctor [--probe]                    Full skills + MCP visibility & health report\n"
     )
 
@@ -589,13 +608,17 @@ def main() -> int:
             content = Path(match["path"]).read_text(encoding="utf-8", errors="replace")
             print(json.dumps({**match, "content": content}, indent=2, ensure_ascii=False))
         elif cmd == "mcps":
-            mcps = discover_mcps(root)
+            mcp_warnings: list[str] = []
+            mcps = discover_mcps(root, warnings=mcp_warnings)
             rows = [public_mcp_view(mcps[k]) for k in sorted(mcps)]
-            print(json.dumps({
+            payload: dict[str, Any] = {
                 "instance_mcp_config": str(root / "mcp.json"),
                 "count": len(rows),
                 "mcps": rows,
-            }, indent=2, ensure_ascii=False))
+            }
+            if mcp_warnings:
+                payload["warnings"] = mcp_warnings
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         elif cmd == "verify":
             timeout = DEFAULT_MCP_TIMEOUT_SECS
             names: list[str] = []
@@ -607,16 +630,29 @@ def main() -> int:
                 else:
                     names.append(rest[i])
                     i += 1
-            mcps = discover_mcps(root)
+            mcp_warnings = []
+            mcps = discover_mcps(root, warnings=mcp_warnings)
             selected = names if names else sorted(mcps)
             results = []
             for n in selected:
                 if n not in mcps:
-                    results.append({"name": n, "status": "not_found"})
+                    results.append({
+                        "name": n,
+                        "status": "not_found",
+                        "available": sorted(mcps),
+                        "hint": (
+                            'Configure in $AGENT_ROOT/mcp.json as '
+                            '{"mcpServers": {"<name>": {"url": "http://...", "headers": {...}}}} '
+                            'or {"mcpServers": {"<name>": {"command": "...", "args": [...]}}}'
+                        ),
+                    })
                 else:
                     results.append(probe_mcp_server(mcps[n], root, timeout))
             all_ok = all(r.get("status") in ("ok", "configured_http") for r in results)
-            print(json.dumps({"all_ok": all_ok, "servers": results}, indent=2, ensure_ascii=False))
+            out_verify: dict[str, Any] = {"all_ok": all_ok, "servers": results}
+            if mcp_warnings:
+                out_verify["warnings"] = mcp_warnings
+            print(json.dumps(out_verify, indent=2, ensure_ascii=False))
             return 0 if all_ok else 1
         elif cmd == "mcp-tools":
             if not rest:
@@ -667,13 +703,15 @@ def main() -> int:
         elif cmd == "doctor":
             probe = "--probe" in rest
             skills, warnings = discover_skills(root)
-            mcps = discover_mcps(root)
+            mcp_warnings = []
+            mcps = discover_mcps(root, warnings=mcp_warnings)
             mcp_rows = [
                 probe_mcp_server(mcps[k], root, DEFAULT_MCP_TIMEOUT_SECS) if probe else public_mcp_view(mcps[k])
                 for k in sorted(mcps)
             ]
             healthy = (
                 not warnings
+                and not mcp_warnings
                 and all(
                     (r.get("status") in ("ok", "configured_http") if probe else r.get("installed", False))
                     for r in mcp_rows
@@ -684,6 +722,7 @@ def main() -> int:
                 "skill_count": len(skills),
                 "skills": [s["name"] for s in skills],
                 "skill_warnings": warnings,
+                "mcp_warnings": mcp_warnings,
                 "mcp_count": len(mcp_rows),
                 "mcps": mcp_rows,
             }, indent=2, ensure_ascii=False))

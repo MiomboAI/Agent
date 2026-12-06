@@ -16,5 +16,5 @@
     "mcp-call",
     "doctor"
   ],
-  "prompt_hint": "Skills & MCP (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`): file-native `$AGENT_ROOT/skills/` and `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` expansion (stdio & HTTP)."
+  "prompt_hint": "Skills & MCP (`agent ctl capabilities <cmd>`): `skills [q]`, `skill <name>`, `mcps`, `verify [srv]`, `mcp-tools <srv>`, `mcp-call <srv> <tool> '<json>'`, `doctor`. Config: `$AGENT_ROOT/mcp.json` (`{\"mcpServers\":{\"<name>\":{\"url\"|\"command\":...}}}`, `${ENV_VAR}` expansion, stdio & HTTP) and `$AGENT_ROOT/skills/<name>/SKILL.md`."
 }

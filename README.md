@@ -35,12 +35,12 @@
 
 ## Isolated Eval Suite (`eval/`)
 
-Run 15 deterministic isolated benchmark & correctness tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive heartbeat, zero-LLM heartbeat probes, live self-introspection, multi-agent board discovery/trust/DM, and open cross-session transcript introspection) against any engine:
+Run 25 deterministic isolated benchmark & real-world scenario tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live stdio/HTTP MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive & zero-LLM heartbeat probes, live self-introspection, multi-agent board discovery/trust/live coordination, open cross-session transcript introspection, self-mod plugin authoring & `ctl check` self-repair, indirect prompt-injection defense, multi-turn stateful coding, concurrent thread isolation, recurring timer + self-cancel, multi-file production log triage, and L0 `memory.md` reconciliation with `[seq N]` citations) against any engine:
 
 ```sh
 python3 eval/run.py --list
 python3 eval/run.py --engine openai --model gpt-oss-120b --api-url https://api.cerebras.ai/v1 --api-key-env CEREBRAS_API_KEY --out /tmp/eval.json
-python3 eval/run.py --engine pi --model cerebras/gpt-oss-120b --effort low --compare /tmp/eval.json
+python3 eval/run.py --engine anthropic --model qwen4-max --compare /tmp/eval.json --keep-failed-dir /tmp/eval-failed
 ```
 
 See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Python, Node, Bash, or Rust.

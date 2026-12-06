@@ -38,9 +38,9 @@ pub(super) fn execute_one_tool(call: &ToolCall, req: &TurnRequest<'_>, layout: &
         );
     }
     match call.name.as_str() {
-        "read" => execute_read(&call.input, req.workdir),
-        "edit" => execute_edit(&call.input, req.workdir),
-        "write" => execute_write(&call.input, req.workdir),
+        "read" => execute_read(&call.input, req.workdir, layout.root(), req.env),
+        "edit" => execute_edit(&call.input, req.workdir, layout.root(), req.env),
+        "write" => execute_write(&call.input, req.workdir, layout.root(), req.env),
         "bash" => execute_bash(&call.input, req, layout),
         other => format!(
             "error: unknown tool {other:?}; available tools are `read`, `edit`, `write`, `bash`"
@@ -48,8 +48,48 @@ pub(super) fn execute_one_tool(call: &ToolCall, req: &TurnRequest<'_>, layout: &
     }
 }
 
-fn resolve_path(workdir: &Path, raw: &str) -> PathBuf {
-    let p = Path::new(raw);
+fn env_lookup(env: &[(String, String)], key: &str) -> Option<String> {
+    env.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var(key).ok())
+        .filter(|v| !v.is_empty())
+}
+
+fn expand_path_vars(
+    raw: &str,
+    workdir: &Path,
+    agent_root: &Path,
+    env: &[(String, String)],
+) -> String {
+    let trimmed = raw.trim();
+    let mut s = if trimmed == "~" {
+        env_lookup(env, "HOME").unwrap_or_else(|| trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        match env_lookup(env, "HOME") {
+            Some(home) => format!("{home}/{rest}"),
+            None => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let root_str = agent_root.to_string_lossy();
+    let work_str = workdir.to_string_lossy();
+    s = s
+        .replace("${AGENT_ROOT}", &root_str)
+        .replace("$AGENT_ROOT", &root_str)
+        .replace("${AGENT_WORKDIR}", &work_str)
+        .replace("$AGENT_WORKDIR", &work_str);
+    if let Some(home) = env_lookup(env, "HOME") {
+        s = s.replace("${HOME}", &home).replace("$HOME", &home);
+    }
+    s
+}
+
+fn resolve_path(workdir: &Path, agent_root: &Path, env: &[(String, String)], raw: &str) -> PathBuf {
+    let expanded = expand_path_vars(raw, workdir, agent_root, env);
+    let p = Path::new(&expanded);
     if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -57,11 +97,16 @@ fn resolve_path(workdir: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn execute_read(input: &Value, workdir: &Path) -> String {
+fn execute_read(
+    input: &Value,
+    workdir: &Path,
+    agent_root: &Path,
+    env: &[(String, String)],
+) -> String {
     let Some(raw_path) = input.get("path").and_then(Value::as_str) else {
         return "error: `read` requires string `path`".into();
     };
-    let path = resolve_path(workdir, raw_path);
+    let path = resolve_path(workdir, agent_root, env, raw_path);
     let content = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) => return format!("error reading {}: {err}", path.display()),
@@ -101,7 +146,12 @@ fn execute_read(input: &Value, workdir: &Path) -> String {
     out
 }
 
-fn execute_edit(input: &Value, workdir: &Path) -> String {
+fn execute_edit(
+    input: &Value,
+    workdir: &Path,
+    agent_root: &Path,
+    env: &[(String, String)],
+) -> String {
     let Some(raw_path) = input.get("path").and_then(Value::as_str) else {
         return "error: `edit` requires string `path`".into();
     };
@@ -115,7 +165,7 @@ fn execute_edit(input: &Value, workdir: &Path) -> String {
         return "error: `old_text` must be non-empty (use `write` to create/replace a full file)"
             .into();
     }
-    let path = resolve_path(workdir, raw_path);
+    let path = resolve_path(workdir, agent_root, env, raw_path);
     let content = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) => return format!("error reading {}: {err}", path.display()),
@@ -135,26 +185,46 @@ fn execute_edit(input: &Value, workdir: &Path) -> String {
     }
     let updated = content.replacen(old_text, new_text, 1);
     match write_workspace_atomic(&path, updated.as_bytes()) {
-        Ok(()) => format!("edited {} ({} bytes)", raw_path, updated.len()),
+        Ok(()) => {
+            let label = if raw_path.contains('$') || raw_path.starts_with('~') {
+                path.display().to_string()
+            } else {
+                raw_path.to_string()
+            };
+            format!("edited {label} ({} bytes)", updated.len())
+        }
         Err(err) => format!("error writing {}: {err}", path.display()),
     }
 }
 
-fn execute_write(input: &Value, workdir: &Path) -> String {
+fn execute_write(
+    input: &Value,
+    workdir: &Path,
+    agent_root: &Path,
+    env: &[(String, String)],
+) -> String {
     let Some(raw_path) = input.get("path").and_then(Value::as_str) else {
         return "error: `write` requires string `path`".into();
     };
     let Some(content) = input.get("content").and_then(Value::as_str) else {
         return "error: `write` requires string `content`".into();
     };
-    let path = resolve_path(workdir, raw_path);
+    let path = resolve_path(workdir, agent_root, env, raw_path);
     match write_workspace_atomic(&path, content.as_bytes()) {
-        Ok(()) => format!("wrote {} ({} bytes)", raw_path, content.len()),
+        Ok(()) => {
+            let label = if raw_path.contains('$') || raw_path.starts_with('~') {
+                path.display().to_string()
+            } else {
+                raw_path.to_string()
+            };
+            format!("wrote {label} ({} bytes)", content.len())
+        }
         Err(err) => format!("error writing {}: {err}", path.display()),
     }
 }
 
-/// Atomic workspace file write preserving existing permissions (e.g. executable scripts) or `0644`.
+/// Atomic workspace file write preserving existing permissions (e.g. executable scripts),
+/// auto-marking new shebang (`#!`) scripts `0755`, or defaulting to `0644`.
 fn write_workspace_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let existing_mode = fs::metadata(path)
         .ok()
@@ -165,7 +235,12 @@ fn write_workspace_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let mode = existing_mode.unwrap_or(0o644);
+    let default_mode = if bytes.starts_with(b"#!") {
+        0o755
+    } else {
+        0o644
+    };
+    let mode = existing_mode.unwrap_or(default_mode);
     let tmp = parent.join(format!(
         ".{name}.{}.{}.tmp",
         std::process::id(),
@@ -460,4 +535,67 @@ pub(super) fn truncate_chars(s: &str, max_bytes: usize) -> &str {
         return s;
     }
     &s[..s.floor_char_boundary(max_bytes)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_path_expands_agent_root_workdir_and_home() {
+        let work = Path::new("/tmp/work");
+        let root = Path::new("/tmp/agent-root");
+        let env = vec![("HOME".to_string(), "/home/tester".to_string())];
+        assert_eq!(
+            resolve_path(work, root, &env, "$AGENT_ROOT/mcp.json"),
+            PathBuf::from("/tmp/agent-root/mcp.json")
+        );
+        assert_eq!(
+            resolve_path(work, root, &env, "${AGENT_ROOT}/skills/x/SKILL.md"),
+            PathBuf::from("/tmp/agent-root/skills/x/SKILL.md")
+        );
+        assert_eq!(
+            resolve_path(work, root, &env, "$AGENT_WORKDIR/foo.py"),
+            PathBuf::from("/tmp/work/foo.py")
+        );
+        assert_eq!(
+            resolve_path(work, root, &env, "~/notes.md"),
+            PathBuf::from("/home/tester/notes.md")
+        );
+        assert_eq!(
+            resolve_path(work, root, &env, "rel/file.txt"),
+            PathBuf::from("/tmp/work/rel/file.txt")
+        );
+    }
+
+    #[test]
+    fn write_workspace_atomic_sets_executable_bit_for_new_shebang_scripts() {
+        let dir = std::env::temp_dir().join(format!("agent-write-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let script = dir.join("ctl");
+        write_workspace_atomic(&script, b"#!/usr/bin/env python3\nprint('hi')\n").expect("script");
+        assert_eq!(
+            fs::metadata(&script).expect("meta").permissions().mode() & 0o777,
+            0o755
+        );
+
+        let data = dir.join("config.json");
+        write_workspace_atomic(&data, b"{\"ok\": true}\n").expect("data");
+        assert_eq!(
+            fs::metadata(&data).expect("meta").permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Overwriting preserves existing permissions even if a file already had 0o700.
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).expect("chmod");
+        write_workspace_atomic(&data, b"{\"ok\": false}\n").expect("overwrite");
+        assert_eq!(
+            fs::metadata(&data).expect("meta").permissions().mode() & 0o777,
+            0o700
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
