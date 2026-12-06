@@ -152,19 +152,19 @@ def emit_turn(
 
 
 def run_cli(argv: list[str]) -> str:
-    """Run an engine CLI with /dev/null stdin; exit with its stderr on failure."""
+    """Run an engine CLI with /dev/null stdin, streaming stderr live to the caller."""
     workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
     proc = subprocess.run(
         argv,
         cwd=workdir,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
         text=True,
     )
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout).strip()[-500:]
-        sys.stderr.write(f"engine exited with code {proc.returncode}: {argv[0]}: {tail}\n")
+        tail = (proc.stdout or "").strip()[-500:]
+        detail = f": {tail}" if tail else ""
+        sys.stderr.write(f"engine exited with code {proc.returncode}: {argv[0]}{detail}\n")
         sys.exit(proc.returncode or 1)
     return proc.stdout
 

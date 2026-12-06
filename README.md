@@ -19,11 +19,13 @@
 
 ## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
 
-- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`--dangerously-bypass-approvals-and-sandbox`), `pi` (`--approve`), `kimi` (headless `-p`), `grok` (`--always-approve`), `muse` (`--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`).
+- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`--dangerously-bypass-approvals-and-sandbox`), `pi` (`--approve`), `kimi` (headless `-p`), `grok` (`--always-approve`), `muse` (`--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as parallel `tmux` workers.
 - **Comms (`plugins/comms/`):**
   - `cli` — interactive local terminal chat (`agent plugin cli`).
   - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).
-- **Memory (`plugins/memory/`):** SQLite FTS5 + read-only SQL closed-loop search (`agent ctl memory ...`).
+- **Tools (`plugins/<name>/ctl`):**
+  - `memory` — SQLite FTS5 + read-only SQL closed-loop search (`agent ctl memory ...`).
+  - `workers` — parallel multi-CLI `tmux` worker orchestrator (`agent ctl workers spawn|run|list|peek|read|kill`) reusing `plugins/engines/<name>/run` with env isolation and automatic `state/inbox/` wake-up signals on completion.
 
 See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Python, Node, Bash, or Rust.
 
@@ -32,7 +34,7 @@ See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Pyth
 ```sh
 cargo build --release
 ./target/release/agent selftest   # offline check -> SELFTEST_OK
-./target/release/agent plugins    # list discovered engine and comms plugins
+./target/release/agent plugins    # list discovered engine, comms, and tool plugins
 ```
 
 ### Local Trial (No Slack Required)

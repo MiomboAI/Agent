@@ -1,0 +1,17 @@
+{
+  "name": "workers",
+  "kind": "tool",
+  "runtime": "python3",
+  "description": "Parallel multi-CLI tmux worker orchestrator reusing plugins/engines/<name>/run with env isolation and automatic inbox completion signals",
+  "entrypoints": {
+    "ctl": "ctl"
+  },
+  "commands": [
+    "spawn",
+    "run",
+    "list",
+    "peek",
+    "read",
+    "kill"
+  ]
+}

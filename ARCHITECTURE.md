@@ -35,7 +35,7 @@ Three Rust crates (`serde`, `serde_json`, `signal-hook`), zero async runtime, ze
 | `src/engine.rs` | Universal `PluginEngine` (stdin prompt → stdout JSON or plain text, capped pipes, timeout) + `MockEngine`. |
 | `src/kernel.rs` | Inbox & timer polling loop, per-address FIFO workers, L0 `memory.md` + identity/system bootstrap, empty-reply single retry, L2 verbatim logging, outbox delivery, `run/reload` graceful drain (`EXIT_RELOAD = 75`). |
 | `src/boot.rs` | Layer 0 watchdog: `bin/current` ↔ `bin/previous`, `run/ready` PID check, automatic rollback + stderr report into `state/inbox/`. |
-| `src/ctl.rs` | Direct spool control (`status`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and passthrough dispatch to `plugins/comms/<name>/ctl` and `plugins/memory/ctl`. |
+| `src/ctl.rs` | Direct spool control (`status`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and generic passthrough dispatch to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, etc.). |
 | `src/main.rs` | Multicall CLI: `boot`, `kernel`, `plugin`, `plugins`, `ctl`, `selftest`. |
 
 ## On-Disk Layout
@@ -62,5 +62,7 @@ Three Rust crates (`serde`, `serde_json`, `signal-hook`), zero async runtime, ze
     ├── memory/
     │   ├── events.jsonl       # L2 lossless immutable verbatim event log ($0 ingest)
     │   └── index.sqlite       # L1 deterministic rebuildable SQLite FTS5 index
+    ├── workers/
+    │   └── <name>/            # Parallel multi-CLI tmux worker state (meta.json, prompt.txt, result.json, output.log)
     └── last-promote.json      # Rollback notification target
 ```

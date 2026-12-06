@@ -65,7 +65,11 @@ plugins/comms/telegram/
 
 ---
 
-## 3. Memory Plugin (`plugins/memory/ctl`)
+## 3. Standalone Tool Plugins (`plugins/<name>/ctl`)
+
+Any executable `plugins/<name>/ctl` with a `plugin.json` manifest is automatically discovered by `agent plugins` and dispatched by `agent ctl <name> <args...>` with zero Rust changes. Two tool plugins ship built in:
+
+### Memory Plugin (`plugins/memory/ctl`)
 
 Invoked by `agent ctl memory <subcommand>`:
 - `search <fts5-query> [--addr A] [--limit N]` — BM25-ranked FTS5 snippets with `seq` pointers
@@ -73,3 +77,14 @@ Invoked by `agent ctl memory <subcommand>`:
 - `sessions [--limit N] [--since ISO]` — conversation summary table
 - `sql "<SELECT ...>"` — read-only SQLite query over `events` and `events_fts`
 - `describe` / `rebuild` — schema summary and full index rebuild from immutable `state/memory/events.jsonl`
+
+### Multi-CLI `tmux` Workers Plugin (`plugins/workers/ctl`)
+
+`AGENT_ENGINE` only fixes the front-end coordinator brain. `agent ctl workers` lets the agent spin up any number of coding CLIs (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`, or custom engines) simultaneously in parallel detached `tmux` sessions, reusing `plugins/engines/<name>/run` with front-end model env scrubbing (`AGENT_MODEL` / `AGENT_EFFORT` never leak into heterogeneous workers):
+
+- `spawn <engine> <prompt...> [--name X] [--cwd DIR] [--model M] [--effort E] [--session ID] [--resume WORKER] [--addr A] [--no-notify] [--timeout SECS]` — starts `<engine>` in a detached `tmux` session (`w-<root6>-<name>`), streams live stderr to the pane and `state/workers/<name>/output.log`, writes structured JSON to `result.json`, and drops a wake-up signal into `state/inbox/` when finished
+- `run <engine> <prompt...> [--cwd DIR] [--model M] [--effort E] [--session ID]` — synchronous one-shot sub-call to any engine plugin
+- `list [--running]` — list all workers with live `tmux` status and available engines
+- `peek <name> [--lines N]` — capture live `tmux` pane output (or log tail after exit)
+- `read <name>` — inspect full `meta.json` + verbatim `result.json`
+- `kill <name>` — stop a running worker's `tmux` session cleanly without spurious alerts

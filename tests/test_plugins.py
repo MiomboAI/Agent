@@ -406,5 +406,246 @@ class TestAllSevenEnginePlugins(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestParallelMultiCliWorkers(unittest.TestCase):
+    def test_workers_run_scrubs_frontend_model_and_supports_override(self) -> None:
+        self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-wrk-run-"))
+        try:
+            plugins_dir = root / "plugins"
+            eng_dir = plugins_dir / "engines" / "echoeng"
+            eng_dir.mkdir(parents=True)
+            runner = eng_dir / "run"
+            runner.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "print(json.dumps({\n"
+                "    'response': f'model={os.environ.get(\"AGENT_MODEL\", \"DEFAULT\")}|prompt={prompt}',\n"
+                "    'session_id': 'sid-sync-1',\n"
+                "    'served_model': os.environ.get('AGENT_MODEL') or 'echo-default',\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            runner.chmod(0o755)
+            # Symlink real workers plugin into this test plugins_dir
+            (plugins_dir / "workers").symlink_to(REPO / "plugins" / "workers")
+            (plugins_dir / "lib").symlink_to(REPO / "plugins" / "lib")
+
+            (root / ".env").write_text(
+                "AGENT_ENGINE=agy\nAGENT_MODEL=Gemini 4 Neon (High)\nAGENT_EFFORT=high\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.update({
+                "AGENT_ROOT": str(root),
+                "AGENT_PLUGINS_DIR": str(plugins_dir),
+                "AGENT_ENGINE": "agy",
+                "AGENT_MODEL": "Gemini 4 Neon (High)",
+                "AGENT_EFFORT": "high",
+            })
+
+            # Without --model, front-end AGENT_MODEL MUST be scrubbed!
+            out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "run", "echoeng", "hello world"],
+                env=env,
+                text=True,
+            ))
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["response"], "model=DEFAULT|prompt=hello world")
+            self.assertEqual(out["served_model"], "echo-default")
+
+            # With explicit --model, override MUST pass through!
+            out2 = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "run", "echoeng", "--model", "custom-x", "hi"],
+                env=env,
+                text=True,
+            ))
+            self.assertEqual(out2["response"], "model=custom-x|prompt=hi")
+            self.assertEqual(out2["served_model"], "custom-x")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux required for parallel worker test")
+    def test_four_parallel_cli_tmux_workers_notify_kernel_resume_and_kill(self) -> None:
+        self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-wrk-tmux-"))
+        kernel_proc: subprocess.Popen[str] | None = None
+        spawned_sessions: list[str] = []
+        try:
+            # Create fake shims for 4 distinct CLIs: claude, codex, kimi, agy
+            shims_dir = root / "shims"
+            shims_dir.mkdir(parents=True)
+            timing_dir = root / "timings"
+            timing_dir.mkdir(parents=True)
+
+            cli_specs = [
+                ("claude", "CLAUDE_BIN", "claude-sonnet-5-5",
+                 '{"result":"claude-done","session_id":"sid-claude-1","modelUsage":{"claude-sonnet-5-5":{}}}'),
+                ("codex", "CODEX_BIN", "gpt-6.1-sol",
+                 '{"type":"thread.started","thread_id":"sid-codex-1"}\\n{"type":"item.completed","item":{"type":"agent_message","text":"codex-done"}}'),
+                ("kimi", "KIMI_BIN", "kimi-code/k3",
+                 '{"role":"assistant","content":"kimi-done"}\\n{"type":"session.resume_hint","session_id":"sid-kimi-1"}'),
+                ("agy", "AGY_BIN", "Gemini 4 Neon (High)",
+                 '{"status":"SUCCESS","response":"agy-done","conversation_id":"sid-agy-1"}'),
+            ]
+
+            env = os.environ.copy()
+            env.update({
+                "AGENT_ROOT": str(root),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "AGENT_ADDR": "cli:coord",
+                # Deliberately set a front-end model that would break other CLIs if leaked!
+                "AGENT_ENGINE": "pi",
+                "AGENT_MODEL": "zai/glm-5.3-flash",
+            })
+
+            for eng, bin_var, default_model, stdout_payload in cli_specs:
+                shim = shims_dir / f"fake-{eng}"
+                shim.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys, time\n"
+                    f"t0 = time.time()\n"
+                    f"sys.stderr.write('progress from {eng}\\n')\n"
+                    "sys.stderr.flush()\n"
+                    "time.sleep(0.35)\n"
+                    "t1 = time.time()\n"
+                    f"open({str(timing_dir / (eng + '.json'))!r}, 'a').write(json.dumps({{'argv': sys.argv[1:], 't0': t0, 't1': t1, 'leaked_model': os.environ.get('AGENT_MODEL')}}) + '\\n')\n"
+                    f"sys.stdout.write('{stdout_payload}\\n')\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
+                env[bin_var] = str(shim)
+
+            # Start real Rust microkernel (--mock) to receive worker completion signals!
+            kernel_proc = subprocess.Popen(
+                [str(AGENT_BIN), "kernel", "--mock"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.time() + 5.0
+            while not (root / "run" / "ready").exists() and time.time() < deadline:
+                time.sleep(0.03)
+            self.assertTrue((root / "run" / "ready").exists())
+
+            # Spawn all 4 CLIs simultaneously in parallel tmux sessions!
+            t_start = time.time()
+            for eng, _, _, _ in cli_specs:
+                res = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "workers", "spawn", eng, f"work for {eng}", "--name", f"job-{eng}"],
+                    env=env,
+                    text=True,
+                ))
+                self.assertTrue(res["spawned"])
+                spawned_sessions.append(res["tmux_session"])
+
+            # Wait for all 4 completion signals to flow through inbox -> kernel -> outbox/cli!
+            outbox = root / "state" / "outbox" / "cli"
+            deadline = time.time() + 10.0
+            replies: list[dict] = []
+            while time.time() < deadline:
+                if outbox.is_dir():
+                    files = sorted(p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+                    if len(files) >= 4:
+                        replies = [json.loads(p.read_text(encoding="utf-8")) for p in files]
+                        break
+                time.sleep(0.05)
+            elapsed = time.time() - t_start
+            self.assertEqual(len(replies), 4, f"expected 4 wake-up replies from kernel, got {len(replies)}")
+
+            # Verify genuine concurrency: each slept 0.35s, so overlapping intervals must intersect!
+            intervals = []
+            for eng, _, default_model, _ in cli_specs:
+                rec = json.loads((timing_dir / f"{eng}.json").read_text(encoding="utf-8").splitlines()[0])
+                intervals.append((rec["t0"], rec["t1"]))
+                self.assertIsNone(rec["leaked_model"], f"{eng} leaked front-end AGENT_MODEL")
+                self.assertIn(default_model, " ".join(rec["argv"]), f"{eng} did not use default model {default_model}")
+            latest_start = max(t0 for t0, _ in intervals)
+            earliest_end = min(t1 for _, t1 in intervals)
+            self.assertLess(
+                latest_start,
+                earliest_end,
+                f"expected all 4 tmux workers to overlap in parallel (elapsed={elapsed:.2f}s, intervals={intervals})",
+            )
+
+            # Verify list, peek, and read subcommands
+            listed = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "list"], env=env, text=True
+            ))
+            by_name = {w["name"]: w for w in listed["workers"]}
+            for eng, _, _, _ in cli_specs:
+                self.assertEqual(by_name[f"job-{eng}"]["status"], "completed")
+                self.assertEqual(by_name[f"job-{eng}"]["session_id"], f"sid-{eng}-1")
+
+            read_cl = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "read", "job-claude"], env=env, text=True
+            ))
+            self.assertEqual(read_cl["result"]["response"], "claude-done")
+
+            peek_cl = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "peek", "job-claude"], env=env, text=True
+            ))
+            self.assertIn("progress from claude", peek_cl["output"])
+
+            # Verify --resume inherits engine + session_id from job-claude!
+            res_resume = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "spawn", "--resume", "job-claude", "--name", "job-claude-2", "--no-notify", "follow up"],
+                env=env,
+                text=True,
+            ))
+            spawned_sessions.append(res_resume["tmux_session"])
+            self.assertEqual(res_resume["engine"], "claude")
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                r2 = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "workers", "read", "job-claude-2"], env=env, text=True
+                ))
+                if r2["meta"]["status"] == "completed":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(r2["meta"]["status"], "completed")
+            claude_runs = [json.loads(line) for line in (timing_dir / "claude.json").read_text(encoding="utf-8").splitlines()]
+            self.assertIn("--resume sid-claude-1", " ".join(claude_runs[-1]["argv"]))
+
+            # Verify `workers kill` cleanly stops a long-running worker without spurious inbox alert!
+            slow_shim = shims_dir / "fake-slow"
+            slow_shim.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            slow_shim.chmod(0o755)
+            env_slow = env.copy()
+            env_slow["KIMI_BIN"] = str(slow_shim)
+            res_slow = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "spawn", "kimi", "--name", "job-slow", "wait forever"],
+                env=env_slow,
+                text=True,
+            ))
+            spawned_sessions.append(res_slow["tmux_session"])
+            time.sleep(0.2)
+            kill_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "kill", "job-slow"], env=env_slow, text=True
+            ))
+            self.assertTrue(kill_out["killed"])
+            self.assertTrue(kill_out["was_live"])
+            time.sleep(0.3)
+            r_slow = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "read", "job-slow"], env=env_slow, text=True
+            ))
+            self.assertEqual(r_slow["meta"]["status"], "killed")
+            self.assertFalse(r_slow["tmux_live"])
+            # Still exactly 4 replies in outbox (no spurious notification for killed worker)
+            outbox_count = len([p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith(".")])
+            self.assertEqual(outbox_count, 4)
+        finally:
+            for sess in spawned_sessions:
+                subprocess.run(["tmux", "kill-session", "-t", sess], stderr=subprocess.DEVNULL)
+            if kernel_proc:
+                kernel_proc.terminate()
+                kernel_proc.wait(timeout=5)
+                for pipe in (kernel_proc.stdout, kernel_proc.stderr):
+                    if pipe:
+                        pipe.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

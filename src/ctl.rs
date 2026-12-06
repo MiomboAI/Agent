@@ -91,11 +91,17 @@ pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
             };
             exec_comms_ctl(layout, plugin, plugin_args)
         }
-        "memory" => exec_memory_ctl(layout, rest),
-        other => Err(Error::msg(format!(
-            "unknown ctl subcommand: {other}\n\n{}",
-            ctl_usage()
-        ))),
+        other => {
+            if is_valid_tool_name(other) {
+                if let Some(ctl) = find_tool_plugin(layout, other, "ctl") {
+                    return exec_tool_ctl(layout, other, &ctl, rest);
+                }
+            }
+            Err(Error::msg(format!(
+                "unknown ctl subcommand: {other}\n\n{}",
+                ctl_usage()
+            )))
+        }
     }
 }
 
@@ -342,17 +348,34 @@ fn exec_comms_ctl(layout: &Layout, plugin_name: &str, args: &[String]) -> Result
     Ok(())
 }
 
-fn exec_memory_ctl(layout: &Layout, args: &[String]) -> Result<()> {
-    let ctl = find_tool_plugin(layout, "memory", "ctl").ok_or_else(|| {
-        Error::msg("memory plugin not found (expected executable plugins/memory/ctl)")
-    })?;
-    let status = Command::new(&ctl)
-        .args(args)
-        .env("AGENT_ROOT", layout.root())
+fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "engines" | "comms" | "lib")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn exec_tool_ctl(
+    layout: &Layout,
+    name: &str,
+    ctl: &std::path::Path,
+    args: &[String],
+) -> Result<()> {
+    let mut cmd = Command::new(ctl);
+    cmd.args(args).env("AGENT_ROOT", layout.root());
+    if std::env::var_os("AGENT_BIN").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("AGENT_BIN", exe);
+        }
+    }
+    let status = cmd
         .status()
         .map_err(|err| Error::msg(format!("executing {}: {err}", ctl.display())))?;
     if !status.success() {
-        return Err(Error::msg(format!("memory plugin exited with {status}")));
+        return Err(Error::msg(format!(
+            "{name} plugin ctl exited with {status}"
+        )));
     }
     Ok(())
 }
@@ -376,6 +399,7 @@ fn ctl_usage() -> &'static str {
        who <plugin>                                      List contacts via comms plugin ctl\n  \
        comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
        memory <search|read|sessions|sql|describe> [...]  Query L1/L2 verbatim event memory\n  \
+       workers <spawn|run|list|peek|read|kill> [...]     Run parallel multi-CLI workers in tmux\n  \
        wake <delay_secs> <prompt...> [--addr <addr>]     Schedule a one-shot wake-up\n  \
        timers                                            List pending wake-ups\n  \
        cancel-timer <id>                                 Cancel a pending wake-up\n  \
