@@ -8,6 +8,7 @@
 //! - **Layer 0 Watchdog** ([`boot`], [`ctl`]): atomic `bin/current` ↔ `bin/previous` promotion
 //!   with `run/ready` verification and automatic rollback crash reporting into `state/inbox/`.
 
+pub mod api_engine;
 pub mod boot;
 pub mod ctl;
 pub mod engine;

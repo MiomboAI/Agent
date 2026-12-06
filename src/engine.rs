@@ -4,6 +4,7 @@
 //! Every engine (`agy`, `claude`, `codex`, `pi`, `kimi`, `grok`, `muse`, or custom)
 //! is an executable plugin at `plugins/engines/<name>/run` (or `AGENT_COMMAND`).
 
+use crate::api_engine::{ApiEngine, ApiProtocol};
 use crate::error::{Error, Result};
 use crate::store::{find_plugin, Layout, PluginKind};
 use serde_json::Value;
@@ -23,7 +24,9 @@ const PIPE_FLUSH_GRACE: Duration = Duration::from_millis(500);
 /// Inputs for one synchronous engine turn.
 #[derive(Debug)]
 pub struct TurnRequest<'a> {
-    /// Complete prompt text delivered on stdin.
+    /// Optional first-turn system context (`identity.md` + system prompt + L0 `memory.md`).
+    pub system: Option<&'a str>,
+    /// User message or signal text.
     pub prompt: &'a str,
     /// Existing engine session ID to resume, if any.
     pub session_id: Option<&'a str>,
@@ -121,12 +124,20 @@ impl Engine for PluginEngine {
         if let Some(sid) = req.session_id {
             env.push(("AGENT_SESSION_ID".into(), sid.to_string()));
         }
+        let full_prompt;
+        let stdin_bytes = match req.system {
+            Some(sys) if !sys.trim().is_empty() => {
+                full_prompt = format!("{}\n\n{}", sys.trim(), req.prompt);
+                full_prompt.as_bytes()
+            }
+            _ => req.prompt.as_bytes(),
+        };
         let stdout = run_subprocess(
             &self.program,
             &self.args,
             req.workdir,
             &env,
-            req.prompt.as_bytes(),
+            stdin_bytes,
             self.timeout,
         )?;
         Ok(parse_plugin_output(&stdout, req.session_id))
@@ -216,6 +227,18 @@ pub fn resolve_engine(layout: &Layout, mode: EngineMode) -> Result<Arc<dyn Engin
                 served_model: Some("mock".into()),
             })
         })));
+    }
+    if let Ok(raw) = std::env::var("AGENT_ENGINE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => return Ok(Arc::new(ApiEngine::from_env(layout, ApiProtocol::OpenAi)?)),
+            "anthropic" => {
+                return Ok(Arc::new(ApiEngine::from_env(
+                    layout,
+                    ApiProtocol::Anthropic,
+                )?))
+            }
+            _ => {}
+        }
     }
     Ok(Arc::new(PluginEngine::from_env(layout)?))
 }

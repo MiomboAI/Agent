@@ -332,6 +332,12 @@ impl Layout {
         self.root.join("state").join("threads")
     }
 
+    /// Native direct-API session transcripts (`state/sessions/`).
+    #[must_use]
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.root.join("state").join("sessions")
+    }
+
     /// One-file-per-timer spool (`state/timers/`).
     #[must_use]
     pub fn timers_dir(&self) -> PathBuf {

@@ -43,7 +43,7 @@ You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, 
   - `send <addr> <text>` / `read <addr>` / `who <plugin>` / `status`
   - `wake <secs> <prompt> [--addr A]` / `timers` / `cancel-timer <id>`
   - `promote <bin> [--addr A] [--note N]` (safe self-reload with automatic Layer 0 rollback)
-- Your final reply posts to `AGENT_ADDR`. Reply with exactly `SILENCE` to post nothing.";
+- Your final reply posts directly to `AGENT_ADDR`.";
 
 /// Clean exit reason from [`run_kernel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +186,7 @@ impl KernelCore {
         }) {
             eprintln!("kernel: failed appending inbound memory log: {err}");
         }
-        let prompt = self.build_prompt(event, session_id.is_none());
+        let (system, prompt) = self.build_turn_prompts(event, session_id.is_none());
         let env = vec![
             (
                 "AGENT_ROOT".into(),
@@ -197,6 +197,7 @@ impl KernelCore {
             ("PATH".into(), self.path_with_shim.clone()),
         ];
         let req = TurnRequest {
+            system: system.as_deref(),
             prompt: &prompt,
             session_id,
             workdir: self.layout.root(),
@@ -246,20 +247,20 @@ impl KernelCore {
         }
     }
 
-    fn build_prompt(&self, event: &Event, is_first_turn: bool) -> String {
-        let mut sections = Vec::new();
+    fn build_turn_prompts(&self, event: &Event, is_first_turn: bool) -> (Option<String>, String) {
+        let mut sys_sections = Vec::new();
         if is_first_turn {
             if let Ok(identity) = fs::read_to_string(self.layout.identity_path()) {
                 let trimmed = identity.trim();
                 if !trimmed.is_empty() {
-                    sections.push(trimmed.to_string());
+                    sys_sections.push(trimmed.to_string());
                 }
             }
             let system = fs::read_to_string(self.layout.system_path())
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
-            sections.push(system.trim().to_string());
+            sys_sections.push(system.trim().to_string());
             if let Ok(hot_cache) = fs::read_to_string(self.layout.memory_cache_path()) {
                 let trimmed = hot_cache.trim();
                 if !trimmed.is_empty() {
@@ -269,7 +270,7 @@ impl KernelCore {
                     } else {
                         ""
                     };
-                    sections.push(format!("[L0 Hot Memory Cache (memory.md)]\n{body}{suffix}"));
+                    sys_sections.push(format!("[L0 Hot Memory Cache (memory.md)]\n{body}{suffix}"));
                 }
             }
         }
@@ -294,8 +295,8 @@ impl KernelCore {
                 );
             }
         }
-        sections.push(format!("{header}\n{}", event.text));
-        sections.join("\n\n")
+        let system = (!sys_sections.is_empty()).then(|| sys_sections.join("\n\n"));
+        (system, format!("{header}\n{}", event.text))
     }
 
     fn deliver_reply(&self, event: &Event, raw_reply: &str) {

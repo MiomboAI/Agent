@@ -1,7 +1,7 @@
 # Agent (v3 — File-Spool Microkernel + Plugin Model)
 
 > Ultra-minimal, self-modifiable personal agent harness.
-> **3 Rust crates, zero sockets, zero built-in tools, Bitter-Lesson 3-tier memory, and zero-dependency Python 3 plugins.**
+> **4 Rust crates (sync HTTP/TLS, zero Tokio), zero sockets, Bitter-Lesson 3-tier memory, native Rust direct-API coordinator (`openai` / `anthropic`), and zero-dependency Python 3 plugins.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org)
@@ -19,7 +19,8 @@
 
 ## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
 
-- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve --thinking low`, lean headless flags), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). Every plugin accepts **any CLI-compatible model** via `AGENT_MODEL`, `<ENGINE>_MODEL`, or `plugin.json` (zero allowlists). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as detached parallel workers.
+- **Native Rust Direct-API Engines (`src/api_engine.rs`):** `AGENT_ENGINE=openai` (any OpenAI Chat Completions compatible API: OpenAI, Cerebras, Z.ai, Fireworks, DeepSeek, Groq, xAI, Moonshot, OpenRouter, Ollama, vLLM) and `AGENT_ENGINE=anthropic` (any Anthropic Messages API with native `cache_control: ephemeral` prompt caching). Runs in-process inside the persistent Rust kernel with pre-warmed HTTP/1.1 + TLS keep-alive pooling and a single parallel `bash` tool (**2.2x+ faster** and **~44x lower kernel RSS** than cold-starting a Node CLI per turn).
+- **CLI Engine Plugins (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve --thinking low`, lean headless flags), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). Every plugin accepts **any CLI-compatible model** via `AGENT_MODEL`, `<ENGINE>_MODEL`, or `plugin.json` (zero allowlists). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as detached parallel workers.
 - **Comms (`plugins/comms/`):**
   - `cli` — interactive local terminal chat (`agent plugin cli`).
   - `sim` — inspectable Slack-equivalent local simulator (`agent plugin sim`) reusing `slack_lib` routing, dedup, one-hop guard, rich rendering, and leases over `state/sim/` for offline & live hill-climbing.

@@ -80,7 +80,7 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
     )
     .expect("l0 cache");
 
-    type PromptLog = Arc<Mutex<Vec<(Option<String>, String)>>>;
+    type PromptLog = Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>>;
     let prompts: PromptLog = Arc::new(Mutex::new(Vec::new()));
     let turn_num = Arc::new(AtomicUsize::new(0));
     let engine = {
@@ -88,10 +88,11 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
         let turn_num = Arc::clone(&turn_num);
         Arc::new(MockEngine::from_fn(move |req| {
             let n = turn_num.fetch_add(1, Ordering::SeqCst);
-            prompts
-                .lock()
-                .expect("prompts")
-                .push((req.session_id.map(str::to_string), req.prompt.to_string()));
+            prompts.lock().expect("prompts").push((
+                req.session_id.map(str::to_string),
+                req.system.map(str::to_string),
+                req.prompt.to_string(),
+            ));
             match n {
                 // First turn empty -> retries once.
                 0 => Ok(TurnResult {
@@ -156,14 +157,19 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
     assert_eq!(replies[0].text, "Noted: Blue Bottle latte preference.");
     assert_eq!(replies[1].text, "Second visible reply.");
 
-    // Verify first turn saw identity.md, system.md, AND L0 memory.md, while resumed turn did not.
+    // Verify first turn saw identity.md, system.md, AND L0 memory.md in `system`, while resumed turn did not.
     let seen = prompts.lock().expect("prompts");
     assert_eq!(seen.len(), 4);
-    assert!(seen[0].1.contains("You are Data."));
-    assert!(seen[0].1.contains("Custom rules."));
-    assert!(seen[0].1.contains("User lives in Lisbon"));
+    let sys0 = seen[0].1.as_deref().expect("turn 1 system prompt");
+    assert!(sys0.contains("You are Data."));
+    assert!(sys0.contains("Custom rules."));
+    assert!(sys0.contains("User lives in Lisbon"));
     assert_eq!(seen[2].0.as_deref(), Some("sess-42"));
-    assert!(!seen[2].1.contains("User lives in Lisbon"));
+    assert!(
+        seen[2].1.is_none(),
+        "resumed turn must not re-send system bootstrap"
+    );
+    assert!(!seen[2].2.contains("User lives in Lisbon"));
     drop(seen);
 
     // Exercise L1 SQLite FTS5 + SQL memory plugin via `agent ctl memory ...`.

@@ -420,6 +420,13 @@ def probe_mcp_server(entry: dict[str, Any], root: Path, timeout_secs: float) -> 
         view["server_info"] = init_res.get("serverInfo")
         view["tool_count"] = len(tools)
         view["tools"] = [str(t.get("name")) for t in tools if isinstance(t, dict) and t.get("name")]
+        sigs: dict[str, list[str]] = {}
+        for t in tools:
+            if isinstance(t, dict) and t.get("name"):
+                props = (t.get("inputSchema") or {}).get("properties") or {}
+                if isinstance(props, dict):
+                    sigs[str(t["name"])] = list(props.keys())
+        view["tool_params"] = sigs
     except Exception as exc:
         view["status"] = "error"
         view["latency_ms"] = int((time.monotonic() - t0) * 1000)
@@ -523,7 +530,19 @@ def main() -> int:
                 raise ValueError("usage: agent ctl capabilities mcp-call <server> <tool> [json-args]")
             server, tool = rest[0], rest[1]
             tool_args: dict[str, Any] = {}
-            if len(rest) >= 3:
+            if tool.lstrip().startswith("{"):
+                env_obj = json.loads(" ".join(rest[1:]))
+                if not isinstance(env_obj, dict):
+                    raise ValueError("usage: agent ctl capabilities mcp-call <server> <tool> '<json-args>'")
+                extracted_tool = env_obj.get("tool") or env_obj.get("name")
+                if not isinstance(extracted_tool, str) or not extracted_tool.strip():
+                    raise ValueError("usage: agent ctl capabilities mcp-call <server> <tool> '<json-args>'")
+                tool = extracted_tool.strip()
+                raw_params = env_obj.get("arguments") or env_obj.get("params") or env_obj.get("args") or {}
+                if not isinstance(raw_params, dict):
+                    raise ValueError("mcp-call arguments must be a JSON object")
+                tool_args = raw_params
+            elif len(rest) >= 3:
                 raw_json = " ".join(rest[2:])
                 parsed_args = json.loads(raw_json)
                 if not isinstance(parsed_args, dict):
