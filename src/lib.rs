@@ -1,29 +1,21 @@
-//! Rust core of the tmux-supervisor agent service, live-capable:
-//! real Slack Socket Mode, real engine adapters for the whole JS
-//! catalog (agy, kimi, pi, claude, codex, grok) plus muse, bridge
-//! channel behavior, and a daemon mode with a heartbeat loop. Live
-//! use needs real tokens in the environment at runtime (go-live is
-//! the operator's step); every test runs against local fakes.
+//! Minimalist microkernel agent harness.
+//!
+//! Separates the system into three small, orthogonal layers:
+//! - **Comms Bus** ([`protocol`], [`bus`], [`adapters`]): normalized JSONL protocol over a
+//!   local Unix socket (`run/agent.sock`), keeping platform adapters cleanly out of the kernel.
+//! - **Zero-Tool Mind** ([`kernel`], [`engine`], [`store`]): durable inbox spool, per-address
+//!   FIFO queues, exact-deadline timer wheel, and a pluggable `run_turn` seam supporting
+//!   generic commands plus seven unrestricted CLI presets.
+//! - **Layer 0 Bootloader** ([`boot`], [`ctl`]): atomic binary promotion (`bin/current` /
+//!   `bin/previous`) with `run/ready` verification and automatic rollback with crash-report
+//!   injection into `state/inbox/`.
 
-pub mod app;
-pub mod conversation;
-pub mod daemon;
-pub mod detect;
+pub mod adapters;
+pub mod boot;
+pub mod bus;
+pub mod ctl;
 pub mod engine;
-pub mod gate;
-pub mod heartbeat;
-pub mod lease;
-pub mod people;
-pub mod render;
-pub mod rules;
-pub mod setup;
-pub mod state;
-pub mod status;
-pub mod timers;
-pub mod tmux;
-pub mod tools;
-pub mod transport;
-
-#[cfg(test)]
-#[path = "../tests/support/http.rs"]
-mod test_http;
+pub mod error;
+pub mod kernel;
+pub mod protocol;
+pub mod store;

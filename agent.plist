@@ -1,32 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  agent.plist — macOS LaunchAgent template for Agent (the supervisor service).
-
-  HOW TO USE (see INSTALL.md Phase 6):
-  1. Replace every AGENT_DIR below with the agent's deployment directory
-     (one folder per agent, same layout as on Linux).
-  2. Build the binary with `cargo build --release` in the repo clone
-     and copy target/release/rust-supervisor-prototype to
-     AGENT_DIR/rust-supervisor-prototype (binaries are per-host and
-     per-architecture; never copy a Linux build to a Mac).
-  3. Copy to ~/Library/LaunchAgents/com.miombo.agent.plist and run:
-       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.miombo.agent.plist
-     Logs land in AGENT_DIR/agent.out.log and agent.err.log. The
-     daemon logs to stderr, so its startup lines (authenticated,
-     engine, service loop, socket hello) appear in the error log.
-
-  The ProgramArguments wrapper sources .env before execing the
-  binary: launchd has no EnvironmentFile, and the binary reads
-  configuration from the process environment only. Without the
-  wrapper the daemon defaults to the mock engine and then refuses
-  mock in daemon mode.
-
-  THIS MUST BE A LAUNCHAGENT, NOT A LAUNCHDAEMON. A LaunchAgent runs
-  inside the logged-in user's session, so the service sees the user's
-  own engine logins (e.g. ~/.claude) and home directory. A LaunchDaemon
-  runs as root, sees neither, and the agent's engine turns will fail
-  to authenticate even though the same user is signed in.
+  macOS LaunchAgent template for Agent v2 (`agent boot`).
+  Replace AGENT_DIR with your agent instance directory and run a second LaunchAgent
+  for `agent adapter slack` if connecting to Slack.
 -->
 <plist version="1.0">
 <dict>
@@ -36,7 +13,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>cd AGENT_DIR && set -a && . ./.env && exec ./rust-supervisor-prototype --daemon</string>
+    <string>export AGENT_ROOT=AGENT_DIR; exec AGENT_DIR/bin/agent boot</string>
   </array>
   <key>WorkingDirectory</key>
   <string>AGENT_DIR</string>

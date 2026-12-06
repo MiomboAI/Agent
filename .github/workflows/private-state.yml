@@ -1,4 +1,4 @@
-name: Supervisor regression tests
+name: Agent v2 CI
 
 on:
   pull_request:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  private-state:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -17,6 +17,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      - name: Check formatting
+        run: cargo fmt -- --check
       - name: Compile and test with local fixtures
         run: cargo test --locked
       - name: Compile all test targets
@@ -24,19 +26,20 @@ jobs:
       - name: Lint all targets
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Check documentation
-        run: cargo doc --locked
+        run: cargo doc --locked --no-deps
       - name: Check patch whitespace
         env:
           CHECK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: git diff --check "$CHECK_BASE" HEAD
-      - name: Build reviewed-head release candidate
+      - name: Build reviewed-head release candidate and run selftest
         run: |
           cargo build --locked --release
+          ./target/release/agent selftest
           mkdir release-artifact
-          cp target/release/rust-supervisor-prototype release-artifact/
+          cp target/release/agent release-artifact/
           python3 - <<'PYPROOF'
           import hashlib, json, os, pathlib, subprocess
-          binary = pathlib.Path("release-artifact/rust-supervisor-prototype")
+          binary = pathlib.Path("release-artifact/agent")
           proof = {
               "repository": os.environ["GITHUB_REPOSITORY"],
               "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),

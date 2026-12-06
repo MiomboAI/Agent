@@ -1,8 +1,9 @@
 [package]
-name = "rust-supervisor-prototype"
-version = "0.1.0"
+name = "agent"
+version = "0.2.0"
 edition = "2021"
-description = "Live-capable lightweight Rust port of the tmux-supervisor agent service core: Slack Socket Mode, all seven engine adapters (agy, kimi, pi, claude, codex, grok, muse), heartbeat daemon."
+description = "Minimalist microkernel agent harness: Comms Bus over Unix socket, zero-tool turn kernel with pluggable unrestricted CLI/command engines, and self-modifying Layer 0 rollback bootloader."
+license = "MIT"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -12,8 +13,14 @@ tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 ureq = { version = "2", features = ["tls", "json"] }
 signal-hook = "0.3"
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"
+
 [profile.release]
-# Lightweight binary: smallest code, link-time optimisation, stripped.
 opt-level = "z"
 lto = true
 codegen-units = 1
