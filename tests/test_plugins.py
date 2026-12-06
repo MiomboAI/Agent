@@ -970,6 +970,41 @@ class TestSimCommsPlugin(unittest.TestCase):
             self.assertTrue(any(p["id"] == "UOWNER01" for p in who["people"]))
 
             # Verify audit log recorded drop reason & dedup & lease schedule-before-delete!
+            # Also verify progressive streaming updates (`stream_id` + `partial` -> final table in place!)
+            sim_outbox = root / "state" / "outbox" / "sim"
+            sim_outbox.mkdir(parents=True, exist_ok=True)
+            for idx, (partial, txt) in enumerate([
+                (True, "Working on summary..."),
+                (True, "Working on summary... almost done"),
+                (False, "| Col | Val |\n| --- | --- |\n| ok | 1 |"),
+            ]):
+                p = sim_outbox / f"{1700000000000 + idx:013d}-stream-{idx}.json"
+                p.write_text(json.dumps({
+                    "id": f"out-s-{idx}",
+                    "addr": "sim:dm:DDM9",
+                    "text": txt,
+                    "ts_ms": 1700000000000 + idx,
+                    "reply_to_bot": False,
+                    "stream_id": "str-demo-1",
+                    "partial": partial,
+                }), encoding="utf-8")
+                time.sleep(0.08)
+
+            deadline = time.time() + 3.0
+            streamed_msg = None
+            while time.time() < deadline:
+                tr9 = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "comms", "sim", "transcript", "--channel", "DDM9"], env=env, text=True
+                ))["messages"]
+                if tr9 and tr9[-1].get("partial") is False and tr9[-1].get("stream_updates", 0) >= 2:
+                    streamed_msg = tr9[-1]
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(streamed_msg, "expected progressive stream to finalize in-place")
+            self.assertEqual(len(tr9), 1, "progressive updates must update 1 message in place")
+            self.assertEqual(streamed_msg["plan_kind"], "markdown_block")
+            self.assertIsNotNone(streamed_msg["first_partial_ts_ms"])
+
             time.sleep(0.35)
             audit = json.loads(subprocess.check_output(
                 [str(AGENT_BIN), "ctl", "comms", "sim", "audit"], env=env, text=True

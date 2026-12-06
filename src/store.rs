@@ -179,6 +179,12 @@ pub struct Outbound {
     /// Whether replying to a bot-triggered turn (activates plugin loop guard).
     #[serde(default)]
     pub reply_to_bot: bool,
+    /// Optional stream correlation ID for progressive in-place message updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+    /// True when this payload is an intermediate streaming snapshot (not final).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 // ---------------------------------------------------------------------------

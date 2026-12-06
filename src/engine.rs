@@ -21,8 +21,10 @@ const STDOUT_CAP_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_CAP_BYTES: usize = 65_536;
 const PIPE_FLUSH_GRACE: Duration = Duration::from_millis(500);
 
+/// Callback invoked with cumulative visible text while an engine streams a reply.
+pub type StreamCallback<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
 /// Inputs for one synchronous engine turn.
-#[derive(Debug)]
 pub struct TurnRequest<'a> {
     /// Optional first-turn system context (`identity.md` + system prompt + L0 `memory.md`).
     pub system: Option<&'a str>,
@@ -34,6 +36,20 @@ pub struct TurnRequest<'a> {
     pub workdir: &'a Path,
     /// Extra environment variables (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`, etc.).
     pub env: &'a [(String, String)],
+    /// Optional progressive streaming callback for cumulative visible text deltas.
+    pub on_delta: Option<StreamCallback<'a>>,
+}
+
+impl fmt::Debug for TurnRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnRequest")
+            .field("system", &self.system.map(str::len))
+            .field("prompt_len", &self.prompt.len())
+            .field("session_id", &self.session_id)
+            .field("workdir", &self.workdir)
+            .field("streaming", &self.on_delta.is_some())
+            .finish()
+    }
 }
 
 /// Output parsed from one engine plugin turn.

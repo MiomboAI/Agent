@@ -13,29 +13,47 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Execute one `agent ctl <args...>` command.
+/// Result of dispatching one `agent ctl <args...>` invocation.
+#[derive(Debug)]
+pub enum CtlDispatch {
+    /// Executed directly in-process with formatted output (zero subprocess forks).
+    InProcess(String),
+    /// Resolved to an executable comms or tool plugin entrypoint (`ctl`).
+    Plugin {
+        /// Plugin executable path.
+        program: PathBuf,
+        /// Arguments forwarded directly to the plugin.
+        args: Vec<String>,
+    },
+}
+
+/// Dispatch one `agent ctl <args...>` command, running kernel builtins in-process and
+/// resolving comms/tool plugins to their direct executable path.
 ///
 /// # Errors
 ///
-/// Returns an error if arguments are invalid, storage operations fail, or a plugin `ctl` fails.
-pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
+/// Returns an error if arguments are invalid, storage operations fail, or the plugin is missing.
+pub fn dispatch_ctl(
+    layout: &Layout,
+    args: &[String],
+    default_agent_addr: Option<&str>,
+) -> Result<CtlDispatch> {
     let Some((cmd, rest)) = args.split_first() else {
         return Err(Error::msg(ctl_usage()));
     };
     match cmd.as_str() {
-        "-h" | "--help" | "help" => {
-            println!("{}", ctl_usage());
-            Ok(())
-        }
-        "status" => print_status(layout),
-        "wake" => run_wake(layout, rest),
+        "-h" | "--help" | "help" => Ok(CtlDispatch::InProcess(ctl_usage().to_string())),
+        "status" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &status_value(layout),
+        )?)),
+        "wake" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &wake_value(layout, rest, default_agent_addr)?,
+        )?)),
         "timers" => {
             let timers = TimerStore::new(layout.timers_dir()).list()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "timers": timers }))?
-            );
-            Ok(())
+            Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+                &json!({ "timers": timers }),
+            )?))
         }
         "cancel-timer" => {
             let id = rest
@@ -43,22 +61,22 @@ pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| Error::msg("usage: agent ctl cancel-timer <id>"))?;
             let removed = TimerStore::new(layout.timers_dir()).cancel(id)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "removed": removed }))?
-            );
-            Ok(())
+            Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+                &json!({ "removed": removed }),
+            )?))
         }
-        "event" => run_event(layout, rest),
+        "event" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &event_value(layout, rest, default_agent_addr)?,
+        )?)),
         "reload" => {
             trigger_reload(layout)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "reloading": true }))?
-            );
-            Ok(())
+            Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+                &json!({ "reloading": true }),
+            )?))
         }
-        "promote" => run_promote(layout, rest),
+        "promote" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &promote_value(layout, rest, default_agent_addr)?,
+        )?)),
         "send" => {
             if rest.len() < 2 {
                 return Err(Error::msg("usage: agent ctl send <addr> <text...>"));
@@ -66,7 +84,7 @@ pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
             let addr = Address::try_new(&rest[0])?;
             let mut plugin_args = vec!["send".to_string(), addr.to_string()];
             plugin_args.extend(rest[1..].iter().cloned());
-            exec_comms_ctl(layout, addr.plugin(), &plugin_args)
+            resolve_comms_ctl(layout, addr.plugin(), plugin_args)
         }
         "read" => {
             let Some(raw) = rest.first() else {
@@ -77,25 +95,28 @@ pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
             let addr = Address::try_new(raw)?;
             let mut plugin_args = vec!["read".to_string(), addr.to_string()];
             plugin_args.extend(rest[1..].iter().cloned());
-            exec_comms_ctl(layout, addr.plugin(), &plugin_args)
+            resolve_comms_ctl(layout, addr.plugin(), plugin_args)
         }
         "who" => {
             let plugin = rest
                 .first()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| Error::msg("usage: agent ctl who <plugin>"))?;
-            exec_comms_ctl(layout, plugin, &["who".to_string()])
+            resolve_comms_ctl(layout, plugin, vec!["who".to_string()])
         }
         "comms" => {
             let Some((plugin, plugin_args)) = rest.split_first() else {
                 return Err(Error::msg("usage: agent ctl comms <plugin> <args...>"));
             };
-            exec_comms_ctl(layout, plugin, plugin_args)
+            resolve_comms_ctl(layout, plugin, plugin_args.to_vec())
         }
         other => {
             if is_valid_tool_name(other) {
                 if let Some(ctl) = find_tool_plugin(layout, other, "ctl") {
-                    return exec_tool_ctl(layout, other, &ctl, rest);
+                    return Ok(CtlDispatch::Plugin {
+                        program: ctl,
+                        args: rest.to_vec(),
+                    });
                 }
             }
             Err(Error::msg(format!(
@@ -106,7 +127,22 @@ pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
     }
 }
 
-fn print_status(layout: &Layout) -> Result<()> {
+/// Execute one `agent ctl <args...>` command from the CLI.
+///
+/// # Errors
+///
+/// Returns an error if arguments are invalid, storage operations fail, or a plugin `ctl` fails.
+pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
+    match dispatch_ctl(layout, args, None)? {
+        CtlDispatch::InProcess(output) => {
+            println!("{output}");
+            Ok(())
+        }
+        CtlDispatch::Plugin { program, args } => exec_plugin_ctl(layout, &program, &args),
+    }
+}
+
+fn status_value(layout: &Layout) -> Value {
     let ready: Option<Value> = fs::read_to_string(layout.ready_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -130,7 +166,7 @@ fn print_status(layout: &Layout) -> Result<()> {
         .map(|p| p.name)
         .collect();
     let memory_events = EventLog::open(layout.event_log_path()).last_seq();
-    let payload = json!({
+    json!({
         "running": pid.is_some(),
         "pid": pid,
         "started_ms": started_ms,
@@ -143,12 +179,10 @@ fn print_status(layout: &Layout) -> Result<()> {
         "engine_plugins": engines,
         "comms_plugins": comms,
         "tool_plugins": tools,
-    });
-    println!("{}", serde_json::to_string_pretty(&payload)?);
-    Ok(())
+    })
 }
 
-fn run_wake(layout: &Layout, args: &[String]) -> Result<()> {
+fn wake_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {
     let mut addr: Option<Address> = None;
     let mut positional = Vec::new();
     let mut i = 0;
@@ -172,15 +206,14 @@ fn run_wake(layout: &Layout, args: &[String]) -> Result<()> {
     let prompt = positional[1..].join(" ");
     let addr = match addr {
         Some(a) => a,
-        None => default_addr("wake")?,
+        None => default_addr("wake", fallback_addr)?,
     };
     let entry =
         TimerStore::new(layout.timers_dir()).schedule(addr, delay_secs, &prompt, now_ms())?;
-    println!("{}", serde_json::to_string_pretty(&entry)?);
-    Ok(())
+    Ok(serde_json::to_value(&entry)?)
 }
 
-fn run_event(layout: &Layout, args: &[String]) -> Result<()> {
+fn event_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {
     let mut addr: Option<Address> = None;
     let mut sender = "hook".to_string();
     let mut text = String::new();
@@ -227,7 +260,7 @@ fn run_event(layout: &Layout, args: &[String]) -> Result<()> {
     }
     let addr = match addr {
         Some(a) => a,
-        None => default_addr("event")?,
+        None => default_addr("event", fallback_addr)?,
     };
     let path = InboxSpool::new(layout.inbox_dir()).push(&Event {
         id: next_id("evt"),
@@ -240,14 +273,10 @@ fn run_event(layout: &Layout, args: &[String]) -> Result<()> {
         ambient: false,
         addressed_to_other: false,
     })?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({ "queued": true, "path": path }))?
-    );
-    Ok(())
+    Ok(json!({ "queued": true, "path": path }))
 }
 
-fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
+fn promote_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {
     let Some(raw_bin) = args.first() else {
         return Err(Error::msg(
             "usage: agent ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--no-reload]",
@@ -320,7 +349,7 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
 
     let notify_addr = match addr {
         Some(a) => a,
-        None => default_addr("boot")?,
+        None => default_addr("boot", fallback_addr)?,
     };
     let outcome = promote_binary(layout, &bin, notify_addr, note.as_deref())?;
     let reloaded = if !no_reload && layout.ready_path().exists() {
@@ -329,16 +358,12 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
     } else {
         false
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "ok": true,
-            "release": outcome.release_path,
-            "previous": outcome.previous_target,
-            "reloaded": reloaded,
-        }))?
-    );
-    Ok(())
+    Ok(json!({
+        "ok": true,
+        "release": outcome.release_path,
+        "previous": outcome.previous_target,
+        "reloaded": reloaded,
+    }))
 }
 
 /// Signal the running kernel to drain in-flight turns and exit with `EXIT_RELOAD`.
@@ -350,18 +375,14 @@ pub fn trigger_reload(layout: &Layout) -> Result<()> {
     write_json_atomic(&layout.reload_path(), &json!({ "requested_ms": now_ms() }))
 }
 
-fn exec_comms_ctl(layout: &Layout, plugin_name: &str, args: &[String]) -> Result<()> {
+fn resolve_comms_ctl(layout: &Layout, plugin_name: &str, args: Vec<String>) -> Result<CtlDispatch> {
     let plugin = find_plugin(layout, PluginKind::Comms, plugin_name)?;
     let ctl = plugin.entrypoint("ctl").ok_or_else(|| {
         Error::msg(format!(
             "comms plugin {plugin_name:?} does not provide a `ctl` entrypoint"
         ))
     })?;
-    let err = Command::new(&ctl)
-        .args(args)
-        .env("AGENT_ROOT", layout.root())
-        .exec();
-    Err(Error::msg(format!("executing {}: {err}", ctl.display())))
+    Ok(CtlDispatch::Plugin { program: ctl, args })
 }
 
 fn is_valid_tool_name(name: &str) -> bool {
@@ -372,12 +393,7 @@ fn is_valid_tool_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-fn exec_tool_ctl(
-    layout: &Layout,
-    _name: &str,
-    ctl: &std::path::Path,
-    args: &[String],
-) -> Result<()> {
+fn exec_plugin_ctl(layout: &Layout, ctl: &std::path::Path, args: &[String]) -> Result<()> {
     let mut cmd = Command::new(ctl);
     cmd.args(args).env("AGENT_ROOT", layout.root());
     if std::env::var_os("AGENT_BIN").is_none() {
@@ -389,7 +405,10 @@ fn exec_tool_ctl(
     Err(Error::msg(format!("executing {}: {err}", ctl.display())))
 }
 
-fn default_addr(fallback_scope: &str) -> Result<Address> {
+fn default_addr(fallback_scope: &str, explicit_addr: Option<&str>) -> Result<Address> {
+    if let Some(raw) = explicit_addr.filter(|v| !v.trim().is_empty()) {
+        return Address::try_new(raw);
+    }
     if let Some(raw) = std::env::var("AGENT_ADDR")
         .ok()
         .filter(|v| !v.trim().is_empty())

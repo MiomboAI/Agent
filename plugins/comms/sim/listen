@@ -74,6 +74,8 @@ def main() -> None:
                         bot_allowlist=bot_allowlist,
                         reply_to_bot=bool(msg.get("reply_to_bot")),
                         source="outbox",
+                        stream_id=msg.get("stream_id"),
+                        partial=bool(msg.get("partial")),
                     )
                     path.unlink(missing_ok=True)
                 except Exception as exc:

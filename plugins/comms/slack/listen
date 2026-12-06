@@ -63,6 +63,8 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
+    stream_ts: dict[str, str] = {}
+
     def outbox_loop() -> None:
         while not stop.is_set():
             for path, msg in poll_outbox(root, "slack"):
@@ -71,7 +73,27 @@ def main() -> None:
                     text = str(msg.get("text") or "")
                     if msg.get("reply_to_bot"):
                         text = strip_allowlisted_bot_mentions(text, bot_allowlist)
-                    api.send_rendered(target, text)
+                    stream_id = msg.get("stream_id")
+                    partial = bool(msg.get("partial"))
+                    if isinstance(stream_id, str) and stream_id:
+                        existing = stream_ts.get(stream_id)
+                        if partial:
+                            if existing:
+                                api.update_rendered(target, existing, text, partial=True)
+                            else:
+                                res = api.send_rendered(target, text)
+                                if res.get("ts"):
+                                    stream_ts[stream_id] = str(res["ts"])
+                                    if len(stream_ts) > 256:
+                                        stream_ts.pop(next(iter(stream_ts)))
+                        else:
+                            stream_ts.pop(stream_id, None)
+                            if existing:
+                                api.update_rendered(target, existing, text, partial=False)
+                            else:
+                                api.send_rendered(target, text)
+                    else:
+                        api.send_rendered(target, text)
                     path.unlink(missing_ok=True)
                 except Exception as exc:
                     print(f"slack: failed delivering {path.name}: {exc}", file=sys.stderr, flush=True)
@@ -80,7 +102,7 @@ def main() -> None:
                         path.unlink(missing_ok=True)
                     else:
                         stop.wait(1.0)
-            stop.wait(0.05)
+            stop.wait(0.02)
 
     outbox_thread = threading.Thread(target=outbox_loop, daemon=True)
     outbox_thread.start()

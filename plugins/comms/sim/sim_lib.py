@@ -197,6 +197,8 @@ class SimWorkspace:
         bot_allowlist: set[str] | None = None,
         reply_to_bot: bool = False,
         source: str = "outbox",
+        stream_id: str | None = None,
+        partial: bool = False,
     ) -> dict[str, Any]:
         target: SlackTarget = parse_slack_addr(addr, bridge_channel_id, prefix="sim")
         text_for_plan = raw_text
@@ -225,15 +227,11 @@ class SimWorkspace:
         rendered_text = ""
         attachment_file: str | None = None
 
-        if kind == "markdown_block":
+        if kind == "markdown_block" and not partial:
             rendered_text = plan["fallback"]
             blocks = [{"type": "markdown", "text": plan["markdown"]}]
             chunks = [rendered_text]
-        elif kind == "text_chunks":
-            chunks = list(plan["chunks"])
-            rendered_text = "\n\n".join(chunks)
-        else:
-            # file_attach (3+ chunks): save exact full attachment under state/sim/attachments/
+        elif kind == "file_attach" and not partial:
             stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d-%H-%M-%S")
             fname = f"reply-{stamp}-{secrets.token_hex(3)}.md"
             att_path = self.attachments_dir / fname
@@ -246,6 +244,64 @@ class SimWorkspace:
             attachment_file = str(att_path)
             rendered_text = plan["lead"]
             chunks = list(plan["chunks"])
+        else:
+            chunks = [plan["fallback"]] if kind == "markdown_block" else list(plan["chunks"])
+            rendered_text = chunks[0] if partial else "\n\n".join(chunks)
+
+        ch_path = self.channels_dir / _safe_channel_file(target.channel)
+        now = now_ms()
+        if stream_id:
+            rows = _read_jsonl(ch_path)
+            existing_idx = next(
+                (i for i in range(len(rows) - 1, -1, -1) if rows[i].get("stream_id") == stream_id),
+                None,
+            )
+            if existing_idx is not None:
+                prev = rows[existing_idx]
+                updates = int(prev.get("stream_updates") or 0) + 1
+                prev.update({
+                    "raw_text": raw_text,
+                    "plan_kind": kind,
+                    "text": rendered_text,
+                    "blocks": blocks,
+                    "chunks": chunks,
+                    "chunk_count": len(chunks),
+                    "attachment_file": attachment_file,
+                    "reply_to_bot": reply_to_bot,
+                    "mentions_stripped": mentions_stripped,
+                    "partial": partial,
+                    "stream_updates": updates,
+                    "updated_ms": now,
+                })
+                payload_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
+                tmp = ch_path.parent / f".{ch_path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp"
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.write(fd, payload_lines.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.replace(tmp, ch_path)
+                self.record_audit(
+                    "stream_update" if partial else "stream_finalize",
+                    source=source,
+                    addr=addr,
+                    channel=target.channel,
+                    stream_id=stream_id,
+                    ts=prev.get("ts"),
+                    plan_kind=kind,
+                    stream_updates=updates,
+                )
+                return {
+                    "posted": True,
+                    "ts": prev.get("ts"),
+                    "plan_kind": kind,
+                    "chunk_count": len(chunks),
+                    "attachment_file": attachment_file,
+                    "mentions_stripped": mentions_stripped,
+                    "stream_updates": updates,
+                    "partial": partial,
+                }
 
         entry = {
             "direction": "out",
@@ -265,15 +321,20 @@ class SimWorkspace:
             "attachment_file": attachment_file,
             "reply_to_bot": reply_to_bot,
             "mentions_stripped": mentions_stripped,
-            "ts_ms": now_ms(),
+            "stream_id": stream_id,
+            "partial": partial,
+            "stream_updates": 0,
+            "first_partial_ts_ms": now if partial else None,
+            "ts_ms": now,
         }
-        _append_jsonl(self.channels_dir / _safe_channel_file(target.channel), entry)
+        _append_jsonl(ch_path, entry)
         self.record_audit(
-            "outbound_delivered",
+            "stream_post" if partial else "outbound_delivered",
             source=source,
             addr=addr,
             channel=target.channel,
             thread_ts=target.thread_ts,
+            stream_id=stream_id,
             ts=ts,
             plan_kind=kind,
             chunk_count=len(chunks),
@@ -289,6 +350,7 @@ class SimWorkspace:
             "chunk_count": len(chunks),
             "attachment_file": attachment_file,
             "mentions_stripped": mentions_stripped,
+            "partial": partial,
         }
 
     def read_history(

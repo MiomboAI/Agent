@@ -427,6 +427,51 @@ class SlackApi:
             res["fallback"] = True
             return res
 
+    def update_rendered(self, target: SlackTarget, existing_ts: str, text: str, partial: bool = False) -> dict[str, Any]:
+        """Update an in-progress streamed Slack message in place via `chat.update`."""
+        plan = plan_post(text)
+        kind = plan["kind"]
+        if kind == "empty":
+            return {"posted": False, "ts": existing_ts}
+        if partial:
+            # Keep partial snapshots lightweight plain mrkdwn (first chunk + ellipsis indicator).
+            preview = plan["fallback"] if kind == "markdown_block" else plan["chunks"][0]
+            if len(preview) > MAX_SLACK_TEXT - 4:
+                preview = preview[: MAX_SLACK_TEXT - 4].rstrip() + " …"
+            data = self.post("chat.update", {"channel": target.channel, "ts": existing_ts, "text": preview})
+            return {"posted": True, "ts": data.get("ts") or existing_ts, "updated": True}
+        if kind == "markdown_block":
+            data = self.post(
+                "chat.update",
+                {
+                    "channel": target.channel,
+                    "ts": existing_ts,
+                    "text": plan["fallback"],
+                    "blocks": [{"type": "markdown", "text": plan["markdown"]}],
+                },
+            )
+            return {"posted": True, "ts": data.get("ts") or existing_ts, "updated": True}
+        if kind == "text_chunks":
+            chunks = plan["chunks"]
+            data = self.post("chat.update", {"channel": target.channel, "ts": existing_ts, "text": chunks[0]})
+            last_ts = data.get("ts") or existing_ts
+            if len(chunks) > 1:
+                extra = self._post_chunks(target, chunks[1:])
+                last_ts = extra.get("ts") or last_ts
+            return {"posted": True, "ts": last_ts, "updated": True}
+        # file_attach: update placeholder to lead summary and upload full markdown file
+        self.post("chat.update", {"channel": target.channel, "ts": existing_ts, "text": plan["lead"]})
+        stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d-%H-%M-%S")
+        filename = f"reply-{stamp}.md"
+        try:
+            self.upload_text_file(target.channel, target.thread_ts, filename, plan["full"], "Full output attached:")
+            return {"posted": True, "ts": existing_ts, "file": filename, "updated": True}
+        except Exception as exc:
+            print(f"slack: files.uploadV2 failed ({exc}); falling back to chunks", file=sys.stderr)
+            res = self._post_chunks(target, plan["chunks"][1:])
+            res["fallback"] = True
+            return res
+
     def _post_chunks(self, target: SlackTarget, chunks: list[str]) -> dict[str, Any]:
         last_ts = None
         for chunk in chunks:

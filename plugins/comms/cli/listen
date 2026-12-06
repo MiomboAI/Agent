@@ -30,9 +30,10 @@ def main() -> None:
     def outbox_loop() -> None:
         while not stop.is_set():
             for path, msg in poll_outbox(root, "cli"):
-                print(f"\n[{msg.get('addr', addr)}] {msg.get('text', '')}\n", flush=True)
+                if not msg.get("partial"):
+                    print(f"\n[{msg.get('addr', addr)}] {msg.get('text', '')}\n", flush=True)
                 path.unlink(missing_ok=True)
-            stop.wait(0.05)
+            stop.wait(0.02)
 
     worker = threading.Thread(target=outbox_loop, daemon=True)
     worker.start()

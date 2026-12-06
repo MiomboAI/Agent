@@ -23,9 +23,12 @@ use std::time::{Duration, Instant};
 /// Exit code returned on graceful reload so Layer 0 (`agent boot`) respawns `bin/current`.
 pub const EXIT_RELOAD: i32 = 75;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HOT_MEMORY_CHARS: usize = 8_000;
+const STREAM_INITIAL_DELAY: Duration = Duration::from_millis(450);
+const STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(700);
+const STREAM_MIN_CHARS: usize = 40;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`; `agent` is on `PATH`).
@@ -196,12 +199,51 @@ impl KernelCore {
             ("AGENT_BIN".into(), self.current_exe.clone()),
             ("PATH".into(), self.path_with_shim.clone()),
         ];
+        let stream_id = next_id("str");
+        let stream_emitted = AtomicBool::new(false);
+        let stream_state = Mutex::new((Instant::now(), Option::<Instant>::None));
+        let stream_cb = |cumulative: &str| {
+            let visible = strip_think_blocks(cumulative);
+            let trimmed = visible.trim();
+            if trimmed.len() < STREAM_MIN_CHARS || is_silence_reply(trimmed) {
+                return;
+            }
+            let now = Instant::now();
+            let should_emit = {
+                let mut guard = stream_state.lock().expect("stream state lock poisoned");
+                match guard.1 {
+                    None if now.duration_since(guard.0) >= STREAM_INITIAL_DELAY => {
+                        guard.1 = Some(now);
+                        true
+                    }
+                    Some(prev) if now.duration_since(prev) >= STREAM_UPDATE_INTERVAL => {
+                        guard.1 = Some(now);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if should_emit {
+                stream_emitted.store(true, Ordering::Relaxed);
+                let _ = self.outbox.push(&Outbound {
+                    id: next_id("out"),
+                    addr: event.addr.clone(),
+                    text: trimmed.to_string(),
+                    ts_ms: now_ms(),
+                    reply_to_bot: event.from_bot,
+                    stream_id: Some(stream_id.clone()),
+                    partial: true,
+                });
+            }
+        };
+        let can_stream = !event.addr.is_system() && !event.ambient;
         let req = TurnRequest {
             system: system.as_deref(),
             prompt: &prompt,
             session_id,
             workdir: self.layout.root(),
             env: &env,
+            on_delta: can_stream.then_some(&stream_cb as crate::engine::StreamCallback<'_>),
         };
 
         let mut outcome = self.engine.run_turn(&req);
@@ -211,6 +253,7 @@ impl KernelCore {
             }
         }
 
+        let used_stream_id = stream_emitted.load(Ordering::Relaxed).then_some(stream_id);
         match outcome {
             Ok(turn) => {
                 let record = ThreadRecord {
@@ -236,12 +279,13 @@ impl KernelCore {
                 }) {
                     eprintln!("kernel: failed appending outbound memory log: {err}");
                 }
-                self.deliver_reply(event, &turn.response);
+                self.deliver_reply(event, &turn.response, used_stream_id);
             }
             Err(err) => {
                 eprintln!("kernel: turn failed on {}: {err}", event.addr);
-                if event.kind == EventKind::Message && !event.ambient {
-                    self.deliver_reply(event, &format!("(turn failed: {err})"));
+                if (event.kind == EventKind::Message && !event.ambient) || used_stream_id.is_some()
+                {
+                    self.deliver_reply(event, &format!("(turn failed: {err})"), used_stream_id);
                 }
             }
         }
@@ -299,7 +343,7 @@ impl KernelCore {
         (system, format!("{header}\n{}", event.text))
     }
 
-    fn deliver_reply(&self, event: &Event, raw_reply: &str) {
+    fn deliver_reply(&self, event: &Event, raw_reply: &str, stream_id: Option<String>) {
         let visible = strip_think_blocks(raw_reply);
         let trimmed = visible.trim();
         if is_silence_reply(trimmed) {
@@ -321,6 +365,8 @@ impl KernelCore {
             text: trimmed.to_string(),
             ts_ms: now_ms(),
             reply_to_bot: event.from_bot,
+            stream_id,
+            partial: false,
         };
         if let Err(err) = self.outbox.push(&out) {
             eprintln!(

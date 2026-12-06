@@ -115,17 +115,19 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
                         rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if "seq" not in rec or "ts_ms" not in rec:
+                        continue
                     batch.append((
                         int(rec["seq"]),
                         int(rec["ts_ms"]),
-                        str(rec["iso_utc"]),
-                        str(rec["addr"]),
-                        str(rec["direction"]),
-                        str(rec["kind"]),
-                        str(rec["sender"]),
+                        str(rec.get("iso_utc", "")),
+                        str(rec.get("addr", "")),
+                        str(rec.get("direction", rec.get("dir", ""))),
+                        str(rec.get("kind", "message")),
+                        str(rec.get("sender", "")),
                         rec.get("session_id"),
                         rec.get("model"),
-                        str(rec["text"]),
+                        str(rec.get("text", "")),
                     ))
                     if len(batch) >= 2000:
                         con.executemany(insert_sql, batch)

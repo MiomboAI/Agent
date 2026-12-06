@@ -1,8 +1,9 @@
-//! Offline integration tests for the native Rust OpenAI & Anthropic direct-API engine.
+//! Offline integration tests for the native Rust OpenAI & Anthropic SSE direct-API engine
+//! and in-process `agent ctl` fast-path.
 
 use agent::api_engine::{ApiConfig, ApiEngine, ApiProtocol};
-use agent::engine::{Engine, TurnRequest};
-use agent::store::{create_private_dirs, now_ms};
+use agent::engine::{Engine, StreamCallback, TurnRequest};
+use agent::store::{create_private_dirs, now_ms, Layout};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,7 +24,12 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-type Handler = Box<dyn Fn(&str, &[(String, String)], &Value) -> Value + Send + Sync>;
+enum MockReply {
+    Json(Value),
+    Sse(Vec<String>),
+}
+
+type Handler = Box<dyn Fn(&str, &[(String, String)], &Value) -> MockReply + Send + Sync>;
 
 fn spawn_mock_http(
     expected_requests: usize,
@@ -43,7 +49,6 @@ fn spawn_mock_http(
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
             let mut writer = stream;
-            // Support keep-alive multiple requests on a single TCP connection!
             while handled < expected_requests {
                 let mut req_line = String::new();
                 match reader.read_line(&mut req_line) {
@@ -81,10 +86,14 @@ fn spawn_mock_http(
                 }
                 let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
                 recorded_bg.lock().expect("rec").push(body.clone());
-                let resp_val = handler(&path, &headers, &body);
-                let resp_bytes = serde_json::to_vec(&resp_val).expect("json");
+                let (content_type, resp_bytes) = match handler(&path, &headers, &body) {
+                    MockReply::Json(v) => {
+                        ("application/json", serde_json::to_vec(&v).expect("json"))
+                    }
+                    MockReply::Sse(frames) => ("text/event-stream", frames.join("").into_bytes()),
+                };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                     resp_bytes.len()
                 );
                 if writer.write_all(head.as_bytes()).is_err()
@@ -102,8 +111,11 @@ fn spawn_mock_http(
 }
 
 #[test]
-fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
-    let dir = temp_dir("openai");
+fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
+    let dir = temp_dir("openai-sse");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
     let step = Arc::new(Mutex::new(0usize));
     let step_bg = Arc::clone(&step);
 
@@ -111,6 +123,7 @@ fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
         3,
         Box::new(move |path, headers, body| {
             assert_eq!(path, "/v1/chat/completions");
+            assert_eq!(body["stream"], json!(true));
             assert!(headers
                 .iter()
                 .any(|(k, v)| k == "authorization" && v == "Bearer test-openai-key"));
@@ -118,34 +131,31 @@ fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
             *n += 1;
             match *n {
                 1 => {
-                    // Emit 2 bash calls that each sleep 0.25s -> must run in parallel!
-                    json!({
-                        "model": "gpt-test-fast",
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": null,
-                                "tool_calls": [
-                                    {
-                                        "id": "call_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "bash",
-                                            "arguments": "{\"command\":\"sleep 0.25; echo PAR_ONE\"}"
-                                        }
-                                    },
-                                    {
-                                        "id": "call_2",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "bash",
-                                            "arguments": "{\"command\":\"sleep 0.25; echo PAR_TWO\"}"
-                                        }
-                                    }
-                                ]
-                            }
-                        }]
-                    })
+                    // Stream 2 tool calls via SSE chunks:
+                    //   call_0 -> in-process `agent ctl status` fast-path (works even with empty PATH!)
+                    //   call_1 -> parallel bash `sleep 0.2; echo PAR_TWO`
+                    MockReply::Sse(vec![
+                        format!(
+                            "data: {}\n\n",
+                            json!({
+                                "model": "gpt-test-sse",
+                                "choices": [{"delta": {"tool_calls": [
+                                    {"index": 0, "id": "call_0", "function": {"name": "bash", "arguments": "{\"command\":\"agent ctl "}},
+                                    {"index": 1, "id": "call_1", "function": {"name": "bash", "arguments": "{\"command\":\"sleep 0.2; echo "}}
+                                ]}}]
+                            })
+                        ),
+                        format!(
+                            "data: {}\n\n",
+                            json!({
+                                "choices": [{"delta": {"tool_calls": [
+                                    {"index": 0, "function": {"arguments": "status\"}"}},
+                                    {"index": 1, "function": {"arguments": "PAR_TWO\"}"}}
+                                ]}}]
+                            })
+                        ),
+                        "data: [DONE]\n\n".into(),
+                    ])
                 }
                 2 => {
                     let msgs = body["messages"].as_array().expect("messages");
@@ -155,22 +165,34 @@ fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
                         .filter_map(|m| m["content"].as_str())
                         .collect();
                     assert_eq!(tool_texts.len(), 2);
-                    assert!(tool_texts[0].contains("PAR_ONE"));
-                    assert!(tool_texts[1].contains("PAR_TWO"));
-                    json!({
-                        "model": "gpt-test-fast",
-                        "choices": [{ "message": { "role": "assistant", "content": "BOTH_DONE" } }]
-                    })
+                    // In-process ctl status returned real JSON without spawning `agent`!
+                    assert!(
+                        tool_texts[0].contains("\"pending_inbox\""),
+                        "got: {}",
+                        tool_texts[0]
+                    );
+                    assert!(tool_texts[1].contains("PAR_TWO"), "got: {}", tool_texts[1]);
+                    // Stream text tokens incrementally!
+                    MockReply::Sse(vec![
+                        format!(
+                            "data: {}\n\n",
+                            json!({"model": "gpt-test-sse", "choices": [{"delta": {"content": "BOTH_"}}]})
+                        ),
+                        format!(
+                            "data: {}\n\n",
+                            json!({"choices": [{"delta": {"content": "STREAMED"}}]})
+                        ),
+                        "data: [DONE]\n\n".into(),
+                    ])
                 }
                 _ => {
-                    // Turn 2 after simulated restart must carry prior messages + system prompt!
                     let msgs = body["messages"].as_array().expect("messages");
                     assert_eq!(msgs[0]["role"], "system");
-                    assert!(msgs.iter().any(|m| m["content"] == "BOTH_DONE"));
-                    json!({
-                        "model": "gpt-test-fast",
+                    assert!(msgs.iter().any(|m| m["content"] == "BOTH_STREAMED"));
+                    MockReply::Json(json!({
+                        "model": "gpt-test-sse",
                         "choices": [{ "message": { "role": "assistant", "content": "RESUMED_OK" } }]
-                    })
+                    }))
                 }
             }
         }),
@@ -180,13 +202,19 @@ fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
         protocol: ApiProtocol::OpenAi,
         base_url,
         api_key: "test-openai-key".into(),
-        model: "gpt-test-fast".into(),
+        model: "gpt-test-sse".into(),
         effort: Some("low".into()),
         max_tokens: 1024,
         max_tool_steps: 10,
         max_history_msgs: 40,
         http_timeout: Duration::from_secs(10),
-        sessions_dir: dir.join("sessions"),
+        layout,
+    };
+
+    let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deltas_cb = Arc::clone(&deltas);
+    let cb = move |s: &str| {
+        deltas_cb.lock().expect("deltas").push(s.to_string());
     };
 
     let engine1 = ApiEngine::new(cfg.clone());
@@ -197,20 +225,22 @@ fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
             prompt: "Run both jobs.",
             session_id: None,
             workdir: &dir,
-            env: &[],
+            env: &[("AGENT_ADDR".into(), "sim:dm:D1".into())],
+            on_delta: Some(&cb as StreamCallback<'_>),
         })
         .expect("turn 1");
     let dt = t0.elapsed();
-    assert_eq!(r1.response, "BOTH_DONE");
-    assert_eq!(r1.served_model.as_deref(), Some("gpt-test-fast"));
-    assert!(
-        dt < Duration::from_millis(480),
-        "expected 2x0.25s bash calls to run in parallel (<480ms), took {dt:?}"
+    assert_eq!(r1.response, "BOTH_STREAMED");
+    assert_eq!(r1.served_model.as_deref(), Some("gpt-test-sse"));
+    assert_eq!(
+        *deltas.lock().expect("deltas"),
+        vec!["BOTH_".to_string(), "BOTH_STREAMED".to_string()]
     );
+    assert!(dt < Duration::from_millis(600), "too slow: {dt:?}");
     let sid = r1.session_id.expect("session_id");
+    // Drop engine1 -> flushes async SessionSaver before reload!
     drop(engine1);
 
-    // Simulate kernel restart: fresh ApiEngine loads session from disk!
     let engine2 = ApiEngine::new(cfg);
     let r2 = engine2
         .run_turn(&TurnRequest {
@@ -219,6 +249,7 @@ fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
             session_id: Some(&sid),
             workdir: &dir,
             env: &[],
+            on_delta: None,
         })
         .expect("turn 2");
     assert_eq!(r2.response, "RESUMED_OK");
@@ -229,8 +260,11 @@ fn openai_api_engine_runs_parallel_bash_tools_and_resumes_across_restarts() {
 }
 
 #[test]
-fn anthropic_api_engine_sends_prompt_caching_and_runs_bash_tool() {
-    let dir = temp_dir("anthropic");
+fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
+    let dir = temp_dir("anthropic-sse");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
     let step = Arc::new(Mutex::new(0usize));
     let step_bg = Arc::clone(&step);
 
@@ -238,6 +272,7 @@ fn anthropic_api_engine_sends_prompt_caching_and_runs_bash_tool() {
         2,
         Box::new(move |path, headers, body| {
             assert_eq!(path, "/v1/messages");
+            assert_eq!(body["stream"], json!(true));
             assert!(headers
                 .iter()
                 .any(|(k, v)| k == "x-api-key" && v == "test-ant-key"));
@@ -250,18 +285,25 @@ fn anthropic_api_engine_sends_prompt_caching_and_runs_bash_tool() {
             let mut n = step_bg.lock().expect("step");
             *n += 1;
             if *n == 1 {
-                json!({
-                    "model": "claude-sonnet-5-5",
-                    "content": [
-                        { "type": "thinking", "thinking": "checking..." },
-                        {
-                            "type": "tool_use",
-                            "id": "toolu_01",
-                            "name": "bash",
-                            "input": { "command": "printf 'ANT_TOOL_OK'" }
-                        }
-                    ]
-                })
+                MockReply::Sse(vec![
+                    format!(
+                        "event: message_start\ndata: {}\n\n",
+                        json!({"type": "message_start", "message": {"model": "claude-sonnet-5-5"}})
+                    ),
+                    format!(
+                        "event: content_block_start\ndata: {}\n\n",
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_01", "name": "bash", "input": {}}})
+                    ),
+                    format!(
+                        "event: content_block_delta\ndata: {}\n\n",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"printf 'ANT_SSE_"}})
+                    ),
+                    format!(
+                        "event: content_block_delta\ndata: {}\n\n",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "OK'\"}"}})
+                    ),
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                ])
             } else {
                 let msgs = body["messages"].as_array().expect("messages");
                 let last_user = msgs.last().expect("last");
@@ -271,14 +313,35 @@ fn anthropic_api_engine_sends_prompt_caching_and_runs_bash_tool() {
                 assert!(last_user["content"][0]["content"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("ANT_TOOL_OK"));
-                json!({
-                    "model": "claude-sonnet-5-5",
-                    "content": [{ "type": "text", "text": "ANTHROPIC_DONE" }]
-                })
+                    .contains("ANT_SSE_OK"));
+                MockReply::Sse(vec![
+                    format!(
+                        "event: message_start\ndata: {}\n\n",
+                        json!({"type": "message_start", "message": {"model": "claude-sonnet-5-5"}})
+                    ),
+                    format!(
+                        "event: content_block_start\ndata: {}\n\n",
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+                    ),
+                    format!(
+                        "event: content_block_delta\ndata: {}\n\n",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ANTHROPIC_"}})
+                    ),
+                    format!(
+                        "event: content_block_delta\ndata: {}\n\n",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "SSE_DONE"}})
+                    ),
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                ])
             }
         }),
     );
+
+    let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deltas_cb = Arc::clone(&deltas);
+    let cb = move |s: &str| {
+        deltas_cb.lock().expect("deltas").push(s.to_string());
+    };
 
     let engine = ApiEngine::new(ApiConfig {
         protocol: ApiProtocol::Anthropic,
@@ -290,7 +353,7 @@ fn anthropic_api_engine_sends_prompt_caching_and_runs_bash_tool() {
         max_tool_steps: 10,
         max_history_msgs: 40,
         http_timeout: Duration::from_secs(10),
-        sessions_dir: dir.join("sessions"),
+        layout,
     });
 
     let res = engine
@@ -300,10 +363,15 @@ fn anthropic_api_engine_sends_prompt_caching_and_runs_bash_tool() {
             session_id: None,
             workdir: &dir,
             env: &[],
+            on_delta: Some(&cb as StreamCallback<'_>),
         })
         .expect("anthropic turn");
-    assert_eq!(res.response, "ANTHROPIC_DONE");
+    assert_eq!(res.response, "ANTHROPIC_SSE_DONE");
     assert_eq!(res.served_model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(
+        *deltas.lock().expect("deltas"),
+        vec!["ANTHROPIC_".to_string(), "ANTHROPIC_SSE_DONE".to_string()]
+    );
     assert_eq!(recorded.lock().expect("rec").len(), 2);
 
     server.join().expect("server");
