@@ -610,7 +610,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                     f"t0 = time.time()\n"
                     f"sys.stderr.write('progress from {eng}\\n')\n"
                     "sys.stderr.flush()\n"
-                    "time.sleep(0.35)\n"
+                    "time.sleep(0.9)\n"
                     "t1 = time.time()\n"
                     f"open({str(timing_dir / (eng + '.json'))!r}, 'a').write(json.dumps({{'argv': sys.argv[1:], 't0': t0, 't1': t1, 'leaked_model': os.environ.get('AGENT_MODEL')}}) + '\\n')\n"
                     f"sys.stdout.write('{stdout_payload}\\n')\n",
@@ -632,7 +632,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                 time.sleep(0.03)
             self.assertTrue((root / "run" / "ready").exists())
 
-            # Spawn all 4 CLIs simultaneously in parallel tmux sessions!
+            # Spawn all 4 CLIs in parallel detached POSIX workers!
             t_start = time.time()
             for eng, _, _, _ in cli_specs:
                 res = json.loads(subprocess.check_output(
@@ -658,7 +658,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             elapsed = time.time() - t_start
             self.assertEqual(len(replies), 4, f"expected 4 wake-up replies from kernel, got {len(replies)}")
 
-            # Verify genuine concurrency: each slept 0.35s, so overlapping intervals must intersect!
+            # Verify genuine concurrency: each slept 0.9s, so all 4 intervals must overlap!
             intervals = []
             for eng, _, default_model, _ in cli_specs:
                 rec = json.loads((timing_dir / f"{eng}.json").read_text(encoding="utf-8").splitlines()[0])
@@ -670,7 +670,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             self.assertLess(
                 latest_start,
                 earliest_end,
-                f"expected all 4 tmux workers to overlap in parallel (elapsed={elapsed:.2f}s, intervals={intervals})",
+                f"expected all 4 POSIX workers to overlap in parallel (elapsed={elapsed:.2f}s, intervals={intervals})",
             )
 
             # Verify list, peek, and read subcommands
