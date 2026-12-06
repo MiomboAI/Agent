@@ -8,7 +8,7 @@ from agent_plugin import emit_turn, json_lines, read_prompt, run_cli
 
 prompt = read_prompt()
 session_id = os.environ.get("AGENT_SESSION_ID") or None
-model = os.environ.get("AGENT_MODEL") or "gpt-6.1-sol"
+model = os.environ.get("AGENT_MODEL") or "gpt-6.2-sol"
 effort = os.environ.get("AGENT_EFFORT", "").strip()
 tier = os.environ.get("AGENT_SERVICE_TIER") or "fast"
 binary = os.environ.get("CODEX_BIN") or "codex"

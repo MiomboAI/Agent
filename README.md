@@ -19,7 +19,7 @@
 
 ## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
 
-- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`--dangerously-bypass-approvals-and-sandbox`), `pi` (`--approve`), `kimi` (headless `-p`), `grok` (`--always-approve`), `muse` (`--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as parallel `tmux` workers.
+- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve`), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as parallel `tmux` workers (with optional per-worker `--model` overrides).
 - **Comms (`plugins/comms/`):**
   - `cli` — interactive local terminal chat (`agent plugin cli`).
   - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).

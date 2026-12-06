@@ -8,7 +8,7 @@ from agent_plugin import emit_turn, json_lines, read_prompt, run_cli
 
 prompt = read_prompt()
 session_id = os.environ.get("AGENT_SESSION_ID") or None
-model = os.environ.get("AGENT_MODEL") or "kimi-code/k3"
+model = os.environ.get("AGENT_MODEL") or "kimi-code/k3.1-pro-highspeed"
 binary = os.environ.get("KIMI_BIN") or "kimi"
 
 argv = [binary, "-p", prompt, "-m", model, "--output-format", "stream-json"]
