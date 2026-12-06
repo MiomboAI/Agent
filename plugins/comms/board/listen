@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Board comms listener (`agent plugin board`).
+
+Bridges a shared local/SSH/Tailnet board <-> `$AGENT_ROOT/state/{inbox,outbox/board}`:
+  - Refreshes this agent's Agent Card in `peers` cheaply (0 LLM tokens)
+  - Routes incoming DMs & @mentioned/ambient channel posts into `state/inbox/` with local
+    verified trust labels (`owner` / `lead` / `peer`) and hop-count anti-loop protection
+  - Delivers final replies from `state/outbox/board/` back to the board
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+sys.path.insert(0, str(_HERE.parents[1] / "lib"))
+
+from agent_plugin import agent_root, atomic_write_json, ensure_private_dir, poll_outbox, push_inbox
+from board_lib import BoardClient, load_board_config, parse_board_addr, route_inbound
+
+POLL_SECS = 0.25
+HEARTBEAT_SECS = 20.0
+
+
+def _current_model(root: Path) -> str:
+    ready = root / "run" / "ready"
+    if ready.is_file():
+        try:
+            rt = json.loads(ready.read_text(encoding="utf-8")).get("runtime") or {}
+            return str(rt.get("model") or rt.get("engine") or "")
+        except Exception:
+            pass
+    return os.environ.get("AGENT_MODEL", "").strip()
+
+
+def _load_cursor(path: Path) -> int | None:
+    if path.is_file():
+        try:
+            return int(json.loads(path.read_text(encoding="utf-8")).get("last_id", 0))
+        except Exception:
+            pass
+    return None
+
+
+def main() -> int:
+    root = agent_root()
+    cfg = load_board_config(root)
+    client = BoardClient(cfg, persistent=True)
+    cursor_path = root / "state" / "board" / "cursor.json"
+    ensure_private_dir(cursor_path.parent)
+
+    stop = False
+
+    def _on_stop(*_args: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _on_stop)
+    signal.signal(signal.SIGTERM, _on_stop)
+
+    # Initialize cursor (skip ancient history on first boot unless AGENT_BOARD_BACKFILL=1).
+    last_id = _load_cursor(cursor_path)
+    if last_id is None:
+        if os.environ.get("AGENT_BOARD_BACKFILL", "").strip().lower() in ("1", "true", "yes"):
+            last_id = 0
+        else:
+            try:
+                last_id = int(client.call("read", {"limit": 1}).get("tip_id") or 0)
+            except Exception:
+                last_id = 0
+        atomic_write_json(cursor_path, {"last_id": last_id})
+
+    addr_next_hop: dict[str, int] = {}
+    last_hb = 0.0
+    host = socket.gethostname()
+    print(
+        f"board listener ready (name={cfg['name']} board={cfg['board']} channels={list(cfg['channels'])})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    try:
+        while not stop:
+            now_mono = time.monotonic()
+            if (now_mono - last_hb) >= HEARTBEAT_SECS:
+                try:
+                    client.call(
+                        "heartbeat",
+                        {"name": cfg["name"], "host": host, "summary": cfg["summary"], "model": _current_model(root)},
+                    )
+                    last_hb = now_mono
+                except Exception as exc:
+                    print(f"board: heartbeat failed: {exc}", file=sys.stderr, flush=True)
+
+            # 1) Inbound: board -> state/inbox/
+            try:
+                res = client.call("read", {"after_id": last_id, "limit": 100})
+                msgs = res.get("messages") or []
+                for msg in msgs:
+                    mid = int(msg.get("id") or 0)
+                    if mid > last_id:
+                        last_id = mid
+                    event = route_inbound(cfg, msg)
+                    if event is None:
+                        continue
+                    hop = int(event.pop("_board_hop", 0))
+                    tier = str(event.pop("_board_tier", "peer"))
+                    addr_next_hop[event["addr"]] = 0 if tier == "owner" else (hop + 1)
+                    push_inbox(root, event)
+                if msgs:
+                    atomic_write_json(cursor_path, {"last_id": last_id})
+            except Exception as exc:
+                print(f"board: poll error: {exc}", file=sys.stderr, flush=True)
+
+            # 2) Outbound: state/outbox/board/ -> board
+            for path, out in poll_outbox(root, "board"):
+                if out.get("partial"):
+                    path.unlink(missing_ok=True)
+                    continue
+                addr = str(out.get("addr") or "")
+                text = str(out.get("text") or "").strip()
+                if not text:
+                    path.unlink(missing_ok=True)
+                    continue
+                try:
+                    channel, thread_id = parse_board_addr(addr, cfg["name"])
+                    hop = addr_next_hop.get(addr, 1) if out.get("reply_to_bot") else 0
+                    client.call(
+                        "post",
+                        {"channel": channel, "thread_id": thread_id, "sender": cfg["name"], "text": text, "hop": hop},
+                    )
+                    path.unlink(missing_ok=True)
+                except Exception as exc:
+                    print(f"board: outbox delivery failed ({path.name}): {exc}", file=sys.stderr, flush=True)
+
+            time.sleep(POLL_SECS)
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

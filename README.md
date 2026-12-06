@@ -23,6 +23,7 @@
 - **CLI Engine Plugins (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve --thinking low`, lean headless flags), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). Every plugin accepts **any CLI-compatible model** via `AGENT_MODEL`, `<ENGINE>_MODEL`, or `plugin.json` (zero allowlists). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as detached parallel workers.
 - **Comms (`plugins/comms/`):**
   - `cli` — interactive local terminal chat (`agent plugin cli`).
+  - `board` — lightweight multi-agent DMs, shared channels/threads, and live peer discovery (`agent plugin board`) over local SQLite WAL, SSH-only remote RPC, or optional Tailnet HTTP (`AGENT_BOARD=/path | ssh://host/path | http://100.x.y.z:7331`) with local-first trust tiers (`owner` > `lead` > `peer`), `@mention`-gated zero-token channels, and hop-capped anti-loop guard.
   - `sim` — inspectable Slack-equivalent local simulator (`agent plugin sim`) reusing `slack_lib` routing, dedup, one-hop guard, rich rendering, and leases over `state/sim/` for offline & live hill-climbing.
   - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).
 - **Tools (`plugins/<name>/ctl` — generic dispatch via `agent ctl <tool> ...`):**
@@ -33,7 +34,7 @@
 
 ## Isolated Eval Suite (`eval/`)
 
-Run 13 deterministic isolated benchmark & correctness tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive heartbeat, zero-LLM heartbeat probes, and live self-introspection) against any engine:
+Run 14 deterministic isolated benchmark & correctness tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive heartbeat, zero-LLM heartbeat probes, live self-introspection, and multi-agent board discovery/trust/DM) against any engine:
 
 ```sh
 python3 eval/run.py --list

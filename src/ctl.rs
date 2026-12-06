@@ -214,6 +214,7 @@ fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
         "system.md",
         "memory.md",
         "HEARTBEAT.md",
+        "board.json",
         "mcp.json",
         ".mcp.json",
         ".env",
@@ -734,7 +735,7 @@ print(json.dumps(errs))
 
 fn validate_workspace_configs(layout: &Layout) -> Vec<Value> {
     let mut errors = Vec::new();
-    for name in ["mcp.json", ".mcp.json"] {
+    for name in ["mcp.json", ".mcp.json", "board.json"] {
         let path = layout.root().join(name);
         if !path.is_file() {
             continue;
@@ -747,14 +748,16 @@ fn validate_workspace_configs(layout: &Layout) -> Vec<Value> {
                 if !val.is_object() {
                     errors.push(json!({
                         "file": path,
-                        "error": "MCP config must be a JSON object",
+                        "error": format!("{name} must be a JSON object"),
                     }));
-                } else if let Some(servers) = val.get("mcpServers") {
-                    if !servers.is_object() {
-                        errors.push(json!({
-                            "file": path,
-                            "error": "`mcpServers` must be a JSON object",
-                        }));
+                } else if name != "board.json" {
+                    if let Some(servers) = val.get("mcpServers") {
+                        if !servers.is_object() {
+                            errors.push(json!({
+                                "file": path,
+                                "error": "`mcpServers` must be a JSON object",
+                            }));
+                        }
                     }
                 }
             }

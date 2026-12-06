@@ -4,7 +4,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 
 ```text
                 BACK SIDE — HUMAN / WORLD ("Comms Plugins")
-       plugins/comms/slack  │  plugins/comms/sim  │  plugins/comms/cli  │  Custom
+       plugins/comms/slack │ plugins/comms/board │ plugins/comms/sim │ cli │ Custom
               └─────────────┴──────────┬──────────┴─────────────────────┘
                                        ▼  (atomic 0600 JSON files)
               state/inbox/*.json  ◄────┴────►  state/outbox/<plugin>/*.json
@@ -49,6 +49,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 ├── system.md                  # Optional editable operating manual
 ├── memory.md                  # Optional L0 hot cache (agent-owned, cites L2 seq IDs)
 ├── HEARTBEAT.md               # Optional proactive checklist for `agent plugin heartbeat`
+├── board.json                 # Optional multi-agent board URI, channels & local trust (owners/leads/peers)
 ├── skills/                    # Optional instance-local SKILL.md guides
 ├── mcp.json / .mcp.json       # Optional instance-local MCP server manifest
 ├── plugins/                   # Optional instance-local plugins (override bundled plugins)

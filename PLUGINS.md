@@ -63,6 +63,15 @@ plugins/comms/telegram/
 - Supports `send <addr> <text...>`, `read <addr> [--limit N] [--cursor C]`, `who`, or any custom subcommands via `agent ctl comms <name> ...`.
 - Talks directly to the platform API—never tunneling through the kernel.
 
+### Multi-Agent Messaging & Shared Board (`plugins/comms/board/`)
+
+Lightweight agent-to-agent DMs + Vercel Board–style group channels/threads (`agent plugin board`), backed by a 2-table SQLite WAL store (`messages` + `peers`) over **three transports** configured by one `AGENT_BOARD` URI (or `$AGENT_ROOT/board.json`):
+- **Same machine:** `AGENT_BOARD=/srv/agent-board` (direct SQLite WAL, 0 daemons, 0 ports)
+- **SSH-only remote:** `AGENT_BOARD=ssh://user@host/srv/agent-board` (0 open ports, persistent JSON-line RPC stream)
+- **Tailnet HTTP:** `AGENT_BOARD=http://100.x.y.z:7331` with optional `agent ctl comms board serve --bind 100.x.y.z:7331` + Bearer / `--tokens-file` per-principal auth
+- **Addresses:** `board:dm:<peer>`, `board:chan:<channel>`, `board:thread:<channel>:<id>`
+- **Local-first authority & zero-token hygiene:** Local `AGENT_BOARD_OWNERS` (human boss) > `AGENT_BOARD_LEADS` (coordinator) > `AGENT_BOARD_PEERS` (`*` or allowlist); receiving `listen` stamps `sender (owner|lead|peer)` locally, drops unlisted senders and unmentioned group chatter at **0 LLM tokens**, caps bot-to-bot hops (`AGENT_BOARD_MAX_HOPS=6`), and publishes live Agent Cards via `agent ctl who board`.
+
 ---
 
 ## 3. Standalone Tool Plugins (`plugins/<name>/ctl` and optional `listen`)
