@@ -6,5 +6,6 @@
   "entrypoints": {
     "ctl": "ctl"
   },
-  "commands": ["search", "read", "sessions", "sql", "describe", "rebuild"]
+  "commands": ["search", "read", "sessions", "sql", "describe", "rebuild"],
+  "prompt_hint": "Memory (`agent ctl memory search|read|sessions|sql|describe`): stemmed FTS5 + read-only SQL over lossless L2 `$AGENT_ROOT/state/memory/events.jsonl` (always verify past facts against L2)."
 }

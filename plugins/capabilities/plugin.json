@@ -2,10 +2,11 @@
   "name": "capabilities",
   "kind": "tool",
   "runtime": "python3",
-  "description": "Progressive-disclosure Skills & MCP registry, verifier, and zero-idle-RAM stdio MCP caller (keeps front-end prompts lean while making all skills and MCPs visible and usable across all 7 CLIs)",
+  "description": "Progressive-disclosure Skills & MCP registry, verifier, and zero-idle-RAM stdio/HTTP MCP caller",
   "entrypoints": {
     "ctl": "ctl"
   },
+  "config_files": ["mcp.json", ".mcp.json"],
   "commands": [
     "skills",
     "skill",
@@ -14,5 +15,6 @@
     "mcp-tools",
     "mcp-call",
     "doctor"
-  ]
+  ],
+  "prompt_hint": "Skills & MCP (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`): file-native `$AGENT_ROOT/skills/` and `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` expansion (stdio & HTTP)."
 }

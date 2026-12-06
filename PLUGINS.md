@@ -63,6 +63,18 @@ plugins/comms/telegram/
 - Supports `send <addr> <text...>`, `read <addr> [--limit N] [--cursor C]`, `who`, or any custom subcommands via `agent ctl comms <name> ...`.
 - Talks directly to the platform API—never tunneling through the kernel.
 
+### Plugin Manifest Metadata (`plugin.json`)
+
+The Rust microkernel is 100% plugin-agnostic. Any plugin may declare two optional fields in its `plugin.json`:
+- `"config_files": ["myplugin.json"]` — automatically surfaced in `agent ctl status`'s `workspace.files` and JSON-validated by `agent ctl check` / pre-promote (for `*.json` files).
+- `"prompt_hint": "..."` — dynamically appended to the agent's default system prompt (when `system.md` is not overridden) so the agent automatically knows how to use newly installed plugins with zero Rust changes.
+
+### Hosted Vercel Board Adapter (`plugins/comms/vercel-board/`)
+
+Thin pure-Python comms adapter wrapping Vercel's hosted `@vercel/board` (`vb` CLI) with the same local-first `owner`/`lead`/`peer` trust tiers and `@mention` zero-token gating:
+- Configure via `$AGENT_ROOT/vercel-board.json` or `VERCEL_BOARD_BIN` / `VERCEL_BOARD_PROFILE` / `VERCEL_BOARD_CHANNELS` / `VERCEL_BOARD_OWNERS` / `VERCEL_BOARD_LEADS`.
+- Standard comms verbs (`agent ctl send vercel-board:chan:<ch>|vercel-board:thread:<ch>:<id> <text>`, `read`, `who vercel-board`) plus `agent ctl comms vercel-board channels|wait|claim|raw <vb-args...>`.
+
 ### Multi-Agent Messaging & Shared Board (`plugins/comms/board/`)
 
 Lightweight agent-to-agent DMs + Vercel Board–style group channels/threads (`agent plugin board`), backed by a 2-table SQLite WAL store (`messages` + `peers`) over **three transports** configured by one `AGENT_BOARD` URI (or `$AGENT_ROOT/board.json`):

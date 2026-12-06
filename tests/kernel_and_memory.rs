@@ -476,3 +476,66 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
     assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() {
+    let layout = temp_layout("plugin-hints");
+    let custom_dir = layout.root().join("plugins").join("customtool");
+    create_private_dirs(&custom_dir).expect("mkdir");
+    fs::write(
+        custom_dir.join("plugin.json"),
+        r#"{"name":"customtool","kind":"tool","prompt_hint":"Custom widget (`agent ctl customtool ping`): dynamic test hint."}"#,
+    )
+    .expect("manifest");
+
+    let seen_sys = Arc::new(Mutex::new(String::new()));
+    let engine = {
+        let seen_sys = Arc::clone(&seen_sys);
+        Arc::new(MockEngine::from_fn(move |req| {
+            if let Some(sys) = req.system {
+                *seen_sys.lock().expect("sys") = sys.to_string();
+            }
+            Ok(TurnResult {
+                response: "ok".into(),
+                session_id: Some("s1".into()),
+                served_model: None,
+            })
+        }))
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "h1".into(),
+            addr: Address::try_new("cli:hints").expect("addr"),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            text: "hi".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push");
+    assert_eq!(
+        wait_outbox(&layout, "cli", 1, Duration::from_secs(5)).len(),
+        1
+    );
+
+    let sys = seen_sys.lock().expect("sys").clone();
+    assert!(
+        sys.contains("[Discovered Plugins]") && sys.contains("agent ctl customtool ping"),
+        "expected dynamic plugin prompt_hint in default system prompt, got:\n{sys}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}

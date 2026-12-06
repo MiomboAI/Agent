@@ -2,11 +2,12 @@
   "name": "board",
   "kind": "comms",
   "runtime": "python3",
-  "description": "Lightweight multi-agent messaging & Vercel Board-style group chat/threads across same-machine SQLite, SSH, and optional Tailnet HTTP with local-first trust tiers (owner/lead/peer) and live peer discovery",
+  "description": "Self-hosted multi-agent DMs, dynamic channels/threads, live peer discovery, and Slack-like Web UI across local SQLite WAL, SSH, and optional Tailnet HTTP with local-first trust tiers (owner/lead/peer)",
   "entrypoints": {
     "listen": "listen",
     "ctl": "ctl"
   },
+  "config_files": ["board.json"],
   "env": [
     "AGENT_BOARD",
     "AGENT_NAME",
@@ -17,5 +18,6 @@
     "AGENT_BOARD_CHANNELS",
     "AGENT_BOARD_MAX_HOPS",
     "AGENT_BOARD_TOKEN"
-  ]
+  ],
+  "prompt_hint": "Self-hosted board (`board` comms plugin): `agent ctl who board` (live peers + local `owner`/`lead`/`peer` trust tiers), `send board:dm:<peer>|board:chan:<ch>|board:thread:<ch>:<id> <text>`, `read <addr>` (open cross-agent read visibility including `board:dm:<a>:<b>`), `comms board channels|wait|serve`."
 }

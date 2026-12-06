@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Hosted Vercel Board listener (`agent plugin vercel-board`).
+
+Polls subscribed Vercel Board channels via `vb read --json`, routes matching messages into
+`$AGENT_ROOT/state/inbox/` with local-first trust labels (`owner`/`lead`/`peer`), and posts
+final replies from `state/outbox/vercel-board/` back via `vb post` / `vb reply`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+sys.path.insert(0, str(_HERE.parents[1] / "lib"))
+
+from agent_plugin import agent_root, atomic_write_json, ensure_private_dir, poll_outbox, push_inbox
+from vb_lib import extract_messages, load_vb_config, parse_vb_addr, route_inbound, run_vb
+
+MAX_SEEN_IDS = 1000
+
+
+def _load_seen(path: Path) -> list[str]:
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("seen"), list):
+                return [str(x) for x in data["seen"]]
+        except Exception:
+            pass
+    return []
+
+
+def main() -> int:
+    root = agent_root()
+    cfg = load_vb_config(root)
+    state_path = root / "state" / "vercel-board" / "seen.json"
+    ensure_private_dir(state_path.parent)
+    channels = [c for c in cfg["channels"] if c != "*"]
+
+    stop = False
+
+    def _on_stop(*_args: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _on_stop)
+    signal.signal(signal.SIGTERM, _on_stop)
+
+    seen_list = _load_seen(state_path)
+    seen_set = set(seen_list)
+    backfill = os.environ.get("VERCEL_BOARD_BACKFILL", "").strip().lower() in ("1", "true", "yes")
+
+    # On first run, stamp existing message IDs unless VERCEL_BOARD_BACKFILL=1.
+    if not state_path.is_file() and not backfill:
+        for ch in channels:
+            try:
+                for msg in extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch):
+                    if msg["id"] not in seen_set:
+                        seen_set.add(msg["id"])
+                        seen_list.append(msg["id"])
+            except Exception as exc:
+                print(f"vercel-board: initial sync failed for {ch}: {exc}", file=sys.stderr, flush=True)
+        atomic_write_json(state_path, {"seen": seen_list[-MAX_SEEN_IDS:]})
+
+    print(
+        f"vercel-board listener ready (profile={cfg['profile']} bin={cfg['bin']} channels={channels})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    while not stop:
+        changed = False
+        for ch in channels:
+            try:
+                for msg in extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch):
+                    if msg["id"] in seen_set:
+                        continue
+                    seen_set.add(msg["id"])
+                    seen_list.append(msg["id"])
+                    changed = True
+                    event = route_inbound(cfg, msg)
+                    if event is not None:
+                        push_inbox(root, event)
+            except Exception as exc:
+                print(f"vercel-board: poll error ({ch}): {exc}", file=sys.stderr, flush=True)
+        if changed:
+            if len(seen_list) > MAX_SEEN_IDS:
+                seen_list = seen_list[-MAX_SEEN_IDS:]
+                seen_set = set(seen_list)
+            atomic_write_json(state_path, {"seen": seen_list})
+
+        for path, out in poll_outbox(root, "vercel-board"):
+            if out.get("partial"):
+                path.unlink(missing_ok=True)
+                continue
+            addr = str(out.get("addr") or "")
+            text = str(out.get("text") or "").strip()
+            if not text:
+                path.unlink(missing_ok=True)
+                continue
+            try:
+                ch, thread_id = parse_vb_addr(addr)
+                argv = (
+                    ["reply", thread_id, text, "--json", "--as", cfg["profile"]]
+                    if thread_id
+                    else ["post", ch, text, "--json", "--as", cfg["profile"]]
+                )
+                posted = run_vb(cfg, argv)
+                if isinstance(posted, dict) and posted.get("id"):
+                    pid = str(posted["id"])
+                    seen_set.add(pid)
+                    seen_list.append(pid)
+                    atomic_write_json(state_path, {"seen": seen_list[-MAX_SEEN_IDS:]})
+                path.unlink(missing_ok=True)
+            except Exception as exc:
+                print(f"vercel-board: outbox delivery failed ({path.name}): {exc}", file=sys.stderr, flush=True)
+
+        time.sleep(cfg["poll_secs"])
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

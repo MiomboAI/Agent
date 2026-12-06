@@ -215,19 +215,17 @@ fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
         .map(|p| p.name)
         .collect();
     let memory_events = EventLog::open(layout.event_log_path()).last_seq();
-    let workspace_files: Vec<&str> = [
-        "identity.md",
-        "system.md",
-        "memory.md",
-        "HEARTBEAT.md",
-        "board.json",
-        "mcp.json",
-        ".mcp.json",
-        ".env",
-    ]
-    .into_iter()
-    .filter(|name| layout.root().join(name).is_file())
-    .collect();
+    let mut candidate_files: Vec<String> = ["identity.md", "system.md", "memory.md", ".env"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    candidate_files.extend(collect_declared_config_files(layout));
+    candidate_files.sort();
+    candidate_files.dedup();
+    let workspace_files: Vec<String> = candidate_files
+        .into_iter()
+        .filter(|name| layout.root().join(name).is_file())
+        .collect();
     let env_keys = read_env_key_names(&layout.env_path());
     let workers = summarize_workers(layout);
     let active_turns = read_active_turns(layout, pid);
@@ -1030,10 +1028,38 @@ print(json.dumps(errs))
     }
 }
 
+fn collect_declared_config_files(layout: &Layout) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut plugins = discover_tool_plugins(layout);
+    plugins.extend(discover_plugins(layout, PluginKind::Comms));
+    plugins.extend(discover_plugins(layout, PluginKind::Engine));
+    for plugin in plugins {
+        if let Some(arr) = plugin
+            .manifest
+            .get("config_files")
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(name) = item.as_str().map(str::trim) {
+                    if !name.is_empty() && !name.contains('/') && !name.contains("..") {
+                        files.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
 fn validate_workspace_configs(layout: &Layout) -> Vec<Value> {
     let mut errors = Vec::new();
-    for name in ["mcp.json", ".mcp.json", "board.json"] {
-        let path = layout.root().join(name);
+    for name in collect_declared_config_files(layout) {
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let path = layout.root().join(&name);
         if !path.is_file() {
             continue;
         }
@@ -1047,14 +1073,12 @@ fn validate_workspace_configs(layout: &Layout) -> Vec<Value> {
                         "file": path,
                         "error": format!("{name} must be a JSON object"),
                     }));
-                } else if name != "board.json" {
-                    if let Some(servers) = val.get("mcpServers") {
-                        if !servers.is_object() {
-                            errors.push(json!({
-                                "file": path,
-                                "error": "`mcpServers` must be a JSON object",
-                            }));
-                        }
+                } else if let Some(servers) = val.get("mcpServers") {
+                    if !servers.is_object() {
+                        errors.push(json!({
+                            "file": path,
+                            "error": "`mcpServers` must be a JSON object",
+                        }));
                     }
                 }
             }
@@ -1116,15 +1140,12 @@ fn ctl_usage() -> &'static str {
        status                                            Show live self-introspection, active turns & plugins\n  \
        sessions [--active] [--limit N]                   List all active & recent sessions across all threads\n  \
        session <addr|session_id> [--tail N]              Inspect any session's live state, transcript & events\n  \
-       check [--binary <path>] [--skip-plugins]          Verify binary selftest, Python plugins & MCP JSON\n  \
+       check [--binary <path>] [--skip-plugins]          Verify binary selftest, Python plugins & JSON configs\n  \
        send <addr> <text...>                             Send via comms plugin ctl\n  \
        read <addr> [--limit N] [--cursor C]              Read history via comms plugin ctl\n  \
-       who <plugin>                                      List contacts via comms plugin ctl\n  \
+       who <plugin>                                      List contacts/peers via comms plugin ctl\n  \
        comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
-       memory <search|read|sessions|sql|describe> [...]  Query L1/L2 verbatim event memory\n  \
-       workers <spawn|run|list|peek|read|send|kill>      Run detached multi-CLI, shell, or PTY workers\n  \
-       capabilities <skills|skill|mcps|verify|mcp-call>  Discover/verify/invoke Skills & MCP servers\n  \
-       heartbeat <status|check|pause|resume>             Zero-LLM worker watchdog & HEARTBEAT.md probes\n  \
+       <tool> <args...>                                  Invoke any discovered tool plugin (`agent plugins`)\n  \
        wake <delay_secs> <prompt...> [--addr A] [--every S]  Schedule one-shot or recurring wake-up\n  \
        timers                                            List pending wake-ups\n  \
        cancel-timer <id>                                 Cancel a pending wake-up\n  \

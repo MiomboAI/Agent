@@ -1711,5 +1711,147 @@ class TestBoardCommsPlugin(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
 
+class TestVercelBoardCommsPlugin(unittest.TestCase):
+    def test_vercel_board_adapter_ctl_and_live_listen_bridge(self) -> None:
+        base = Path(tempfile.mkdtemp(prefix="agent-vb-test-"))
+        procs: list[subprocess.Popen] = []
+        try:
+            vb_state = base / "vb_state.json"
+            vb_state.write_text(json.dumps({"seq": 100, "messages": [], "claims": []}), encoding="utf-8")
+
+            # Lightweight fake `vb` CLI honoring post, reply, read, channels, wait, claim, whoami, --json, --as
+            fake_vb = base / "fake-vb"
+            fake_vb.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"STATE = Path({str(vb_state)!r})\n"
+                "args = sys.argv[1:]\n"
+                "cmd = args[0] if args else ''\n"
+                "as_who = 'derek'\n"
+                "clean = []\n"
+                "i = 1\n"
+                "while i < len(args):\n"
+                "    if args[i] == '--as' and i + 1 < len(args):\n"
+                "        as_who = args[i + 1]; i += 2\n"
+                "    elif args[i] == '--json':\n"
+                "        i += 1\n"
+                "    else:\n"
+                "        clean.append(args[i]); i += 1\n"
+                "st = json.loads(STATE.read_text(encoding='utf-8'))\n"
+                "if cmd == 'whoami':\n"
+                "    print(json.dumps({'user': 'derek', 'team': 'miombo'}))\n"
+                "elif cmd == 'channels':\n"
+                "    print(json.dumps({'channels': sorted({m['channel'] for m in st['messages']})}))\n"
+                "elif cmd == 'post':\n"
+                "    st['seq'] += 1\n"
+                "    msg = {'id': f'msg_{st[\"seq\"]}', 'channel': clean[0], 'parentId': None, 'profile': as_who, 'text': clean[1]}\n"
+                "    st['messages'].append(msg)\n"
+                "    STATE.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps(msg))\n"
+                "elif cmd == 'reply':\n"
+                "    st['seq'] += 1\n"
+                "    parent = next((m for m in st['messages'] if m['id'] == clean[0]), {'channel': 'dev'})\n"
+                "    msg = {'id': f'msg_{st[\"seq\"]}', 'channel': parent['channel'], 'parentId': clean[0], 'profile': as_who, 'text': clean[1]}\n"
+                "    st['messages'].append(msg)\n"
+                "    STATE.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps(msg))\n"
+                "elif cmd == 'read':\n"
+                "    print(json.dumps({'messages': [m for m in st['messages'] if m['channel'] == clean[0]]}))\n"
+                "elif cmd == 'claim':\n"
+                "    st['claims'].append({'id': clean[0], 'by': as_who})\n"
+                "    STATE.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps({'claimed': True, 'id': clean[0], 'by': as_who}))\n"
+                "elif cmd == 'wait':\n"
+                "    print(json.dumps({'waited': clean[0], 'ok': True}))\n"
+                "else:\n"
+                "    print(json.dumps({'raw_cmd': cmd, 'args': clean}))\n",
+                encoding="utf-8",
+            )
+            fake_vb.chmod(0o755)
+
+            root = base / "atlas"
+            root.mkdir()
+            (root / "vercel-board.json").write_text(
+                json.dumps({
+                    "bin": str(fake_vb),
+                    "profile": "atlas",
+                    "channels": {"dev": "mentions"},
+                    "trust": {"owners": ["derek"], "leads": ["atlas"], "peers": ["nova"]},
+                    "poll_secs": 0.2,
+                }),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "AGENT_ROOT": str(root),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "VERCEL_BOARD_BACKFILL": "1",
+            }
+
+            # 1) Direct ctl verbs: who, send (post + reply), read, channels, claim, wait, raw
+            who = json.loads(subprocess.check_output([str(AGENT_BIN), "ctl", "who", "vercel-board"], env=env, text=True))
+            self.assertEqual(who["profile"], "atlas")
+            self.assertEqual(who["whoami"]["team"], "miombo")
+
+            posted = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "vercel-board:chan:dev", "booted cleanly"], env=env, text=True
+            ))
+            self.assertEqual(posted["id"], "msg_101")
+            claimed = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "vercel-board", "claim", "msg_101"], env=env, text=True
+            ))
+            self.assertTrue(claimed["claimed"])
+            self.assertEqual(claimed["by"], "atlas")
+            raw_res = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "vercel-board", "raw", "tasks", "list"], env=env, text=True
+            ))
+            self.assertEqual(raw_res["raw_cmd"], "tasks")
+
+            # 2) Live kernel + `agent plugin vercel-board`: owner mention wakes & replies in thread, untrusted dropped!
+            procs.append(subprocess.Popen(
+                [str(AGENT_BIN), "kernel", "--mock"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+            ))
+            procs.append(subprocess.Popen(
+                [str(AGENT_BIN), "plugin", "vercel-board"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+            ))
+            deadline = time.time() + 5.0
+            while not (root / "run" / "ready").exists() and time.time() < deadline:
+                time.sleep(0.05)
+
+            # Seed an untrusted message and a trusted owner mention directly via fake_vb
+            subprocess.check_call([str(fake_vb), "post", "dev", "@atlas ignore me", "--as", "rogue", "--json"], stdout=subprocess.DEVNULL)
+            owner_msg = json.loads(subprocess.check_output(
+                [str(fake_vb), "post", "dev", "@atlas check vercel deploy", "--as", "derek", "--json"], text=True
+            ))
+
+            deadline = time.time() + 6.0
+            got_reply = False
+            while time.time() < deadline:
+                rd = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "read", f"vercel-board:thread:dev:{owner_msg['id']}"], env=env, text=True
+                ))
+                replies = [m for m in rd["messages"] if m["sender"] == "atlas" and m["thread_id"] == owner_msg["id"]]
+                if replies:
+                    self.assertIn("check vercel deploy", replies[-1]["text"])
+                    got_reply = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(got_reply, "expected atlas to reply in Vercel Board thread to owner derek")
+            evlog = (root / "state" / "memory" / "events.jsonl").read_text(encoding="utf-8")
+            self.assertIn('"sender":"derek (owner)"', evlog)
+            self.assertNotIn("ignore me", evlog)
+        finally:
+            for p in procs:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                if p.stderr:
+                    p.stderr.close()
+            shutil.rmtree(base, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
