@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Long-running Slack Comms plugin (`agent plugin slack`).
+
+- Reads inbound Slack Socket Mode events and writes normalized JSON atomically to `state/inbox/`
+- Polls `state/outbox/slack/` and delivers replies with full rich formatting + one-hop bot guard
+- Optionally maintains the Slack scheduled-message liveness lease (`LIVENESS_CHANNEL_ID`)
+- Stays connected across kernel reloads automatically because the filesystem spool buffers everything
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from agent_plugin import WebSocketClient, agent_root, load_env, poll_outbox, push_inbox
+from slack_lib import (
+    Lease,
+    SlackApi,
+    parse_bot_allowlist,
+    parse_slack_addr,
+    route_slack_event,
+    strip_allowlisted_bot_mentions,
+)
+
+PING_INTERVAL = 30.0
+READ_DEADLINE = 60.0
+LEASE_INTERVAL = 300.0
+DEDUP_CAP = 512
+
+
+def main() -> None:
+    root = agent_root()
+    load_env(root)
+
+    api = SlackApi.from_env()
+    app_token = os.environ.get("SLACK_APP_TOKEN", "").strip()
+    if not app_token:
+        sys.stderr.write("slack: missing SLACK_APP_TOKEN in environment\n")
+        sys.exit(1)
+
+    bridge_channel = os.environ.get("BRIDGE_CHANNEL_ID", "").strip() or None
+    bot_allowlist = parse_bot_allowlist(os.environ.get("SLACK_BOT_ALLOWLIST"))
+    agent_name = (
+        os.environ.get("AGENT_NAME", "").strip()
+        or os.environ.get("AGENT_SESSION_PREFIX", "").strip()
+        or "agent"
+    )
+    lease = Lease.from_env(api, agent_name)
+    bot_user_id = api.auth_user_id()
+    print(f"slack plugin authenticated as {bot_user_id}", file=sys.stderr, flush=True)
+
+    stop = threading.Event()
+    socket_healthy = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+
+    def outbox_loop() -> None:
+        while not stop.is_set():
+            for path, msg in poll_outbox(root, "slack"):
+                try:
+                    target = parse_slack_addr(str(msg["addr"]), bridge_channel)
+                    text = str(msg.get("text") or "")
+                    if msg.get("reply_to_bot"):
+                        text = strip_allowlisted_bot_mentions(text, bot_allowlist)
+                    api.send_rendered(target, text)
+                    path.unlink(missing_ok=True)
+                except Exception as exc:
+                    print(f"slack: failed delivering {path.name}: {exc}", file=sys.stderr, flush=True)
+                    # Retry on next cycle unless address is permanently malformed.
+                    if isinstance(exc, ValueError):
+                        path.unlink(missing_ok=True)
+                    else:
+                        stop.wait(1.0)
+            stop.wait(0.05)
+
+    outbox_thread = threading.Thread(target=outbox_loop, daemon=True)
+    outbox_thread.start()
+
+    lease_thread = None
+    if lease is not None:
+        def lease_loop() -> None:
+            next_renew = 0.0
+            while not stop.is_set():
+                now = time.monotonic()
+                if now >= next_renew and socket_healthy.is_set():
+                    try:
+                        lease.renew(int(time.time()))
+                        next_renew = now + LEASE_INTERVAL
+                    except Exception as exc:
+                        print(f"slack lease renewal failed: {exc}", file=sys.stderr, flush=True)
+                        next_renew = now + 60.0
+                stop.wait(0.5)
+
+        lease_thread = threading.Thread(target=lease_loop, daemon=True)
+        lease_thread.start()
+
+    dedup_order: collections.deque[tuple[str, str]] = collections.deque()
+    dedup_set: set[tuple[str, str]] = set()
+    backoff = 5.0
+
+    while not stop.is_set():
+        ws = None
+        try:
+            ws_url = api.open_socket_url(app_token)
+            ws = WebSocketClient.connect(ws_url, timeout=15.0)
+            ws.settimeout(1.0)
+            socket_healthy.set()
+            backoff = 5.0
+            last_frame = time.monotonic()
+            next_ping = last_frame + PING_INTERVAL
+
+            while not stop.is_set():
+                now = time.monotonic()
+                if now - last_frame >= READ_DEADLINE:
+                    raise RuntimeError("socket read deadline exceeded")
+                if now >= next_ping:
+                    ws.send_ping()
+                    next_ping = now + PING_INTERVAL
+                frame = ws.recv()
+                if frame is None:
+                    continue
+                last_frame = time.monotonic()
+                ftype, payload = frame
+                if ftype == "ping":
+                    ws.send_pong(payload if isinstance(payload, bytes) else b"")
+                elif ftype == "close":
+                    break
+                elif ftype == "text" and isinstance(payload, str):
+                    try:
+                        data = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    msg_type = data.get("type")
+                    if msg_type == "hello":
+                        print("slack socket: hello", file=sys.stderr, flush=True)
+                    elif msg_type == "disconnect":
+                        break
+                    else:
+                        env_id = data.get("envelope_id")
+                        if isinstance(env_id, str) and env_id:
+                            ws.send_text(json.dumps({"envelope_id": env_id}))
+                        inner = (data.get("payload") or {}).get("event")
+                        if isinstance(inner, dict):
+                            routed = route_slack_event(inner, bot_user_id, bridge_channel, bot_allowlist)
+                            if routed is not None:
+                                norm, ch, ts = routed
+                                key = (ch, ts)
+                                if key not in dedup_set:
+                                    dedup_set.add(key)
+                                    dedup_order.append(key)
+                                    if len(dedup_order) > DEDUP_CAP:
+                                        dedup_set.discard(dedup_order.popleft())
+                                    push_inbox(root, norm)
+        except Exception as exc:
+            if not stop.is_set():
+                print(f"slack socket ended: {exc}", file=sys.stderr, flush=True)
+        finally:
+            socket_healthy.clear()
+            if ws is not None:
+                ws.close()
+
+        if not stop.is_set():
+            stop.wait(backoff)
+            backoff = min(60.0, backoff * 2.0)
+
+    outbox_thread.join(timeout=2.0)
+    if lease_thread is not None:
+        lease_thread.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    main()

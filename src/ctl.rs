@@ -1,110 +1,144 @@
-//! Control CLI (`agent ctl`) talking to the running kernel over `run/agent.sock`.
+//! Control CLI (`agent ctl`) operating directly on file spools and comms plugin `ctl` entrypoints.
 
 use crate::boot::promote_binary;
-use crate::bus::send_ctl;
 use crate::error::{Error, Result};
-use crate::protocol::{Address, CtlOp, Event, EventKind};
-use crate::store::{next_id, now_ms, Layout};
-use serde_json::json;
+use crate::store::{
+    discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin, next_id, now_ms,
+    write_json_atomic, Address, Event, EventKind, EventLog, InboxSpool, Layout, PluginKind,
+    ThreadStore, TimerStore,
+};
+use serde_json::{json, Value};
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Execute one `agent ctl <args...>` invocation and print its JSON result to stdout.
+/// Execute one `agent ctl <args...>` command.
 ///
 /// # Errors
 ///
-/// Returns an error if arguments are invalid, the socket cannot be reached, or the
-/// kernel rejects the command.
+/// Returns an error if arguments are invalid, storage operations fail, or a plugin `ctl` fails.
 pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
     let Some((cmd, rest)) = args.split_first() else {
-        return Err(Error::invalid_input(ctl_usage()));
+        return Err(Error::msg(ctl_usage()));
     };
     match cmd.as_str() {
         "-h" | "--help" | "help" => {
             println!("{}", ctl_usage());
             Ok(())
         }
-        "status" => print_response(send_ctl(&layout.socket_path(), CtlOp::Status)?),
-        "reload" => print_response(send_ctl(&layout.socket_path(), CtlOp::Reload)?),
-        "timers" => print_response(send_ctl(&layout.socket_path(), CtlOp::Timers)?),
+        "status" => print_status(layout),
+        "wake" => run_wake(layout, rest),
+        "timers" => {
+            let timers = TimerStore::new(layout.timers_dir()).list()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "timers": timers }))?
+            );
+            Ok(())
+        }
         "cancel-timer" => {
             let id = rest
                 .first()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| Error::invalid_input("usage: agent ctl cancel-timer <id>"))?;
-            print_response(send_ctl(
-                &layout.socket_path(),
-                CtlOp::CancelTimer { id: id.clone() },
-            )?)
+                .ok_or_else(|| Error::msg("usage: agent ctl cancel-timer <id>"))?;
+            let removed = TimerStore::new(layout.timers_dir()).cancel(id)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "removed": removed }))?
+            );
+            Ok(())
         }
-        "who" => {
-            let adapter = rest
-                .first()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| Error::invalid_input("usage: agent ctl who <adapter>"))?;
-            print_response(send_ctl(
-                &layout.socket_path(),
-                CtlOp::Directory {
-                    adapter: adapter.clone(),
-                },
-            )?)
+        "event" => run_event(layout, rest),
+        "reload" => {
+            trigger_reload(layout)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "reloading": true }))?
+            );
+            Ok(())
         }
+        "promote" => run_promote(layout, rest),
         "send" => {
             if rest.len() < 2 {
-                return Err(Error::invalid_input(
-                    "usage: agent ctl send <addr> <text...>",
-                ));
+                return Err(Error::msg("usage: agent ctl send <addr> <text...>"));
             }
             let addr = Address::try_new(&rest[0])?;
-            let text = rest[1..].join(" ");
-            print_response(send_ctl(&layout.socket_path(), CtlOp::Send { addr, text })?)
+            let mut plugin_args = vec!["send".to_string(), addr.to_string()];
+            plugin_args.extend(rest[1..].iter().cloned());
+            exec_comms_ctl(layout, addr.plugin(), &plugin_args)
         }
         "read" => {
-            let Some(raw_addr) = rest.first() else {
-                return Err(Error::invalid_input(
+            let Some(raw) = rest.first() else {
+                return Err(Error::msg(
                     "usage: agent ctl read <addr> [--limit N] [--cursor C]",
                 ));
             };
-            let addr = Address::try_new(raw_addr)?;
-            let mut limit = 20usize;
-            let mut cursor = None;
-            let mut i = 1;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--limit" if i + 1 < rest.len() => {
-                        limit = rest[i + 1].parse().map_err(|_| {
-                            Error::invalid_input("--limit must be a positive integer")
-                        })?;
-                        i += 2;
-                    }
-                    "--cursor" if i + 1 < rest.len() => {
-                        cursor = Some(rest[i + 1].clone());
-                        i += 2;
-                    }
-                    other => {
-                        return Err(Error::invalid_input(format!(
-                            "unknown read option: {other}"
-                        )));
-                    }
-                }
-            }
-            print_response(send_ctl(
-                &layout.socket_path(),
-                CtlOp::Read {
-                    addr,
-                    limit,
-                    cursor,
-                },
-            )?)
+            let addr = Address::try_new(raw)?;
+            let mut plugin_args = vec!["read".to_string(), addr.to_string()];
+            plugin_args.extend(rest[1..].iter().cloned());
+            exec_comms_ctl(layout, addr.plugin(), &plugin_args)
         }
-        "wake" => run_wake(layout, rest),
-        "event" => run_event(layout, rest),
-        "promote" => run_promote(layout, rest),
-        other => Err(Error::invalid_input(format!(
+        "who" => {
+            let plugin = rest
+                .first()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| Error::msg("usage: agent ctl who <plugin>"))?;
+            exec_comms_ctl(layout, plugin, &["who".to_string()])
+        }
+        "comms" => {
+            let Some((plugin, plugin_args)) = rest.split_first() else {
+                return Err(Error::msg("usage: agent ctl comms <plugin> <args...>"));
+            };
+            exec_comms_ctl(layout, plugin, plugin_args)
+        }
+        "memory" => exec_memory_ctl(layout, rest),
+        other => Err(Error::msg(format!(
             "unknown ctl subcommand: {other}\n\n{}",
             ctl_usage()
         ))),
     }
+}
+
+fn print_status(layout: &Layout) -> Result<()> {
+    let ready: Option<Value> = fs::read_to_string(layout.ready_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let pid = ready
+        .as_ref()
+        .and_then(|v| v.get("pid").and_then(Value::as_u64));
+    let started_ms = ready
+        .as_ref()
+        .and_then(|v| v.get("started_ms").and_then(Value::as_u64));
+    let uptime_ms = started_ms.map(|s| now_ms().saturating_sub(s));
+    let engines: Vec<String> = discover_plugins(layout, PluginKind::Engine)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let comms: Vec<String> = discover_plugins(layout, PluginKind::Comms)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let tools: Vec<String> = discover_tool_plugins(layout)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let memory_events = EventLog::open(layout.event_log_path()).last_seq();
+    let payload = json!({
+        "running": pid.is_some(),
+        "pid": pid,
+        "started_ms": started_ms,
+        "uptime_ms": uptime_ms,
+        "root": layout.root(),
+        "pending_inbox": InboxSpool::new(layout.inbox_dir()).count(),
+        "threads": ThreadStore::new(layout.threads_dir()).count(),
+        "pending_timers": TimerStore::new(layout.timers_dir()).list().map(|t| t.len()).unwrap_or(0),
+        "memory_events": memory_events,
+        "engine_plugins": engines,
+        "comms_plugins": comms,
+        "tool_plugins": tools,
+    });
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
 }
 
 fn run_wake(layout: &Layout, args: &[String]) -> Result<()> {
@@ -112,38 +146,31 @@ fn run_wake(layout: &Layout, args: &[String]) -> Result<()> {
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--addr" if i + 1 < args.len() => {
-                addr = Some(Address::try_new(&args[i + 1])?);
-                i += 2;
-            }
-            other => {
-                positional.push(other.to_string());
-                i += 1;
-            }
+        if args[i] == "--addr" && i + 1 < args.len() {
+            addr = Some(Address::try_new(&args[i + 1])?);
+            i += 2;
+        } else {
+            positional.push(args[i].clone());
+            i += 1;
         }
     }
     if positional.len() < 2 {
-        return Err(Error::invalid_input(
+        return Err(Error::msg(
             "usage: agent ctl wake <delay_secs> <prompt...> [--addr <addr>]",
         ));
     }
     let delay_secs = positional[0]
         .parse::<u64>()
-        .map_err(|_| Error::invalid_input("delay_secs must be a positive integer"))?;
+        .map_err(|_| Error::msg("delay_secs must be a positive integer"))?;
     let prompt = positional[1..].join(" ");
     let addr = match addr {
         Some(a) => a,
         None => default_addr("wake")?,
     };
-    print_response(send_ctl(
-        &layout.socket_path(),
-        CtlOp::Wake {
-            delay_secs,
-            addr,
-            prompt,
-        },
-    )?)
+    let entry =
+        TimerStore::new(layout.timers_dir()).schedule(addr, delay_secs, &prompt, now_ms())?;
+    println!("{}", serde_json::to_string_pretty(&entry)?);
+    Ok(())
 }
 
 fn run_event(layout: &Layout, args: &[String]) -> Result<()> {
@@ -170,31 +197,23 @@ fn run_event(layout: &Layout, args: &[String]) -> Result<()> {
                 kind = match args[i + 1].as_str() {
                     "signal" => EventKind::Signal,
                     "message" => EventKind::Message,
-                    other => {
-                        return Err(Error::invalid_input(format!(
-                            "--kind must be signal or message, got {other}"
-                        )));
-                    }
+                    other => return Err(Error::msg(format!("invalid --kind: {other}"))),
                 };
                 i += 2;
             }
-            other => {
-                return Err(Error::invalid_input(format!(
-                    "unknown event option: {other}"
-                )));
-            }
+            other => return Err(Error::msg(format!("unknown event option: {other}"))),
         }
     }
     if text.trim().is_empty() {
-        return Err(Error::invalid_input(
-            "usage: agent ctl event --text <text> [--addr <addr>] [--sender <name>] [--kind signal|message]",
+        return Err(Error::msg(
+            "usage: agent ctl event --text <text> [--addr <addr>] [--sender S] [--kind signal|message]",
         ));
     }
     let addr = match addr {
         Some(a) => a,
         None => default_addr("event")?,
     };
-    let event = Event {
+    let path = InboxSpool::new(layout.inbox_dir()).push(&Event {
         id: next_id("evt"),
         addr,
         kind,
@@ -204,13 +223,17 @@ fn run_event(layout: &Layout, args: &[String]) -> Result<()> {
         from_bot: false,
         ambient: false,
         addressed_to_other: false,
-    };
-    print_response(send_ctl(&layout.socket_path(), CtlOp::Event { event })?)
+    })?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({ "queued": true, "path": path }))?
+    );
+    Ok(())
 }
 
 fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
     let Some(raw_bin) = args.first() else {
-        return Err(Error::invalid_input(
+        return Err(Error::msg(
             "usage: agent ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--no-reload]",
         ));
     };
@@ -239,11 +262,7 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
                 no_reload = true;
                 i += 1;
             }
-            other => {
-                return Err(Error::invalid_input(format!(
-                    "unknown promote option: {other}"
-                )));
-            }
+            other => return Err(Error::msg(format!("unknown promote option: {other}"))),
         }
     }
 
@@ -251,11 +270,11 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
         let out = Command::new(&bin)
             .arg("selftest")
             .env_remove("AGENT_ROOT")
-            .env_remove("AGENT_SOCK")
             .env_remove("AGENT_ENV_FILE")
+            .env_remove("AGENT_PLUGINS_DIR")
             .output()
             .map_err(|err| {
-                Error::boot(format!(
+                Error::msg(format!(
                     "running candidate selftest {}: {err}",
                     bin.display()
                 ))
@@ -263,7 +282,7 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || !stdout.contains("SELFTEST_OK") {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(Error::boot(format!(
+            return Err(Error::msg(format!(
                 "candidate selftest failed ({}): {}",
                 out.status,
                 stderr.trim()
@@ -276,19 +295,65 @@ fn run_promote(layout: &Layout, args: &[String]) -> Result<()> {
         None => default_addr("boot")?,
     };
     let outcome = promote_binary(layout, &bin, notify_addr, note.as_deref())?;
-    let reloaded = if !no_reload && layout.socket_path().exists() {
-        send_ctl(&layout.socket_path(), CtlOp::Reload)?.ok
+    let reloaded = if !no_reload && layout.ready_path().exists() {
+        trigger_reload(layout)?;
+        true
     } else {
         false
     };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "release": outcome.release_path,
+            "previous": outcome.previous_target,
+            "reloaded": reloaded,
+        }))?
+    );
+    Ok(())
+}
 
-    let payload = json!({
-        "ok": true,
-        "release": outcome.release_path,
-        "previous": outcome.previous_target,
-        "reloaded": reloaded,
-    });
-    println!("{}", serde_json::to_string_pretty(&payload)?);
+/// Signal the running kernel to drain in-flight turns and exit with `EXIT_RELOAD`.
+///
+/// # Errors
+///
+/// Returns an error if `run/reload` cannot be written.
+pub fn trigger_reload(layout: &Layout) -> Result<()> {
+    write_json_atomic(&layout.reload_path(), &json!({ "requested_ms": now_ms() }))
+}
+
+fn exec_comms_ctl(layout: &Layout, plugin_name: &str, args: &[String]) -> Result<()> {
+    let plugin = find_plugin(layout, PluginKind::Comms, plugin_name)?;
+    let ctl = plugin.entrypoint("ctl").ok_or_else(|| {
+        Error::msg(format!(
+            "comms plugin {plugin_name:?} does not provide a `ctl` entrypoint"
+        ))
+    })?;
+    let status = Command::new(&ctl)
+        .args(args)
+        .env("AGENT_ROOT", layout.root())
+        .status()
+        .map_err(|err| Error::msg(format!("executing {}: {err}", ctl.display())))?;
+    if !status.success() {
+        return Err(Error::msg(format!(
+            "comms plugin {plugin_name} ctl exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn exec_memory_ctl(layout: &Layout, args: &[String]) -> Result<()> {
+    let ctl = find_tool_plugin(layout, "memory", "ctl").ok_or_else(|| {
+        Error::msg("memory plugin not found (expected executable plugins/memory/ctl)")
+    })?;
+    let status = Command::new(&ctl)
+        .args(args)
+        .env("AGENT_ROOT", layout.root())
+        .status()
+        .map_err(|err| Error::msg(format!("executing {}: {err}", ctl.display())))?;
+    if !status.success() {
+        return Err(Error::msg(format!("memory plugin exited with {status}")));
+    }
     Ok(())
 }
 
@@ -302,29 +367,19 @@ fn default_addr(fallback_scope: &str) -> Result<Address> {
     Ok(Address::system(fallback_scope))
 }
 
-fn print_response(res: crate::protocol::RpcResponse) -> Result<()> {
-    if !res.ok {
-        return Err(Error::other(
-            res.error.unwrap_or_else(|| "control request failed".into()),
-        ));
-    }
-    if let Some(data) = res.data {
-        println!("{}", serde_json::to_string_pretty(&data)?);
-    }
-    Ok(())
-}
-
 fn ctl_usage() -> &'static str {
     "Usage: agent ctl <command>\n\
      Commands:\n  \
-       status                                            Show live kernel status\n  \
-       send <addr> <text...>                             Send a message via an adapter\n  \
-       read <addr> [--limit N] [--cursor C]              Read history via an adapter\n  \
-       who <adapter>                                     Fetch adapter contact directory\n  \
+       status                                            Show kernel state & discovered plugins\n  \
+       send <addr> <text...>                             Send via comms plugin ctl\n  \
+       read <addr> [--limit N] [--cursor C]              Read history via comms plugin ctl\n  \
+       who <plugin>                                      List contacts via comms plugin ctl\n  \
+       comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
+       memory <search|read|sessions|sql|describe> [...]  Query L1/L2 verbatim event memory\n  \
        wake <delay_secs> <prompt...> [--addr <addr>]     Schedule a one-shot wake-up\n  \
        timers                                            List pending wake-ups\n  \
        cancel-timer <id>                                 Cancel a pending wake-up\n  \
-       event --text <text> [--addr <addr>] [--sender S]  Enqueue an inbound event/signal\n  \
-       reload                                            Drain and reload kernel under Layer 0\n  \
-       promote <bin> [--addr A] [--note N] [--no-reload] Stage release binary and reload"
+       event --text <text> [--addr <addr>] [--sender S]  Drop an event directly into state/inbox/\n  \
+       reload                                            Trigger graceful kernel reload\n  \
+       promote <bin> [--addr A] [--note N] [--no-reload] Stage binary and reload under Layer 0"
 }

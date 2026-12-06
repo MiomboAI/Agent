@@ -1,15 +1,14 @@
-//! The Mind: zero-tool turn kernel, per-address FIFO queues, and exact-deadline timer wheel.
+//! The Mind: ultra-minimal file-spool turn kernel.
 //!
-//! Knows nothing about Slack or any external platform. Events arrive on `agent.sock`
-//! (or recover from `state/inbox/` on boot), run serially per [`Address`] and in parallel
-//! across addresses, and send replies back through whichever adapter owns that address.
+//! Polls `state/inbox/` and `state/timers/`, runs turns serially per [`Address`] and in
+//! parallel across addresses via the configured [`Engine`] plugin, and writes replies
+//! atomically to `state/outbox/<plugin>/`. Zero sockets, zero platform code, zero LLM tools.
 
-use crate::bus::{Bus, BusHandler};
 use crate::engine::{Engine, TurnRequest};
 use crate::error::Result;
-use crate::protocol::{AdapterOp, Address, CtlOp, Event, EventKind, RpcResponse};
 use crate::store::{
-    iso_utc, next_id, now_ms, write_json_atomic, write_private_atomic, InboxSpool, Layout,
+    iso_utc, next_id, now_ms, write_json_atomic, write_private_atomic, Address, Event, EventKind,
+    EventLog, InboxSpool, Layout, LogDirection, NewMemoryEntry, Outbound, OutboxSpool,
     SpooledEvent, ThreadRecord, ThreadStore, TimerStore,
 };
 use serde_json::json;
@@ -19,103 +18,130 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Exit code returned by `agent kernel` on graceful reload so `agent boot` respawns `bin/current`.
+/// Exit code returned on graceful reload so Layer 0 (`agent boot`) respawns `bin/current`.
 pub const EXIT_RELOAD: i32 = 75;
 
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HOT_MEMORY_CHARS: usize = 8_000;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
-You are a personal agent operator running inside a minimal microkernel harness.
-- You have full native shell access on this host. For persistent, long-running, or interactive work, use tmux sessions (and optionally wire tmux hooks to `agent ctl event` to wake yourself on completion).
-- Your environment provides `AGENT_ROOT`, `AGENT_SOCK`, `AGENT_ADDR`, and `AGENT_BIN`.
-- Use `agent ctl` for comms and lifecycle actions:
-  - `agent ctl send <addr> <text>` — post to another conversation
-  - `agent ctl read <addr> [--limit N] [--cursor C]` — read recent history
-  - `agent ctl who <adapter>` — list contacts/people
-  - `agent ctl wake <secs> <prompt> [--addr <addr>]` — schedule a durable one-shot wake-up
-  - `agent ctl timers` / `agent ctl cancel-timer <id>` — inspect or cancel wake-ups
-  - `agent ctl status` — inspect kernel state
+You are a personal agent operator running inside a minimal file-spool microkernel.
+- You have full native shell access on this host. Use tmux for persistent, long-running, or interactive sessions (and optionally wire tmux hooks to `agent ctl event` to wake yourself on completion).
+- Your environment provides `AGENT_ROOT`, `AGENT_ADDR`, and `AGENT_BIN`.
+- Memory (Bitter-Lesson 3-tier):
+  - L2 immutable verbatim log: `$AGENT_ROOT/state/memory/events.jsonl` (never auto-compressed; searchable directly with `rg`/`jq`).
+  - L1 high-scent index (SQLite FTS5 + SQL): `agent ctl memory search <query>`, `agent ctl memory read --from N --to M`, `agent ctl memory sessions`, `agent ctl memory sql \"SELECT ...\"`, `agent ctl memory describe`.
+  - L0 hot cache (optional): `$AGENT_ROOT/memory.md` — keep tiny (only high-frequency facts like preferences/timezones) and cite source `seq` numbers so stale facts can be verified against L2; defer deep recall to query-time search.
+- Use `agent ctl` for comms, wake-ups, and self-modification:
+  - `agent ctl send <addr> <text>` / `agent ctl read <addr>` / `agent ctl who <plugin>`
+  - `agent ctl wake <secs> <prompt> [--addr <addr>]` / `agent ctl timers` / `agent ctl cancel-timer <id>`
+  - `agent ctl status`
   - `agent ctl promote <binary> [--addr <addr>] [--note <text>]` — safely deploy a rebuilt binary with automatic Layer 0 rollback
 - Your final text reply posts directly back to the originating conversation (`AGENT_ADDR`). Reply with exactly `SILENCE` to post nothing.";
 
-/// Reason [`run_kernel`] exited cleanly.
+/// Clean exit reason from [`run_kernel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelExit {
     /// Stopped by SIGINT/SIGTERM or external shutdown flag.
     Shutdown,
-    /// Stopped by `agent ctl reload`; Layer 0 should immediately spawn `bin/current`.
-    Reload,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StopReason {
-    Running,
-    Shutdown,
+    /// Stopped by `run/reload` trigger; Layer 0 should immediately spawn `bin/current`.
     Reload,
 }
 
 struct QueueState {
     queues: HashMap<Address, VecDeque<SpooledEvent>>,
     active: HashSet<Address>,
-    accepting_turns: bool,
+    in_flight_files: HashSet<PathBuf>,
+    accepting: bool,
 }
 
 struct KernelCore {
     layout: Layout,
-    bus: Bus,
     engine: Arc<dyn Engine>,
     inbox: InboxSpool,
+    outbox: OutboxSpool,
     threads: ThreadStore,
     timers: TimerStore,
-    timer_lock: Mutex<()>,
-    timer_wake: Condvar,
-    queue_lock: Mutex<QueueState>,
+    event_log: EventLog,
+    state: Mutex<QueueState>,
     drained: Condvar,
-    stop_reason: Mutex<StopReason>,
-    stop_wake: Condvar,
-    started_ms: u64,
     current_exe: String,
 }
 
 impl KernelCore {
-    fn enqueue_spooled(self: &Arc<Self>, spooled: SpooledEvent) {
-        let addr = spooled.event.addr.clone();
-        let should_spawn = {
-            let mut state = self.queue_lock.lock().expect("queue lock poisoned");
-            if !state.accepting_turns {
-                // Already persisted on disk in state/inbox/; the next kernel incarnation will run it.
+    fn enqueue_new_inbox_files(self: &Arc<Self>) {
+        let pending = match self.inbox.scan() {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("kernel: inbox scan failed: {err}");
                 return;
             }
-            state
-                .queues
-                .entry(addr.clone())
-                .or_default()
-                .push_back(spooled);
-            state.active.insert(addr.clone())
         };
-        if should_spawn {
-            let core = Arc::clone(self);
-            thread::spawn(move || core.run_address_worker(addr));
+        for spooled in pending {
+            let addr = spooled.event.addr.clone();
+            let should_spawn = {
+                let mut guard = self.state.lock().expect("queue lock poisoned");
+                if !guard.accepting || !guard.in_flight_files.insert(spooled.path.clone()) {
+                    continue;
+                }
+                guard
+                    .queues
+                    .entry(addr.clone())
+                    .or_default()
+                    .push_back(spooled);
+                guard.active.insert(addr.clone())
+            };
+            if should_spawn {
+                let core = Arc::clone(self);
+                thread::spawn(move || core.run_address_worker(addr));
+            }
+        }
+    }
+
+    fn fire_due_timers(&self) {
+        let due = match self.timers.pop_due(now_ms()) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("kernel: timer scan failed: {err}");
+                return;
+            }
+        };
+        for entry in due {
+            let event = Event {
+                id: next_id("wake"),
+                addr: entry.addr,
+                kind: EventKind::Signal,
+                sender: "timer".into(),
+                text: format!("Wake-up: {}", entry.prompt),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            };
+            if let Err(err) = self.inbox.push(&event) {
+                eprintln!("kernel: failed spooling due timer {}: {err}", entry.id);
+            }
         }
     }
 
     fn run_address_worker(self: Arc<Self>, addr: Address) {
         loop {
             let next = {
-                let mut state = self.queue_lock.lock().expect("queue lock poisoned");
-                let item = if state.accepting_turns {
-                    state.queues.get_mut(&addr).and_then(VecDeque::pop_front)
+                let mut guard = self.state.lock().expect("queue lock poisoned");
+                let item = if guard.accepting {
+                    guard.queues.get_mut(&addr).and_then(VecDeque::pop_front)
                 } else {
                     None
                 };
                 if item.is_none() {
-                    if state.queues.get(&addr).is_some_and(VecDeque::is_empty) {
-                        state.queues.remove(&addr);
+                    if guard.queues.get(&addr).is_some_and(VecDeque::is_empty) {
+                        guard.queues.remove(&addr);
                     }
-                    state.active.remove(&addr);
-                    if state.active.is_empty() {
+                    guard.active.remove(&addr);
+                    if guard.active.is_empty() {
                         self.drained.notify_all();
                     }
                     return;
@@ -123,12 +149,18 @@ impl KernelCore {
                 item
             };
             if let Some(spooled) = next {
-                self.process_one(spooled);
+                self.process_one(&spooled);
+                self.inbox.complete(&spooled.path);
+                self.state
+                    .lock()
+                    .expect("queue lock poisoned")
+                    .in_flight_files
+                    .remove(&spooled.path);
             }
         }
     }
 
-    fn process_one(&self, spooled: SpooledEvent) {
+    fn process_one(&self, spooled: &SpooledEvent) {
         let event = &spooled.event;
         let existing = match self.threads.load(&event.addr) {
             Ok(rec) => rec,
@@ -138,15 +170,23 @@ impl KernelCore {
             }
         };
         let session_id = existing.as_ref().and_then(|r| r.session_id.as_deref());
+        if let Err(err) = self.event_log.append(NewMemoryEntry {
+            addr: &event.addr,
+            direction: LogDirection::In,
+            kind: event.kind,
+            sender: &event.sender,
+            session_id,
+            model: None,
+            text: &event.text,
+            ts_ms: event.ts_ms,
+        }) {
+            eprintln!("kernel: failed appending inbound memory log: {err}");
+        }
         let prompt = self.build_prompt(event, session_id.is_none());
         let env = vec![
             (
                 "AGENT_ROOT".into(),
                 self.layout.root().display().to_string(),
-            ),
-            (
-                "AGENT_SOCK".into(),
-                self.layout.socket_path().display().to_string(),
             ),
             ("AGENT_ADDR".into(), event.addr.to_string()),
             ("AGENT_BIN".into(), self.current_exe.clone()),
@@ -161,7 +201,6 @@ impl KernelCore {
         let mut outcome = self.engine.run_turn(&req);
         if let Ok(ref turn) = outcome {
             if turn.response.trim().is_empty() {
-                // Retry once on an empty turn, matching proven fleet reliability behavior.
                 outcome = self.engine.run_turn(&req);
             }
         }
@@ -179,6 +218,18 @@ impl KernelCore {
                 if let Err(err) = self.threads.save(&record) {
                     eprintln!("kernel: failed saving thread {}: {err}", event.addr);
                 }
+                if let Err(err) = self.event_log.append(NewMemoryEntry {
+                    addr: &event.addr,
+                    direction: LogDirection::Out,
+                    kind: event.kind,
+                    sender: "agent",
+                    session_id: record.session_id.as_deref(),
+                    model: record.last_model.as_deref(),
+                    text: &turn.response,
+                    ts_ms: record.updated_ms,
+                }) {
+                    eprintln!("kernel: failed appending outbound memory log: {err}");
+                }
                 self.deliver_reply(event, &turn.response);
             }
             Err(err) => {
@@ -188,8 +239,6 @@ impl KernelCore {
                 }
             }
         }
-
-        self.inbox.complete(&spooled.path);
     }
 
     fn build_prompt(&self, event: &Event, is_first_turn: bool) -> String {
@@ -206,8 +255,19 @@ impl KernelCore {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
             sections.push(system.trim().to_string());
+            if let Ok(hot_cache) = fs::read_to_string(self.layout.memory_cache_path()) {
+                let trimmed = hot_cache.trim();
+                if !trimmed.is_empty() {
+                    let body: String = trimmed.chars().take(MAX_HOT_MEMORY_CHARS).collect();
+                    let suffix = if trimmed.chars().count() > MAX_HOT_MEMORY_CHARS {
+                        "\n…(truncated; keep memory.md concise and query state/memory/events.jsonl for detail)"
+                    } else {
+                        ""
+                    };
+                    sections.push(format!("[L0 Hot Memory Cache (memory.md)]\n{body}{suffix}"));
+                }
+            }
         }
-
         let kind_label = match event.kind {
             EventKind::Message => "message",
             EventKind::Signal => "signal",
@@ -248,261 +308,55 @@ impl KernelCore {
             }
             return;
         }
-        let op = AdapterOp::Send {
+        let out = Outbound {
+            id: next_id("out"),
             addr: event.addr.clone(),
             text: trimmed.to_string(),
+            ts_ms: now_ms(),
             reply_to_bot: event.from_bot,
         };
-        match self.bus.call_adapter(event.addr.adapter(), op) {
-            Ok(res) if res.ok => {}
-            Ok(res) => eprintln!(
-                "kernel: adapter {} rejected reply for {}: {}",
-                event.addr.adapter(),
-                event.addr,
-                res.error.as_deref().unwrap_or("unknown error")
-            ),
-            Err(err) => eprintln!("kernel: could not deliver reply to {}: {err}", event.addr),
+        if let Err(err) = self.outbox.push(&out) {
+            eprintln!(
+                "kernel: failed writing outbox reply for {}: {err}",
+                event.addr
+            );
         }
-    }
-
-    fn request_stop(&self, reason: StopReason) {
-        let mut guard = self.stop_reason.lock().expect("stop lock poisoned");
-        if *guard == StopReason::Running {
-            *guard = reason;
-            self.stop_wake.notify_all();
-        }
-        self.timer_wake.notify_all();
     }
 
     fn wait_for_drain(&self, timeout: Duration) {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut state = self.queue_lock.lock().expect("queue lock poisoned");
-        state.accepting_turns = false;
-        while !state.active.is_empty() {
-            let now = std::time::Instant::now();
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().expect("queue lock poisoned");
+        guard.accepting = false;
+        while !guard.active.is_empty() {
+            let now = Instant::now();
             if now >= deadline {
                 eprintln!(
                     "kernel: drain timed out with {} active address(es)",
-                    state.active.len()
+                    guard.active.len()
                 );
                 break;
             }
             let (next, _) = self
                 .drained
-                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
                 .expect("drained condvar poisoned");
-            state = next;
-        }
-    }
-
-    fn run_timer_loop(self: Arc<Self>) {
-        loop {
-            if *self.stop_reason.lock().expect("stop lock poisoned") != StopReason::Running {
-                return;
-            }
-            let now = now_ms();
-            let due = {
-                let _guard = self.timer_lock.lock().expect("timer lock poisoned");
-                self.timers.pop_due(now)
-            };
-            match due {
-                Ok(entries) => {
-                    for entry in entries {
-                        let event = Event {
-                            id: next_id("wake"),
-                            addr: entry.addr,
-                            kind: EventKind::Signal,
-                            sender: "timer".into(),
-                            text: format!("Wake-up: {}", entry.prompt),
-                            ts_ms: now_ms(),
-                            from_bot: false,
-                            ambient: false,
-                            addressed_to_other: false,
-                        };
-                        match self.inbox.push(&event) {
-                            Ok(path) => self.enqueue_spooled(SpooledEvent { path, event }),
-                            Err(err) => eprintln!("kernel: failed spooling timer wake-up: {err}"),
-                        }
-                    }
-                }
-                Err(err) => eprintln!("kernel: timer store error: {err}"),
-            }
-
-            let wait_for = {
-                let _guard = self.timer_lock.lock().expect("timer lock poisoned");
-                match self.timers.next_deadline_ms() {
-                    Ok(Some(deadline_ms)) => {
-                        let delta = deadline_ms.saturating_sub(now_ms());
-                        Duration::from_millis(delta.clamp(50, 30_000))
-                    }
-                    _ => Duration::from_secs(30),
-                }
-            };
-
-            let guard = self.timer_lock.lock().expect("timer lock poisoned");
-            if *self.stop_reason.lock().expect("stop lock poisoned") != StopReason::Running {
-                return;
-            }
-            let _ = self
-                .timer_wake
-                .wait_timeout(guard, wait_for)
-                .expect("timer condvar poisoned");
+            guard = next;
         }
     }
 }
 
-struct KernelBusHandler {
-    core: Arc<KernelCore>,
-}
-
-impl BusHandler for KernelBusHandler {
-    fn on_event(&self, event: Event) -> Result<()> {
-        let path = self.core.inbox.push(&event)?;
-        self.core.enqueue_spooled(SpooledEvent { path, event });
-        Ok(())
-    }
-
-    fn on_ctl(&self, op: CtlOp) -> RpcResponse {
-        match op {
-            CtlOp::Event { event } => match self.on_event(event) {
-                Ok(()) => RpcResponse::ok(0, json!({ "queued": true })),
-                Err(err) => RpcResponse::err(0, err.to_string()),
-            },
-            CtlOp::Send { addr, text } => {
-                if addr.is_system() {
-                    return RpcResponse::err(0, "cannot send directly to system:* address");
-                }
-                let adapter = addr.adapter().to_string();
-                match self.core.bus.call_adapter(
-                    &adapter,
-                    AdapterOp::Send {
-                        addr,
-                        text,
-                        reply_to_bot: false,
-                    },
-                ) {
-                    Ok(res) => res,
-                    Err(err) => RpcResponse::err(0, err.to_string()),
-                }
-            }
-            CtlOp::Read {
-                addr,
-                limit,
-                cursor,
-            } => {
-                let adapter = addr.adapter().to_string();
-                match self.core.bus.call_adapter(
-                    &adapter,
-                    AdapterOp::Read {
-                        addr,
-                        limit: limit.clamp(1, 100),
-                        cursor,
-                    },
-                ) {
-                    Ok(res) => res,
-                    Err(err) => RpcResponse::err(0, err.to_string()),
-                }
-            }
-            CtlOp::Directory { adapter } => {
-                match self.core.bus.call_adapter(&adapter, AdapterOp::Directory) {
-                    Ok(res) => res,
-                    Err(err) => RpcResponse::err(0, err.to_string()),
-                }
-            }
-            CtlOp::Wake {
-                delay_secs,
-                addr,
-                prompt,
-            } => {
-                let res = {
-                    let _guard = self.core.timer_lock.lock().expect("timer lock poisoned");
-                    self.core
-                        .timers
-                        .schedule(addr, delay_secs, &prompt, now_ms())
-                };
-                match res {
-                    Ok(entry) => {
-                        self.core.timer_wake.notify_all();
-                        RpcResponse::ok(0, serde_json::to_value(entry).unwrap_or_default())
-                    }
-                    Err(err) => RpcResponse::err(0, err.to_string()),
-                }
-            }
-            CtlOp::Timers => {
-                let res = {
-                    let _guard = self.core.timer_lock.lock().expect("timer lock poisoned");
-                    self.core.timers.load()
-                };
-                match res {
-                    Ok(list) => RpcResponse::ok(0, json!({ "timers": list })),
-                    Err(err) => RpcResponse::err(0, err.to_string()),
-                }
-            }
-            CtlOp::CancelTimer { id } => {
-                let res = {
-                    let _guard = self.core.timer_lock.lock().expect("timer lock poisoned");
-                    self.core.timers.cancel(&id)
-                };
-                match res {
-                    Ok(removed) => {
-                        self.core.timer_wake.notify_all();
-                        RpcResponse::ok(0, json!({ "removed": removed }))
-                    }
-                    Err(err) => RpcResponse::err(0, err.to_string()),
-                }
-            }
-            CtlOp::Status => {
-                let active = self
-                    .core
-                    .queue_lock
-                    .lock()
-                    .expect("queue lock poisoned")
-                    .active
-                    .len();
-                let pending_timers = {
-                    let _guard = self.core.timer_lock.lock().expect("timer lock poisoned");
-                    self.core.timers.load().map(|t| t.len()).unwrap_or(0)
-                };
-                RpcResponse::ok(
-                    0,
-                    json!({
-                        "pid": std::process::id(),
-                        "root": self.core.layout.root(),
-                        "socket": self.core.layout.socket_path(),
-                        "started_ms": self.core.started_ms,
-                        "uptime_ms": now_ms().saturating_sub(self.core.started_ms),
-                        "adapters": self.core.bus.connected_adapters(),
-                        "active_turns": active,
-                        "threads": self.core.threads.count(),
-                        "pending_timers": pending_timers,
-                    }),
-                )
-            }
-            CtlOp::Reload => {
-                self.core.request_stop(StopReason::Reload);
-                RpcResponse::ok(0, json!({ "reloading": true }))
-            }
-        }
-    }
-}
-
-/// Run the microkernel until `external_stop` is set or `agent ctl reload` arrives.
-///
-/// Binds `run/agent.sock`, writes the `run/ready` handshake file, replays any durable
-/// `state/inbox/` events, runs the timer wheel, and drains in-flight turns on exit.
+/// Run the file-spool kernel until `stop` is set or `run/reload` appears.
 ///
 /// # Errors
 ///
-/// Returns an error if directories cannot be created, the socket cannot bind, or `run/ready`
-/// cannot be written.
+/// Returns an error if directories or `run/ready` cannot be created.
 pub fn run_kernel(
     layout: Layout,
     engine: Arc<dyn Engine>,
-    external_stop: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 ) -> Result<KernelExit> {
     layout.ensure_dirs()?;
-    let bus = Bus::new(layout.socket_path());
-    let listener = bus.bind()?;
+    let _ = fs::remove_file(layout.reload_path());
     let started_ms = now_ms();
     let current_exe = std::env::current_exe()
         .unwrap_or_else(|_| PathBuf::from("agent"))
@@ -511,85 +365,47 @@ pub fn run_kernel(
 
     let core = Arc::new(KernelCore {
         inbox: InboxSpool::new(layout.inbox_dir()),
+        outbox: OutboxSpool::new(layout.outbox_root()),
         threads: ThreadStore::new(layout.threads_dir()),
-        timers: TimerStore::new(layout.timers_path()),
+        timers: TimerStore::new(layout.timers_dir()),
+        event_log: EventLog::open(layout.event_log_path()),
         layout: layout.clone(),
-        bus: bus.clone(),
         engine,
-        timer_lock: Mutex::new(()),
-        timer_wake: Condvar::new(),
-        queue_lock: Mutex::new(QueueState {
+        state: Mutex::new(QueueState {
             queues: HashMap::new(),
             active: HashSet::new(),
-            accepting_turns: true,
+            in_flight_files: HashSet::new(),
+            accepting: true,
         }),
         drained: Condvar::new(),
-        stop_reason: Mutex::new(StopReason::Running),
-        stop_wake: Condvar::new(),
-        started_ms,
         current_exe,
     });
 
-    let bus_stop = Arc::new(AtomicBool::new(false));
-    let handler = Arc::new(KernelBusHandler {
-        core: Arc::clone(&core),
-    });
-    let bus_thread = {
-        let bus = bus.clone();
-        let bus_stop = Arc::clone(&bus_stop);
-        thread::spawn(move || bus.serve(listener, handler, bus_stop))
-    };
-
-    let timer_thread = {
-        let core = Arc::clone(&core);
-        thread::spawn(move || core.run_timer_loop())
-    };
-
-    // Signal readiness to Layer 0 only after the socket is accepting connections.
     write_json_atomic(
         &layout.ready_path(),
-        &json!({
-            "pid": std::process::id(),
-            "started_ms": started_ms,
-            "socket": layout.socket_path(),
-        }),
+        &json!({ "pid": std::process::id(), "started_ms": started_ms }),
     )?;
 
-    // Recover any spooled events that survived a previous crash or self-reload.
-    for spooled in core.inbox.load_pending()? {
-        core.enqueue_spooled(spooled);
+    let mut exit = KernelExit::Shutdown;
+    let mut last_timer_check = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+
+    while !stop.load(Ordering::Relaxed) {
+        if layout.reload_path().exists() {
+            let _ = fs::remove_file(layout.reload_path());
+            exit = KernelExit::Reload;
+            break;
+        }
+        if last_timer_check.elapsed() >= Duration::from_millis(250) {
+            core.fire_due_timers();
+            last_timer_check = Instant::now();
+        }
+        core.enqueue_new_inbox_files();
+        thread::sleep(POLL_INTERVAL);
     }
 
-    // Wait for either external SIGINT/SIGTERM or an in-band CtlOp::Reload.
-    let exit_reason = {
-        let mut guard = core.stop_reason.lock().expect("stop lock poisoned");
-        loop {
-            if *guard != StopReason::Running {
-                break *guard;
-            }
-            if external_stop.load(Ordering::Relaxed) {
-                *guard = StopReason::Shutdown;
-                break StopReason::Shutdown;
-            }
-            let (next, _) = core
-                .stop_wake
-                .wait_timeout(guard, Duration::from_millis(100))
-                .expect("stop condvar poisoned");
-            guard = next;
-        }
-    };
-
-    // Allow CtlOp::Reload response to flush before closing the socket, then drain turns.
-    thread::sleep(Duration::from_millis(50));
     let _ = fs::remove_file(layout.ready_path());
     core.wait_for_drain(DRAIN_TIMEOUT);
-    bus_stop.store(true, Ordering::Relaxed);
-    core.timer_wake.notify_all();
-    let _ = bus_thread.join();
-    let _ = timer_thread.join();
-
-    Ok(match exit_reason {
-        StopReason::Reload => KernelExit::Reload,
-        StopReason::Shutdown | StopReason::Running => KernelExit::Shutdown,
-    })
+    Ok(exit)
 }

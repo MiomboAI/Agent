@@ -1,93 +1,63 @@
-# Agent (v2 — Microkernel)
+# Agent (v3 — File-Spool Microkernel + Plugin Model)
 
-> A minimalist, self-modifiable personal agent harness in synchronous Rust.
-> Clean separation between the **Comms Bus** (human/world side), a **zero-tool Mind Kernel**, and **Layer 0 rollback supervision**.
+> Ultra-minimal, self-modifiable personal agent harness.
+> **3 Rust crates, zero sockets, zero built-in tools, Bitter-Lesson 3-tier memory, and zero-dependency Python 3 plugins.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org)
 
-## Design Philosophy
+## Architecture in 30 Seconds
 
-Start from a simple thought experiment: *suppose the underlying model is fully trusted and capable—what is the smallest harness that gives it full control of the computer, clean human communication, and safe self-modification?*
+1. **The Filesystem IS the Bus:** Comms plugins (`slack`, `cli`, or anything you drop into `plugins/comms/`) write inbound messages atomically (`0600`) to `state/inbox/` and deliver outbound replies from `state/outbox/<plugin>/`. No custom socket framing, no RPC multiplexer, no dropped messages during kernel restarts.
+2. **Zero-Tool Mind (`agent kernel`):** Polls `state/inbox/` and lock-free `state/timers/`, runs one turn at a time per conversation (parallel across conversations) through an executable engine plugin (`plugins/engines/<name>/run`), and appends every inbound & outbound turn verbatim to `state/memory/events.jsonl`. The model uses its own native shell (`tmux` for persistent sessions, `agent ctl` for memory, wake-ups, comms, and self-promotion).
+3. **Bitter-Lesson 3-Tier Memory ($0 ingest, zero lossy extraction):**
+   Applies [MemoryTax (arXiv:2610.29823)](https://arxiv.org/pdf/2610.29823) and [The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory):
+   - **L2 — Immutable Verbatim Event Log (`state/memory/events.jsonl`):** Lossless append-only record written by the kernel at zero LLM cost; searchable directly with `rg`/`jq`.
+   - **L1 — High-Scent Index (`plugins/memory/ctl` → `state/memory/index.sqlite` FTS5):** Deterministic, rebuildable SQLite FTS5 + read-only SQL index queried on demand (`agent ctl memory search|read|sessions|sql|describe`).
+   - **L0 — Optional Hot Cache (`memory.md`):** Small, agent-owned markdown cache loaded on first turn of new threads, citing source `seq` IDs in L2—never populated by lossy background extractors or dreamers.
+4. **Safe Self-Modification (`agent boot`):** Layer 0 watchdog supervising `bin/current kernel`. `agent ctl promote <new-bin>` verifies `selftest`, stages `bin/releases/`, swaps `bin/previous` & `bin/current`, drops a continuation note into `state/inbox/`, and triggers graceful reload (`EXIT_RELOAD = 75`). If the new binary crashes or misses `run/ready`, Layer 0 automatically reverts to `bin/previous` and drops the crash stderr into `state/inbox/`.
 
-1. **Zero-tool kernel (`Option B`):** The kernel defines no custom LLM tool protocol—no `AGENT_TOOL_CALL` parsers, no retry heuristics, no outbound markup sanitizers. Its entire engine seam is one function: `run_turn(session_id, prompt) -> (session_id, reply)`. Each CLI preset runs with full native shell/file access; persistent/watchable work uses `tmux` directly.
-2. **Symmetric Comms Bus (`run/agent.sock`):** Platform adapters (`slack`, `cli`, or any external script speaking newline-delimited JSON) connect over a local Unix domain socket. The core kernel never imports a single Slack type.
-3. **Safe self-modification (`agent boot`):** A tiny immutable Layer 0 watchdog supervises `bin/current kernel`. Because adapters run out-of-process and events spool durably to `state/inbox/`, the agent can edit its own code, build, and run `agent ctl promote <new-bin>` without dropping Slack messages—and if the new binary crashes or misses `run/ready`, Layer 0 automatically reverts to `bin/previous` and injects the crash stderr straight into the agent's inbox.
+## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
 
-## Supported Engines
+- **Engines (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`--dangerously-bypass-approvals-and-sandbox`), `pi` (`--approve`), `kimi` (headless `-p`), `grok` (`--always-approve`), `muse` (`--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`).
+- **Comms (`plugins/comms/`):**
+  - `cli` — interactive local terminal chat (`agent plugin cli`).
+  - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).
+- **Memory (`plugins/memory/`):** SQLite FTS5 + read-only SQL closed-loop search (`agent ctl memory ...`).
 
-| Engine (`AGENT_ENGINE`) | Mode | Notes |
-| --- | --- | --- |
-| `agy` | `--dangerously-skip-permissions` | JSON one-shot, `--conversation` resume |
-| `claude` | `--dangerously-skip-permissions` (`--allowedTools` under `root`, or `AGENT_CLAUDE_PERMISSION_MODE`) | JSON one-shot, `--resume` |
-| `codex` | `--dangerously-bypass-approvals-and-sandbox` | JSONL stream, `exec resume` |
-| `pi` | `--approve` (native tools enabled) | JSONL stream, `--session` resume |
-| `kimi` | Headless `-p` (native tools enabled) | `stream-json`, `-S` resume |
-| `grok` | `--always-approve` | JSON one-shot, `--resume` |
-| `muse` | `--yolo` | JSONL stream, `--session-id` resume |
-| `command` | Pluggable `AGENT_COMMAND` | Prompt on stdin; stdout plain text or `{"response","session_id"}` |
+See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Python, Node, Bash, or Rust.
 
 ## Quick Start
 
 ```sh
 cargo build --release
-./target/release/agent selftest       # offline smoke test -> SELFTEST_OK
-./target/release/agent detect         # installed CLI engines (JSON)
+./target/release/agent selftest   # offline check -> SELFTEST_OK
+./target/release/agent plugins    # list discovered engine and comms plugins
 ```
 
-### Local Interactive Trial (No Slack Required)
+### Local Trial (No Slack Required)
 
-Terminal 1 — start Layer 0 watchdog + mock (or real) kernel:
 ```sh
+# Terminal 1 — Layer 0 watchdog + mock (or AGENT_ENGINE=agy / pi / ...)
 AGENT_ROOT=/tmp/my-agent ./target/release/agent boot --mock
-```
 
-Terminal 2 — connect the interactive CLI Comms adapter:
-```sh
-AGENT_ROOT=/tmp/my-agent ./target/release/agent adapter cli
-```
+# Terminal 2 — interactive CLI comms plugin
+AGENT_ROOT=/tmp/my-agent ./target/release/agent plugin cli
 
-Terminal 3 — inspect status, schedule a wake-up, or inject an event:
-```sh
+# Terminal 3 — inspect status, query memory, or schedule a wake-up
 AGENT_ROOT=/tmp/my-agent ./target/release/agent ctl status
-AGENT_ROOT=/tmp/my-agent ./target/release/agent ctl wake 10 "Check the build" --addr cli:local
+AGENT_ROOT=/tmp/my-agent ./target/release/agent ctl memory describe
+AGENT_ROOT=/tmp/my-agent ./target/release/agent ctl wake 10 "Check build" --addr cli:local
 ```
 
-### Production with Slack
-
-Run `agent boot` (kernel supervisor) and `agent adapter slack` as sibling services (see `agent.service` and `agent-slack.service`). Because the Slack adapter runs in its own process with a reconnect buffer, reloading or upgrading the kernel keeps the Slack Socket Mode connection alive and drops zero messages.
-
-## Self-Modification Workflow
-
-From its native shell or tmux pane, the agent has `AGENT_ROOT`, `AGENT_SOCK`, `AGENT_ADDR`, and `AGENT_BIN` in its environment:
+### Self-Modification
 
 ```sh
 cargo test && cargo build --release
 "$AGENT_BIN" ctl promote ./target/release/agent \
   --addr "$AGENT_ADDR" \
-  --note "Upgraded to latest commit; verify status and report back."
+  --note "Upgraded cleanly; verify new PID and report back."
 ```
-
-`promote` runs `<candidate> selftest`, stages an immutable copy in `bin/releases/`, saves `bin/previous`, atomically flips `bin/current`, durably spools the continuation note into `state/inbox/`, and asks the kernel to drain in-flight turns and exit with code `75` (`EXIT_RELOAD`). Layer 0 immediately boots the new binary; if it crashes or fails `run/ready`, Layer 0 reverts to `bin/previous` and wakes the agent with the captured stderr.
-
-## Configuration
-
-Copy `.env.example` to `<AGENT_ROOT>/.env` (real environment variables always take precedence over `.env`).
-
-| Key | Meaning |
-| --- | --- |
-| `AGENT_ROOT` | Instance directory (defaults to current working directory). |
-| `AGENT_ENGINE` | Required in production: `agy`, `claude`, `codex`, `pi`, `kimi`, `grok`, `muse`, or `command`. |
-| `AGENT_MODEL`, `AGENT_EFFORT`, `AGENT_SERVICE_TIER` | Optional overrides for the preset defaults. |
-| `AGENT_COMMAND` | Shell command executed when `AGENT_ENGINE=command`. |
-| `AGENT_CLAUDE_PERMISSION_MODE` | Optional `--permission-mode` override for `claude`. |
-| `AGENT_TIMEOUT_MS` | Per-turn timeout in milliseconds (default `300000`). |
-| `AGENT_BOOT_READY_TIMEOUT_SECS` | Layer 0 startup `run/ready` timeout (default `15`). |
-| `AGENT_BOOT_MIN_UPTIME_SECS` | Early-crash rollback window after `READY` (default `3`). |
-| `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | Slack Bot and App-Level Socket Mode tokens (adapter only). |
-| `BRIDGE_CHANNEL_ID` | Optional ambient channel ID; reply `SILENCE` posts nothing. |
-| `SLACK_BOT_ALLOWLIST` | Optional comma-separated bot user IDs allowed to mention this agent (with one-hop loop guard). |
-| `LIVENESS_CHANNEL_ID`, `LIVENESS_LEASE_MINUTES` | Optional scheduled-message dead-man's switch (default `15` min, range `7..=172800`). |
 
 ## License
 

@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from agent_plugin import emit_turn, first_json_object, read_prompt, run_cli
+
+prompt = read_prompt()
+session_id = os.environ.get("AGENT_SESSION_ID") or None
+model = os.environ.get("AGENT_MODEL") or os.environ.get("AGY_MODEL") or "Gemini 4 Neon (High)"
+binary = os.environ.get("AGY_BIN") or "agy"
+
+argv = [
+    binary,
+    "--model",
+    model,
+    "--dangerously-skip-permissions",
+    "--disable-slash-commands",
+    "--output-format",
+    "json",
+]
+if session_id:
+    argv.extend(["--conversation", session_id])
+argv.append(f"--print={prompt}")
+
+parsed = first_json_object(run_cli(argv), "agy")
+if parsed.get("status") != "SUCCESS":
+    err = parsed.get("error")
+    detail = f": {str(err)[:220]}" if err is not None else ""
+    sys.stderr.write(f"agy status {parsed.get('status')}{detail}\n")
+    sys.exit(1)
+
+emit_turn(
+    response=str(parsed.get("response") or ""),
+    session_id=parsed.get("conversation_id") or session_id,
+    served_model=parsed.get("model") or model,
+)

@@ -1,0 +1,21 @@
+{
+  "name": "slack",
+  "kind": "comms",
+  "runtime": "python3",
+  "description": "Zero-dependency Slack Socket Mode comms plugin with full rich formatting (mrkdwn, markdown table blocks, mention-safe chunking, files.uploadV2, bot allowlist one-hop guard, and opt-in liveness lease)",
+  "entrypoints": {
+    "listen": "listen",
+    "ctl": "ctl"
+  },
+  "env": {
+    "required": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+    "optional": [
+      "BRIDGE_CHANNEL_ID",
+      "SLACK_BOT_ALLOWLIST",
+      "LIVENESS_CHANNEL_ID",
+      "LIVENESS_LEASE_MINUTES",
+      "AGENT_NAME",
+      "SLACK_API_BASE"
+    ]
+  }
+}

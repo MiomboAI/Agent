@@ -1,4 +1,4 @@
-name: Agent v2 CI
+name: Agent v3 CI
 
 on:
   pull_request:
@@ -19,7 +19,7 @@ jobs:
           fetch-depth: 0
       - name: Check formatting
         run: cargo fmt -- --check
-      - name: Compile and test with local fixtures
+      - name: Compile and test Rust microkernel
         run: cargo test --locked
       - name: Compile all test targets
         run: cargo test --locked --all-targets --no-run
@@ -27,6 +27,10 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Check documentation
         run: cargo doc --locked --no-deps
+      - name: Run Python plugin test suite
+        run: |
+          cargo build --locked
+          python3 -m unittest -v tests/test_plugins.py
       - name: Check patch whitespace
         env:
           CHECK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

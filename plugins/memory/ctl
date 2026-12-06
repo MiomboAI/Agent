@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Bitter-Lesson L1/L2 closed-loop memory plugin (zero-dependency Python 3 stdlib).
+
+Maintains a purely deterministic, rebuildable SQLite FTS5 index (`state/memory/index.sqlite`)
+derived incrementally from the immutable verbatim L2 event log (`state/memory/events.jsonl`).
+Zero LLM extraction, zero ingest cost, full query-time epistemic search:
+  - search <query> [--addr A] [--limit N]
+  - read --from N --to M [--addr A]
+  - sessions [--limit N] [--since ISO]
+  - sql "<read-only SELECT>"
+  - describe
+  - rebuild
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from agent_plugin import agent_root, ensure_private_dir
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    iso_utc TEXT NOT NULL,
+    addr TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    session_id TEXT,
+    model TEXT,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_addr_seq ON events(addr, seq);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    text,
+    sender,
+    addr,
+    content='events',
+    content_rowid='seq',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts(rowid, text, sender, addr)
+    VALUES (new.seq, new.text, new.sender, new.addr);
+END;
+"""
+
+
+def memory_paths(root: Path) -> tuple[Path, Path]:
+    mem_dir = root / "state" / "memory"
+    ensure_private_dir(mem_dir)
+    return mem_dir / "events.jsonl", mem_dir / "index.sqlite"
+
+
+def sync_index(root: Path, force_rebuild: bool = False) -> Path:
+    log_path, db_path = memory_paths(root)
+    if force_rebuild and db_path.exists():
+        db_path.unlink()
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
+        con.executescript(SCHEMA_SQL)
+        row = con.execute("SELECT value FROM meta WHERE key = 'log_offset'").fetchone()
+        offset = int(row[0]) if row else 0
+
+        if not log_path.is_file():
+            return db_path
+
+        size = log_path.stat().st_size
+        if size < offset:
+            # Log was truncated or replaced; rebuild cleanly from byte 0.
+            con.executescript(
+                "DELETE FROM events; INSERT INTO events_fts(events_fts) VALUES('rebuild');"
+            )
+            offset = 0
+
+        if size > offset:
+            with log_path.open("rb") as f:
+                f.seek(offset)
+                batch: list[tuple] = []
+                new_offset = offset
+                for raw in f:
+                    if not raw.endswith(b"\n"):
+                        # Partial trailing write; stop before it until complete.
+                        break
+                    new_offset += len(raw)
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    batch.append((
+                        int(rec["seq"]),
+                        int(rec["ts_ms"]),
+                        str(rec["iso_utc"]),
+                        str(rec["addr"]),
+                        str(rec["direction"]),
+                        str(rec["kind"]),
+                        str(rec["sender"]),
+                        rec.get("session_id"),
+                        rec.get("model"),
+                        str(rec["text"]),
+                    ))
+            if batch:
+                con.executemany(
+                    "INSERT OR IGNORE INTO events "
+                    "(seq, ts_ms, iso_utc, addr, direction, kind, sender, session_id, model, text) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    batch,
+                )
+            con.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('log_offset', ?)",
+                (str(new_offset),),
+            )
+            con.commit()
+    finally:
+        con.close()
+    return db_path
+
+
+def open_readonly(db_path: Path) -> sqlite3.Connection:
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only = ON")
+    return con
+
+
+def cmd_search(db_path: Path, args: list[str]) -> dict:
+    addr = None
+    limit = 20
+    terms: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--addr" and i + 1 < len(args):
+            addr = args[i + 1]
+            i += 2
+        elif args[i] == "--limit" and i + 1 < len(args):
+            limit = max(1, min(100, int(args[i + 1])))
+            i += 2
+        else:
+            terms.append(args[i])
+            i += 1
+    query = " ".join(terms).strip()
+    if not query:
+        raise ValueError("usage: agent ctl memory search <query> [--addr A] [--limit N]")
+
+    con = open_readonly(db_path)
+    try:
+        sql = (
+            "SELECT e.seq, e.iso_utc, e.addr, e.direction, e.kind, e.sender, "
+            "snippet(events_fts, 0, '[', ']', '...', 24) AS snippet, "
+            "bm25(events_fts) AS rank "
+            "FROM events_fts JOIN events e ON e.seq = events_fts.rowid "
+            "WHERE events_fts MATCH ?"
+        )
+        params: list[object] = [query]
+        if addr:
+            sql += " AND e.addr = ?"
+            params.append(addr)
+        sql += " ORDER BY rank, e.seq DESC LIMIT ?"
+        params.append(limit)
+        try:
+            rows = [dict(r) for r in con.execute(sql, params).fetchall()]
+        except sqlite3.OperationalError:
+            # Fallback to quoted phrase search if user passed raw punctuation.
+            escaped = '"' + query.replace('"', '""') + '"'
+            params[0] = escaped
+            rows = [dict(r) for r in con.execute(sql, params).fetchall()]
+        return {"query": query, "count": len(rows), "matches": rows}
+    finally:
+        con.close()
+
+
+def cmd_read(db_path: Path, args: list[str]) -> dict:
+    from_seq = 1
+    to_seq = 100
+    addr = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--from" and i + 1 < len(args):
+            from_seq = int(args[i + 1])
+            i += 2
+        elif args[i] == "--to" and i + 1 < len(args):
+            to_seq = int(args[i + 1])
+            i += 2
+        elif args[i] == "--addr" and i + 1 < len(args):
+            addr = args[i + 1]
+            i += 2
+        else:
+            raise ValueError(f"unknown read option: {args[i]}")
+    if to_seq < from_seq:
+        raise ValueError("--to must be >= --from")
+    con = open_readonly(db_path)
+    try:
+        sql = (
+            "SELECT seq, ts_ms, iso_utc, addr, direction, kind, sender, session_id, model, text "
+            "FROM events WHERE seq BETWEEN ? AND ?"
+        )
+        params: list[object] = [from_seq, to_seq]
+        if addr:
+            sql += " AND addr = ?"
+            params.append(addr)
+        sql += " ORDER BY seq ASC LIMIT 200"
+        rows = [dict(r) for r in con.execute(sql, params).fetchall()]
+        return {"from": from_seq, "to": to_seq, "count": len(rows), "events": rows}
+    finally:
+        con.close()
+
+
+def cmd_sessions(db_path: Path, args: list[str]) -> dict:
+    limit = 50
+    since = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--limit" and i + 1 < len(args):
+            limit = max(1, min(200, int(args[i + 1])))
+            i += 2
+        elif args[i] == "--since" and i + 1 < len(args):
+            since = args[i + 1]
+            i += 2
+        else:
+            raise ValueError(f"unknown sessions option: {args[i]}")
+    con = open_readonly(db_path)
+    try:
+        sql = (
+            "SELECT addr, COUNT(*) AS event_count, MIN(seq) AS first_seq, MAX(seq) AS last_seq, "
+            "MIN(iso_utc) AS first_utc, MAX(iso_utc) AS last_utc "
+            "FROM events "
+        )
+        params: list[object] = []
+        if since:
+            sql += "WHERE iso_utc >= ? "
+            params.append(since)
+        sql += "GROUP BY addr ORDER BY last_seq DESC LIMIT ?"
+        params.append(limit)
+        rows = [dict(r) for r in con.execute(sql, params).fetchall()]
+        return {"count": len(rows), "sessions": rows}
+    finally:
+        con.close()
+
+
+def cmd_sql(db_path: Path, args: list[str]) -> dict:
+    query = " ".join(args).strip()
+    if not query:
+        raise ValueError('usage: agent ctl memory sql "<SELECT ...>"')
+    con = open_readonly(db_path)
+    try:
+        cur = con.execute(query)
+        rows = [dict(r) for r in cur.fetchmany(200)]
+        return {"count": len(rows), "rows": rows}
+    finally:
+        con.close()
+
+
+def cmd_describe(root: Path, db_path: Path) -> dict:
+    log_path, _ = memory_paths(root)
+    con = open_readonly(db_path)
+    try:
+        total = con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        addrs = con.execute("SELECT COUNT(DISTINCT addr) FROM events").fetchone()[0]
+        sample = con.execute(
+            "SELECT seq, iso_utc, addr, direction, kind, sender, substr(text, 1, 160) AS preview "
+            "FROM events ORDER BY seq DESC LIMIT 3"
+        ).fetchall()
+        hot_path = root / "memory.md"
+        return {
+            "event_log": str(log_path),
+            "event_log_bytes": log_path.stat().st_size if log_path.exists() else 0,
+            "index_sqlite": str(db_path),
+            "hot_cache_path": str(hot_path),
+            "hot_cache_exists": hot_path.is_file(),
+            "total_events": total,
+            "distinct_addresses": addrs,
+            "tables": ["events(seq, ts_ms, iso_utc, addr, direction, kind, sender, session_id, model, text)", "events_fts(text, sender, addr)"],
+            "recent": [dict(r) for r in sample],
+        }
+    finally:
+        con.close()
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(
+            "Usage: agent ctl memory <search|read|sessions|sql|describe|rebuild> [args...]\n"
+            "  search <fts5-query> [--addr A] [--limit N]\n"
+            "  read --from <seq> --to <seq> [--addr A]\n"
+            "  sessions [--limit N] [--since ISO]\n"
+            '  sql "<read-only SELECT query>"\n'
+            "  describe\n"
+            "  rebuild"
+        )
+        return
+    root = agent_root()
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    try:
+        if cmd == "rebuild":
+            db_path = sync_index(root, force_rebuild=True)
+            out = cmd_describe(root, db_path)
+        else:
+            db_path = sync_index(root, force_rebuild=False)
+            if cmd == "search":
+                out = cmd_search(db_path, rest)
+            elif cmd == "read":
+                out = cmd_read(db_path, rest)
+            elif cmd == "sessions":
+                out = cmd_sessions(db_path, rest)
+            elif cmd == "sql":
+                out = cmd_sql(db_path, rest)
+            elif cmd == "describe":
+                out = cmd_describe(root, db_path)
+            else:
+                raise ValueError(f"unknown memory subcommand: {cmd}")
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    except Exception as exc:
+        sys.stderr.write(f"memory: {exc}\n")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

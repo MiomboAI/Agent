@@ -1,0 +1,8 @@
+{
+  "name": "grok",
+  "kind": "engine",
+  "runtime": "python3",
+  "binary": "grok",
+  "default_model": "grok-4.7",
+  "description": "Grok CLI (--always-approve, JSON session resume)"
+}

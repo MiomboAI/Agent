@@ -1,0 +1,8 @@
+{
+  "name": "kimi",
+  "kind": "engine",
+  "runtime": "python3",
+  "binary": "kimi",
+  "default_model": "kimi-code/k3",
+  "description": "Kimi Code CLI (headless -p with native tools, stream-json resume)"
+}

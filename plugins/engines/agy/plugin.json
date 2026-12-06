@@ -1,0 +1,8 @@
+{
+  "name": "agy",
+  "kind": "engine",
+  "runtime": "python3",
+  "binary": "agy",
+  "default_model": "Gemini 4 Neon (High)",
+  "description": "Google Antigravity CLI (unrestricted --dangerously-skip-permissions, JSON resume)"
+}

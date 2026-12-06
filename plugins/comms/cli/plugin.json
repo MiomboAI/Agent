@@ -1,0 +1,10 @@
+{
+  "name": "cli",
+  "kind": "comms",
+  "runtime": "python3",
+  "description": "Always-on interactive local terminal chat plugin using state/inbox/ and state/outbox/cli/",
+  "entrypoints": {
+    "listen": "listen",
+    "ctl": "ctl"
+  }
+}
