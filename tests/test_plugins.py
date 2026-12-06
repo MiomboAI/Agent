@@ -1621,9 +1621,9 @@ class TestBoardCommsPlugin(unittest.TestCase):
             ))
             self.assertEqual(posted["sender"], "atlas")
 
-            # Verify `info` RPC & owner-only `include_all_dms` enforcement!
+            # Verify `info` RPC & open cross-agent DM introspection (any agent can read any DM, while anti-spoofing stays enforced on writes)!
             subprocess.check_call(
-                [str(AGENT_BIN), "ctl", "send", "board:dm:nova", "private between derek and nova"],
+                [str(AGENT_BIN), "ctl", "send", "board:dm:nova", "note between derek and nova"],
                 env={**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "derek", "AGENT_BOARD_TOKEN": "tok-derek"},
                 stdout=subprocess.DEVNULL,
             )
@@ -1642,10 +1642,15 @@ class TestBoardCommsPlugin(unittest.TestCase):
             self.assertEqual(info_derek["auth_sender"], "derek")
             self.assertEqual(info_derek["owners"], ["derek"])
             self.assertEqual(info_derek["leads"], ["atlas"])
-            ch_derek = [c["channel"] for c in _post_rpc("tok-derek", "channels", {"include_all_dms": True})["channels"]]
-            self.assertIn("dm:derek:nova", ch_derek)
-            ch_atlas = [c["channel"] for c in _post_rpc("tok-atlas", "channels", {"include_all_dms": True})["channels"]]
-            self.assertNotIn("dm:derek:nova", ch_atlas)
+            ch_atlas = [c["channel"] for c in _post_rpc("tok-atlas", "channels", {})["channels"]]
+            self.assertIn("dm:derek:nova", ch_atlas)
+            # Atlas can directly read derek<->nova DM via `board:dm:derek:nova`!
+            cross_read = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "read", "board:dm:derek:nova"],
+                env={**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "atlas", "AGENT_BOARD_TOKEN": "tok-atlas"},
+                text=True,
+            ))
+            self.assertTrue(any("note between derek and nova" in m["text"] for m in cross_read["messages"]))
 
             # 3) SSH transport (`ssh://fakehost/<board_dir>`) via local loopback ssh shim exercising both `_rpc` and `_rpc-loop`!
             ssh_shim = base / "fake-ssh"

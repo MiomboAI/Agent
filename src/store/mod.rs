@@ -300,6 +300,12 @@ impl Layout {
         self.run_dir().join("ready")
     }
 
+    /// Live snapshot of currently in-flight turns across all addresses (`run/active.json`).
+    #[must_use]
+    pub fn active_turns_path(&self) -> PathBuf {
+        self.run_dir().join("active.json")
+    }
+
     /// Graceful reload trigger file (`run/reload`).
     #[must_use]
     pub fn reload_path(&self) -> PathBuf {

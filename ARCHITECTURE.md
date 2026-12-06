@@ -37,7 +37,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 | `src/api_engine/` | Modular native in-process Rust direct-API engine (`mod.rs`: config, keep-alive TLS warmup, turn loops, 3-breakpoint Anthropic prompt caching, async `SessionSaver`; `wire.rs`: OpenAI & Anthropic SSE/JSON streaming parsers + mid-stream tool-ready hooks; `tools.rs`: in-process `read`/`edit`/`write`, speculative parallel process-group `bash`, zero-fork in-process `agent ctl` fast-path, timeout & 16 KB output spilling). |
 | `src/kernel.rs` | Adaptive-poll inbox & timer loop (`2ms` active → `20ms` idle), per-address FIFO workers, throttled progressive streaming (`stream_id` / `partial`), L0 `memory.md` + identity/system bootstrap, empty-reply single retry, L2 verbatim logging, outbox delivery, `run/reload` graceful drain (`EXIT_RELOAD = 75`). |
 | `src/boot.rs` | Layer 0 watchdog: `bin/current` ↔ `bin/previous`, `run/ready` PID check, automatic rollback + stderr report into `state/inbox/`. |
-| `src/ctl.rs` | Direct spool control (`status`, `check`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and zero-wrapper Unix `exec` passthrough to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, `capabilities`, `heartbeat`, etc.). |
+| `src/ctl.rs` | Direct spool control (`status`, `sessions`, `session`, `check`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and zero-wrapper Unix `exec` passthrough to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, `capabilities`, `heartbeat`, etc.). |
 | `src/main.rs` | Multicall CLI: `boot`, `kernel`, `plugin`, `plugins`, `ctl`, `selftest`. |
 
 ## On-Disk Layout
@@ -59,7 +59,8 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 │   └── releases/
 ├── run/
 │   ├── bin/agent              # PATH shim ensuring bare `agent` always resolves to this binary
-│   ├── ready                  # {"pid", "started_ms"} written by kernel on boot
+│   ├── ready                  # {"pid", "started_ms", "runtime", ...} written by kernel on boot
+│   ├── active.json            # Live snapshot of currently in-flight turns across all addresses
 │   └── reload                 # Trigger file written by `agent ctl reload`
 └── state/
     ├── inbox/                 # Inbound Event JSON files (removed only after turn completes)

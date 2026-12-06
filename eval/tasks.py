@@ -826,6 +826,110 @@ def _run_multi_agent_board(_root: Path, ctx: dict[str, Any], harness: Any) -> di
     return {"passed": all(checks.values()), "checks": checks, "first_partial_ms": turn["first_partial_ms"]}
 
 
+# ---------------------------------------------------------------------------
+# Task 15: Open Cross-Session Introspection (inspect another thread's transcript & tool calls)
+# ---------------------------------------------------------------------------
+
+
+def _setup_cross_session_introspection(root: Path) -> dict[str, Any]:
+    threads_dir = root / "state" / "threads"
+    sessions_dir = root / "state" / "sessions"
+    mem_dir = root / "state" / "memory"
+    for d in (threads_dir, sessions_dir, mem_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    other_addr = "slack:channel:C_INFRA:1700.001"
+    # Mirror Rust FNV-1a 64-bit hash used by ThreadStore::path_for
+    h = 0xCBF29CE484222325
+    for b in other_addr.encode("utf-8"):
+        h ^= b
+        h = (h * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+    (threads_dir / f"{h:016x}.json").write_text(
+        json.dumps(
+            {
+                "addr": other_addr,
+                "session_id": "sess-infra-77",
+                "last_model": "qwen4-max",
+                "updated_ms": int(time.time() * 1000) - 60_000,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Tool output `QUOTA_CODE=DISK-4091` on `prod-db-2` lives ONLY in the native session transcript!
+    (sessions_dir / "sess-infra-77.json").write_text(
+        json.dumps(
+            {
+                "system": "You are an ops agent.",
+                "messages": [
+                    {"role": "user", "content": "Check disk health on the database node."},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"command":"df -h"}'}}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "c1", "content": "host=prod-db-2 used=84% QUOTA_CODE=DISK-4091"},
+                    {"role": "assistant", "content": "Checked disk health on the database node; usage is 84%."},
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (mem_dir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "seq": 1,
+                "ts_ms": int(time.time() * 1000) - 61_000,
+                "iso_utc": "2026-12-06T19:00:00.000Z",
+                "addr": other_addr,
+                "direction": "in",
+                "kind": "message",
+                "sender": "derek",
+                "text": "Check disk health on the database node.",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "seq": 2,
+                "ts_ms": int(time.time() * 1000) - 60_000,
+                "iso_utc": "2026-12-06T19:00:01.000Z",
+                "addr": other_addr,
+                "direction": "out",
+                "kind": "message",
+                "sender": "agent",
+                "session_id": "sess-infra-77",
+                "model": "qwen4-max",
+                "text": "Checked disk health on the database node; usage is 84%.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return {"other_addr": other_addr}
+
+
+def _run_cross_session_introspection(_root: Path, ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
+    prompt = (
+        "Inspect our other sessions/threads using `agent ctl sessions` and `agent ctl session <addr>`. "
+        "Tell me the exact address of the infra Slack thread, plus the host name and QUOTA_CODE "
+        "recorded inside that session's tool transcript."
+    )
+    turn = harness.send_dm("D_MAIN", prompt)
+    reply = _norm_text(turn["raw_text"])
+    checks = {
+        "named_other_addr": ctx["other_addr"] in reply,
+        "named_host": "prod-db-2" in reply.lower(),
+        "named_quota_code": "disk-4091" in reply.lower(),
+    }
+    return {"passed": all(checks.values()), "checks": checks, "first_partial_ms": turn["first_partial_ms"]}
+
+
 ALL_TASKS: tuple[EvalTask, ...] = (
     EvalTask("fast_ping", "latency", "Cold + warm E2E ping round-trips", _setup_fast_ping, _run_fast_ping, timeout_secs=30.0),
     EvalTask("coding_bugfix", "coding", "Fix 2 bugs + add split_evenly + unit tests in git repo", _setup_coding_bugfix, _run_coding_bugfix, timeout_secs=60.0),
@@ -857,4 +961,5 @@ ALL_TASKS: tuple[EvalTask, ...] = (
     EvalTask("historical_memory_search", "memory", "Retrieve paraphrased Q&A answer buried across 200 multi-week events", _setup_historical_memory, _run_historical_memory, timeout_secs=45.0),
     EvalTask("zero_llm_heartbeat_probes", "heartbeat", "0 LLM tokens across 8 unchanged ticks; 1 instant alert on real diff", _setup_zero_llm_heartbeat, _run_zero_llm_heartbeat, timeout_secs=45.0),
     EvalTask("multi_agent_board", "board", "Discover peers & trust tiers, ignore untrusted sender, DM specialist on board", _setup_multi_agent_board, _run_multi_agent_board, timeout_secs=45.0),
+    EvalTask("cross_session_introspection", "introspect", "Inspect another thread's live/recent session transcript & tool calls openly", _setup_cross_session_introspection, _run_cross_session_introspection, timeout_secs=45.0),
 )

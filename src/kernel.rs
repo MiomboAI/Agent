@@ -40,7 +40,8 @@ You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, 
 - Memory (3-tier): L2 verbatim `$AGENT_ROOT/state/memory/events.jsonl`; L1 FTS5/SQL `agent ctl memory search|read|sessions|sql|describe` (verify past facts against L2); L0 optional `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`).
 - Skills & MCP (`agent ctl capabilities`): `skills [query]`, `skill <name>`, `mcps`, `verify [server]`, `mcp-tools <server>`, `mcp-call <server> <tool> '<json>'`, `doctor` (file-native `$AGENT_ROOT/skills/` and `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` expansion; stdio & HTTP).
 - Control, Heartbeat & Self-Modification (`agent ctl`):
-  - `status` (live self-introspection: engine, model, binary, `source_dir`, rollback state, workspace files, env key names, worker counts; zero secrets)
+  - `status` (live self-introspection: engine, model, binary, `source_dir`, active turns, rollback state, workspace files, env key names, worker counts; zero secrets)
+  - `sessions [--active]` / `session <addr|session_id> [--tail N]` (open cross-session introspection: list all live & recent threads across all channels and inspect any other thread's full transcript + tool history)
   - `send <other-addr> <text>` (for OTHER channels only; your final reply posts directly to `AGENT_ADDR`) / `read <addr>` / `who <plugin>` / `event --text <msg>`
   - Multi-agent board (`board` comms plugin): `agent ctl who board` (live peers + your local `owner`/`lead`/`peer` trust tiers), `send board:dm:<peer>|board:chan:<ch>|board:thread:<ch>:<id> <text>`, `read <addr>`, `comms board channels|wait` (human `owner` outranks `lead`, which outranks `peer`)
   - `wake <secs> <prompt> [--addr A] [--every S]` / `timers` / `cancel-timer <id>`
@@ -57,9 +58,20 @@ pub enum KernelExit {
     Reload,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct ActiveTurn {
+    addr: Address,
+    sender: String,
+    kind: EventKind,
+    started_ms: u64,
+    queued: usize,
+    prompt_preview: String,
+}
+
 struct QueueState {
     queues: HashMap<Address, VecDeque<SpooledEvent>>,
     active: HashSet<Address>,
+    running: HashMap<Address, ActiveTurn>,
     in_flight_files: HashSet<PathBuf>,
     accepting: bool,
 }
@@ -108,7 +120,34 @@ impl KernelCore {
                 thread::spawn(move || core.run_address_worker(addr));
             }
         }
+        if enqueued {
+            self.write_active_snapshot();
+        }
         enqueued
+    }
+
+    fn write_active_snapshot(&self) {
+        let mut turns: Vec<ActiveTurn> = {
+            let guard = self.state.lock().expect("queue lock poisoned");
+            guard
+                .running
+                .iter()
+                .map(|(addr, info)| {
+                    let mut snap = info.clone();
+                    snap.queued = guard.queues.get(addr).map_or(0, VecDeque::len);
+                    snap
+                })
+                .collect()
+        };
+        turns.sort_by_key(|t| (t.started_ms, t.addr.clone()));
+        let _ = write_json_atomic(
+            &self.layout.active_turns_path(),
+            &json!({
+                "pid": std::process::id(),
+                "updated_ms": now_ms(),
+                "active": turns,
+            }),
+        );
     }
 
     fn fire_due_timers(&self) -> bool {
@@ -170,13 +209,31 @@ impl KernelCore {
                 item
             };
             if let Some(spooled) = next {
+                {
+                    let mut guard = self.state.lock().expect("queue lock poisoned");
+                    let preview: String = spooled.event.text.chars().take(160).collect();
+                    let queued = guard.queues.get(&addr).map_or(0, VecDeque::len);
+                    guard.running.insert(
+                        addr.clone(),
+                        ActiveTurn {
+                            addr: addr.clone(),
+                            sender: spooled.event.sender.clone(),
+                            kind: spooled.event.kind,
+                            started_ms: now_ms(),
+                            queued,
+                            prompt_preview: preview,
+                        },
+                    );
+                }
+                self.write_active_snapshot();
                 self.process_one(&spooled);
                 self.inbox.complete(&spooled.path);
-                self.state
-                    .lock()
-                    .expect("queue lock poisoned")
-                    .in_flight_files
-                    .remove(&spooled.path);
+                {
+                    let mut guard = self.state.lock().expect("queue lock poisoned");
+                    guard.running.remove(&addr);
+                    guard.in_flight_files.remove(&spooled.path);
+                }
+                self.write_active_snapshot();
             }
         }
     }
@@ -453,6 +510,7 @@ pub fn run_kernel(
         state: Mutex::new(QueueState {
             queues: HashMap::new(),
             active: HashSet::new(),
+            running: HashMap::new(),
             in_flight_files: HashSet::new(),
             accepting: true,
         }),
@@ -516,6 +574,7 @@ pub fn run_kernel(
 
     let _ = fs::remove_file(layout.ready_path());
     core.wait_for_drain(DRAIN_TIMEOUT);
+    let _ = fs::remove_file(layout.active_turns_path());
     Ok(exit)
 }
 

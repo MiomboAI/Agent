@@ -23,9 +23,11 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 from agent_plugin import ensure_private_dir, load_env, now_ms
@@ -72,7 +74,7 @@ def parse_dm_peer(channel: str, me: str) -> str | None:
 
 
 def parse_board_addr(raw: str, me: str) -> tuple[str, int | None]:
-    """Resolve `board:dm:<peer>`, `board:chan:<chan>`, or `board:thread:<chan>:<id>`."""
+    """Resolve `board:dm:<peer>`, `board:dm:<a>:<b>`, `board:chan:<chan>`, or `board:thread:<chan>:<id>`."""
     addr = raw.strip()
     if addr.startswith("@"):
         return dm_channel(me, addr[1:]), None
@@ -83,11 +85,16 @@ def parse_board_addr(raw: str, me: str) -> tuple[str, int | None]:
     parts = addr.split(":")
     if len(parts) == 2 and parts[0] == "dm":
         return dm_channel(me, parts[1]), None
+    if len(parts) == 3 and parts[0] == "dm":
+        return dm_channel(parts[1], parts[2]), None
     if len(parts) == 2 and parts[0] == "chan":
         return clean_handle(parts[1], "channel"), None
     if len(parts) == 3 and parts[0] == "thread":
         return clean_handle(parts[1], "channel"), int(parts[2])
-    raise ValueError(f"invalid board address {raw!r} (use board:dm:<peer>, board:chan:<chan>, or board:thread:<chan>:<id>)")
+    raise ValueError(
+        f"invalid board address {raw!r} "
+        "(use board:dm:<peer>, board:dm:<a>:<b>, board:chan:<chan>, or board:thread:<chan>:<id>)"
+    )
 
 
 def format_board_addr(channel: str, thread_id: int | None, me: str) -> str | None:
@@ -259,36 +266,60 @@ class LocalBoardStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS messages (
-                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                    channel   TEXT    NOT NULL,
-                    thread_id INTEGER,
-                    sender    TEXT    NOT NULL,
-                    text      TEXT    NOT NULL,
-                    hop       INTEGER NOT NULL DEFAULT 0,
-                    ts_ms     INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_messages_chan_id ON messages(channel, id);
-                CREATE TABLE IF NOT EXISTS peers (
-                    name         TEXT    PRIMARY KEY,
-                    host         TEXT    NOT NULL,
-                    summary      TEXT    NOT NULL DEFAULT '',
-                    model        TEXT    NOT NULL DEFAULT '',
-                    last_seen_ms INTEGER NOT NULL
-                );
-                """
-            )
+        # Fast-path: if schema is already initialized, take 0 write locks!
+        if self.db_path.is_file():
+            try:
+                with closing(self._connect()) as conn:
+                    names = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('messages', 'peers')"
+                        ).fetchall()
+                    }
+                    if names == {"messages", "peers"}:
+                        return
+            except sqlite3.OperationalError:
+                pass
+
+        for attempt in range(15):
+            try:
+                with closing(self._connect()) as conn:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.executescript(
+                        """
+                        CREATE TABLE IF NOT EXISTS messages (
+                            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                            channel   TEXT    NOT NULL,
+                            thread_id INTEGER,
+                            sender    TEXT    NOT NULL,
+                            text      TEXT    NOT NULL,
+                            hop       INTEGER NOT NULL DEFAULT 0,
+                            ts_ms     INTEGER NOT NULL
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_messages_chan_id ON messages(channel, id);
+                        CREATE TABLE IF NOT EXISTS peers (
+                            name         TEXT    PRIMARY KEY,
+                            host         TEXT    NOT NULL,
+                            summary      TEXT    NOT NULL DEFAULT '',
+                            model        TEXT    NOT NULL DEFAULT '',
+                            last_seen_ms INTEGER NOT NULL
+                        );
+                        """
+                    )
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                    raise
+                if attempt == 14:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -306,12 +337,13 @@ class LocalBoardStore:
             thread_id = int(params["thread_id"]) if params.get("thread_id") is not None else None
             hop = max(0, int(params.get("hop") or 0))
             ts = now_ms()
-            with self._connect() as conn:
-                cur = conn.execute(
-                    "INSERT INTO messages(channel, thread_id, sender, text, hop, ts_ms) VALUES (?, ?, ?, ?, ?, ?)",
-                    (channel, thread_id, sender, text, hop, ts),
-                )
-                msg_id = int(cur.lastrowid or 0)
+            with closing(self._connect()) as conn:
+                with conn:
+                    cur = conn.execute(
+                        "INSERT INTO messages(channel, thread_id, sender, text, hop, ts_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                        (channel, thread_id, sender, text, hop, ts),
+                    )
+                    msg_id = int(cur.lastrowid or 0)
             return {
                 "id": msg_id,
                 "channel": channel,
@@ -337,7 +369,7 @@ class LocalBoardStore:
                 clauses.append("(id = ? OR thread_id = ?)")
                 args.extend([tid, tid])
             where = " AND ".join(clauses)
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 if after_id > 0:
                     rows = conn.execute(
                         f"SELECT id, channel, thread_id, sender, text, hop, ts_ms FROM messages WHERE {where} ORDER BY id ASC LIMIT ?",
@@ -357,22 +389,15 @@ class LocalBoardStore:
             return {"messages": msgs, "last_id": msgs[-1]["id"] if msgs else after_id, "tip_id": int(tip_row["tip"])}
 
         if op == "channels":
-            me = str(params.get("me") or "").strip().lower()
-            include_all_dms = bool(params.get("include_all_dms"))
-            with self._connect() as conn:
+            # Open introspection: any member on this private board can see all channels & DMs.
+            with closing(self._connect()) as conn:
                 rows = conn.execute(
                     """
                     SELECT channel, COUNT(*) AS count, MAX(id) AS last_id, MAX(ts_ms) AS last_ts_ms
                     FROM messages GROUP BY channel ORDER BY last_id DESC
                     """
                 ).fetchall()
-            out = []
-            for r in rows:
-                ch = str(r["channel"])
-                if ch.startswith("dm:") and not include_all_dms and (not me or not parse_dm_peer(ch, me)):
-                    continue
-                out.append(dict(r))
-            return {"channels": out}
+            return {"channels": [dict(r) for r in rows]}
 
         if op == "heartbeat":
             name = clean_handle(auth_sender or str(params.get("name") or ""), "name")
@@ -380,21 +405,22 @@ class LocalBoardStore:
             summary = str(params.get("summary") or "")[:240]
             model = str(params.get("model") or "")[:120]
             ts = now_ms()
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO peers(name, host, summary, model, last_seen_ms) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(name) DO UPDATE SET
-                        host=excluded.host, summary=excluded.summary,
-                        model=excluded.model, last_seen_ms=excluded.last_seen_ms
-                    """,
-                    (name, host, summary, model, ts),
-                )
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO peers(name, host, summary, model, last_seen_ms) VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(name) DO UPDATE SET
+                            host=excluded.host, summary=excluded.summary,
+                            model=excluded.model, last_seen_ms=excluded.last_seen_ms
+                        """,
+                        (name, host, summary, model, ts),
+                    )
             return {"ok": True, "name": name, "last_seen_ms": ts}
 
         if op == "who":
             now = now_ms()
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 rows = conn.execute(
                     "SELECT name, host, summary, model, last_seen_ms FROM peers ORDER BY last_seen_ms DESC, name ASC"
                 ).fetchall()
@@ -629,9 +655,6 @@ def serve_http(
                         "leads": lead_list,
                     }
                 else:
-                    if op == "channels" and auth_sender is not None and owner_list and auth_sender not in owner_list:
-                        params["include_all_dms"] = False
-                        params["me"] = auth_sender
                     result = store.dispatch(op, params, auth_sender=auth_sender)
                 self._send(200, {"ok": True, "result": result})
             except Exception as exc:

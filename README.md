@@ -34,7 +34,7 @@
 
 ## Isolated Eval Suite (`eval/`)
 
-Run 14 deterministic isolated benchmark & correctness tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive heartbeat, zero-LLM heartbeat probes, live self-introspection, and multi-agent board discovery/trust/DM) against any engine:
+Run 15 deterministic isolated benchmark & correctness tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive heartbeat, zero-LLM heartbeat probes, live self-introspection, multi-agent board discovery/trust/DM, and open cross-session transcript introspection) against any engine:
 
 ```sh
 python3 eval/run.py --list

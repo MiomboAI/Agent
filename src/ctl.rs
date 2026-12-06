@@ -8,9 +8,9 @@ use crate::store::{
     ThreadStore, TimerStore,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,6 +47,12 @@ pub fn dispatch_ctl(
         "-h" | "--help" | "help" => Ok(CtlDispatch::InProcess(ctl_usage().to_string())),
         "status" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
             &status_value(layout, default_agent_addr),
+        )?)),
+        "sessions" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &sessions_value(layout, rest, default_agent_addr)?,
+        )?)),
+        "session" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &session_detail_value(layout, rest)?,
         )?)),
         "check" => Ok(CtlDispatch::InProcess(check_value(layout, rest)?)),
         "wake" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
@@ -224,6 +230,7 @@ fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
     .collect();
     let env_keys = read_env_key_names(&layout.env_path());
     let workers = summarize_workers(layout);
+    let active_turns = read_active_turns(layout, pid);
 
     json!({
         "running": pid.is_some(),
@@ -235,6 +242,7 @@ fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
         "runtime": runtime,
         "last_served_model": last_served_model,
         "current_addr": current_addr,
+        "active_turns": active_turns,
         "self_mod": {
             "binary": binary,
             "current_symlink": fs::read_link(layout.current_bin()).ok().map(|p| p.display().to_string()),
@@ -257,6 +265,295 @@ fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
         "comms_plugins": comms,
         "tool_plugins": tools,
     })
+}
+
+fn read_active_turns(layout: &Layout, ready_pid: Option<u64>) -> Vec<Value> {
+    if ready_pid.is_none() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(layout.active_turns_path()) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    if let (Some(rp), Some(ap)) = (ready_pid, val.get("pid").and_then(Value::as_u64)) {
+        if rp != ap {
+            return Vec::new();
+        }
+    }
+    val.get("active")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn session_file_for_id(layout: &Layout, session_id: &str) -> PathBuf {
+    let safe: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    layout.sessions_dir().join(format!("{safe}.json"))
+}
+
+fn session_file_stats(layout: &Layout, session_id: &str) -> Option<(usize, usize)> {
+    let path = session_file_for_id(layout, session_id);
+    let raw = fs::read_to_string(path).ok()?;
+    let chars = raw.len();
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let msgs = val
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    Some((msgs, chars))
+}
+
+fn sessions_value(layout: &Layout, args: &[String], current_addr: Option<&str>) -> Result<Value> {
+    let mut only_active = false;
+    let mut limit: usize = 50;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--active" => {
+                only_active = true;
+                i += 1;
+            }
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|_| Error::msg("--limit must be a positive integer"))?
+                    .clamp(1, 500);
+                i += 2;
+            }
+            other => {
+                return Err(Error::msg(format!(
+                    "unknown sessions option: {other}\nusage: agent ctl sessions [--active] [--limit N]"
+                )));
+            }
+        }
+    }
+
+    let ready_pid = fs::read_to_string(layout.ready_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("pid").and_then(Value::as_u64));
+    let active_turns = read_active_turns(layout, ready_pid);
+    let mut active_by_addr: BTreeMap<String, Value> = BTreeMap::new();
+    for item in active_turns {
+        if let Some(addr) = item.get("addr").and_then(Value::as_str) {
+            active_by_addr.insert(addr.to_string(), item);
+        }
+    }
+
+    let stored = ThreadStore::new(layout.threads_dir()).list()?;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut rows: Vec<(bool, u64, Value)> = Vec::new();
+
+    for rec in stored {
+        let addr_str = rec.addr.to_string();
+        seen.insert(addr_str.clone());
+        let active = active_by_addr.get(&addr_str);
+        let in_flight = active.is_some();
+        if only_active && !in_flight {
+            continue;
+        }
+        let stats = rec
+            .session_id
+            .as_deref()
+            .and_then(|sid| session_file_stats(layout, sid));
+        let sort_ts = active
+            .and_then(|a| a.get("started_ms").and_then(Value::as_u64))
+            .unwrap_or(rec.updated_ms);
+        rows.push((
+            in_flight,
+            sort_ts,
+            json!({
+                "addr": addr_str,
+                "session_id": rec.session_id,
+                "last_model": rec.last_model,
+                "updated_ms": rec.updated_ms,
+                "in_flight": in_flight,
+                "in_flight_since_ms": active.and_then(|a| a.get("started_ms").and_then(Value::as_u64)),
+                "in_flight_sender": active.and_then(|a| a.get("sender").and_then(Value::as_str)),
+                "in_flight_preview": active.and_then(|a| a.get("prompt_preview").and_then(Value::as_str)),
+                "queued": active.and_then(|a| a.get("queued").and_then(Value::as_u64)).unwrap_or(0),
+                "message_count": stats.map(|(m, _)| m),
+                "history_chars": stats.map(|(_, c)| c),
+            }),
+        ));
+    }
+
+    // Include brand-new addresses whose very first turn is currently in-flight.
+    for (addr_str, active) in &active_by_addr {
+        if seen.contains(addr_str) {
+            continue;
+        }
+        let started = active
+            .get("started_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        rows.push((
+            true,
+            started,
+            json!({
+                "addr": addr_str,
+                "session_id": Value::Null,
+                "last_model": Value::Null,
+                "updated_ms": started,
+                "in_flight": true,
+                "in_flight_since_ms": started,
+                "in_flight_sender": active.get("sender").and_then(Value::as_str),
+                "in_flight_preview": active.get("prompt_preview").and_then(Value::as_str),
+                "queued": active.get("queued").and_then(Value::as_u64).unwrap_or(0),
+                "message_count": Value::Null,
+                "history_chars": Value::Null,
+            }),
+        ));
+    }
+
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let total = rows.len();
+    let sessions: Vec<Value> = rows.into_iter().take(limit).map(|(_, _, v)| v).collect();
+
+    Ok(json!({
+        "current_addr": current_addr,
+        "active_count": active_by_addr.len(),
+        "total": total,
+        "sessions": sessions,
+    }))
+}
+
+fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
+    let mut target: Option<String> = None;
+    let mut tail: usize = 20;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tail" if i + 1 < args.len() => {
+                tail = args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|_| Error::msg("--tail must be a positive integer"))?
+                    .clamp(1, 200);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::msg(format!(
+                    "unknown session option: {other}\nusage: agent ctl session <addr|session_id> [--tail N]"
+                )));
+            }
+            other => {
+                if target.is_none() {
+                    target = Some(other.to_string());
+                } else {
+                    return Err(Error::msg(
+                        "usage: agent ctl session <addr|session_id> [--tail N]",
+                    ));
+                }
+                i += 1;
+            }
+        }
+    }
+    let Some(query) = target else {
+        return Err(Error::msg(
+            "usage: agent ctl session <addr|session_id> [--tail N]",
+        ));
+    };
+
+    let stored = ThreadStore::new(layout.threads_dir()).list()?;
+    let matched_thread = stored
+        .into_iter()
+        .find(|t| t.addr.as_str() == query || t.session_id.as_deref() == Some(query.as_str()));
+
+    let ready_pid = fs::read_to_string(layout.ready_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("pid").and_then(Value::as_u64));
+    let active_turns = read_active_turns(layout, ready_pid);
+
+    let resolved_addr = matched_thread
+        .as_ref()
+        .map(|t| t.addr.to_string())
+        .or_else(|| {
+            active_turns
+                .iter()
+                .find(|a| a.get("addr").and_then(Value::as_str) == Some(query.as_str()))
+                .and_then(|a| a.get("addr").and_then(Value::as_str).map(str::to_string))
+        })
+        .or_else(|| Address::try_new(&query).ok().map(|a| a.to_string()));
+
+    let resolved_sid = matched_thread
+        .as_ref()
+        .and_then(|t| t.session_id.clone())
+        .or_else(|| {
+            let candidate = session_file_for_id(layout, &query);
+            candidate.is_file().then(|| query.clone())
+        });
+
+    let active = resolved_addr.as_deref().and_then(|addr| {
+        active_turns
+            .into_iter()
+            .find(|a| a.get("addr").and_then(Value::as_str) == Some(addr))
+    });
+
+    let (transcript_total, transcript) = resolved_sid
+        .as_deref()
+        .and_then(|sid| fs::read_to_string(session_file_for_id(layout, sid)).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("messages").and_then(Value::as_array).cloned())
+        .map(|msgs| {
+            let total = msgs.len();
+            let start = total.saturating_sub(tail);
+            (total, msgs[start..].to_vec())
+        })
+        .unwrap_or((0, Vec::new()));
+
+    let recent_events = resolved_addr
+        .as_deref()
+        .map(|addr| read_recent_events_for_addr(layout, addr, tail))
+        .unwrap_or_default();
+
+    if matched_thread.is_none()
+        && active.is_none()
+        && transcript.is_empty()
+        && recent_events.is_empty()
+    {
+        return Err(Error::msg(format!("session not found: {query:?}")));
+    }
+
+    Ok(json!({
+        "addr": resolved_addr,
+        "session_id": resolved_sid,
+        "last_model": matched_thread.as_ref().and_then(|t| t.last_model.clone()),
+        "updated_ms": matched_thread.as_ref().map(|t| t.updated_ms),
+        "active": active,
+        "transcript_total": transcript_total,
+        "transcript": transcript,
+        "recent_events": recent_events,
+    }))
+}
+
+fn read_recent_events_for_addr(layout: &Layout, addr: &str, tail: usize) -> Vec<Value> {
+    let Ok(file) = fs::File::open(layout.event_log_path()) else {
+        return Vec::new();
+    };
+    let mut ring: VecDeque<Value> = VecDeque::with_capacity(tail);
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if !line.contains(addr) {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if val.get("addr").and_then(Value::as_str) == Some(addr) {
+            if ring.len() == tail {
+                ring.pop_front();
+            }
+            ring.push_back(val);
+        }
+    }
+    ring.into_iter().collect()
 }
 
 fn latest_thread_model(layout: &Layout) -> Option<String> {
@@ -816,7 +1113,9 @@ fn default_addr(fallback_scope: &str, explicit_addr: Option<&str>) -> Result<Add
 fn ctl_usage() -> &'static str {
     "Usage: agent ctl <command>\n\
      Commands:\n  \
-       status                                            Show live self-introspection & plugins\n  \
+       status                                            Show live self-introspection, active turns & plugins\n  \
+       sessions [--active] [--limit N]                   List all active & recent sessions across all threads\n  \
+       session <addr|session_id> [--tail N]              Inspect any session's live state, transcript & events\n  \
        check [--binary <path>] [--skip-plugins]          Verify binary selftest, Python plugins & MCP JSON\n  \
        send <addr> <text...>                             Send via comms plugin ctl\n  \
        read <addr> [--limit N] [--cursor C]              Read history via comms plugin ctl\n  \
