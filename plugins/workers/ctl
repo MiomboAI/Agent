@@ -29,19 +29,11 @@ Worker-to-coordinator commands:
 from __future__ import annotations
 
 import errno
-import fcntl
 import json
 import os
-import pty
 import re
-import secrets
-import select
 import signal
-import struct
-import subprocess
 import sys
-import termios
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -194,6 +186,8 @@ def is_pid_alive(pid: int | None) -> bool:
 
 
 def write_private_text(path: Path, text: str) -> None:
+    import secrets
+
     ensure_private_dir(path.parent)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -282,6 +276,9 @@ def execute_engine(
     on_activity: Callable[[str], None] | None = None,
 ) -> tuple[int, dict[str, Any], str]:
     """Run a headless engine plugin (or non-interactive `shell`), streaming progress live."""
+    import subprocess
+    import threading
+
     is_shell = entrypoint is None
     argv = ["sh", "-c", prompt] if is_shell else [str(entrypoint)]
     proc = subprocess.Popen(
@@ -405,6 +402,13 @@ def execute_pty(
     on_activity: Callable[[str], None],
 ) -> tuple[int, dict[str, Any], str]:
     """Run an interactive command inside a controlling PTY with atomic stdin queue & idle-block detection."""
+    import fcntl
+    import pty
+    import select
+    import struct
+    import subprocess
+    import termios
+
     in_dir = wdir / "in"
     ensure_private_dir(in_dir)
     pty_env = dict(env)
@@ -715,6 +719,9 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
         engine = positional[0].strip().lower()
         prompt_parts = positional[1:]
 
+    import secrets
+    import subprocess
+
     prompt = resolve_prompt(opts, prompt_parts)
     find_engine_entrypoint(root, engine)
 
@@ -847,6 +854,8 @@ def cmd_internal_run(args: list[str]) -> None:
     heartbeat_secs = meta.get("heartbeat_secs")
     idle_alert_secs = meta.get("idle_alert_secs")
     notify_addr = meta.get("notify_addr")
+
+    import threading
 
     header = f"[worker {name}] engine={engine} pid={os.getpid()} cwd={cwd} started={meta.get('started_iso')}\n"
     write_private_text(log_path, header)
@@ -1290,6 +1299,8 @@ def cmd_send(root: Path, args: list[str]) -> None:
         text = " ".join(parts)
         data = text if no_enter else f"{text}\r"
 
+    import secrets
+
     in_dir = wdir / "in"
     ensure_private_dir(in_dir)
     ts = now_ms()
@@ -1410,6 +1421,8 @@ def cmd_ask(root: Path, args: list[str]) -> None:
     addr = meta.get("notify_addr") or os.environ.get("AGENT_ADDR", "").strip()
     if not addr:
         raise ValueError("worker has no notify_addr; cannot send question to coordinator")
+
+    import secrets
 
     qid = f"q-{now_ms() % 100000:05d}-{secrets.token_hex(2)}"
     q_dir = wdir / "questions"

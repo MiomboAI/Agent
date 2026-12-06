@@ -9,21 +9,12 @@ Provides:
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
-import secrets
-import shlex
-import socket
-import ssl
-import struct
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import urlparse
 
 _SEQ = 0
 
@@ -168,7 +159,12 @@ def engine_config(plugin_file: str | Path) -> dict[str, Any]:
         or str(manifest.get("binary") or name).strip()
     )
     raw_extra = os.environ.get(f"{prefix}_EXTRA_ARGS", "").strip()
-    extra_args = shlex.split(raw_extra) if raw_extra else []
+    if raw_extra:
+        import shlex
+
+        extra_args = shlex.split(raw_extra)
+    else:
+        extra_args = []
     return {
         "name": name,
         "binary": binary,
@@ -212,6 +208,8 @@ def emit_progress(message: str) -> None:
 
 def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
     """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time."""
+    import subprocess
+
     workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
     proc = subprocess.Popen(
         argv,
@@ -251,6 +249,8 @@ def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
 
 def run_cli(argv: list[str]) -> str:
     """Run an engine CLI with /dev/null stdin, streaming stderr live to the caller."""
+    import subprocess
+
     workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
     proc = subprocess.run(
         argv,
@@ -303,12 +303,19 @@ class WebSocketClient:
 
     _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: Any) -> None:
         self._sock = sock
         self._buf = bytearray()
 
     @classmethod
     def connect(cls, url: str, timeout: float = 15.0) -> "WebSocketClient":
+        import base64
+        import hashlib
+        import secrets
+        import socket
+        import ssl
+        from urllib.parse import urlparse
+
         parsed = urlparse(url)
         if parsed.scheme not in ("ws", "wss"):
             raise WebSocketError(f"unsupported websocket scheme: {parsed.scheme}")
@@ -380,6 +387,9 @@ class WebSocketClient:
     def recv(self) -> tuple[str, str | bytes] | None:
         """Read one frame: returns `('text', str)`, `('ping', bytes)`, `('pong', bytes)`,
         `('close', bytes)`, or `None` on socket timeout."""
+        import socket
+        import struct
+
         try:
             head = self._read_exact(2)
         except socket.timeout:
@@ -409,6 +419,9 @@ class WebSocketClient:
         return ("binary", raw)
 
     def _send_frame(self, opcode: int, data: bytes) -> None:
+        import secrets
+        import struct
+
         header = bytearray([0x80 | (opcode & 0x0F)])
         length = len(data)
         if length < 126:

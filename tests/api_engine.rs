@@ -27,6 +27,9 @@ fn temp_dir(tag: &str) -> PathBuf {
 enum MockReply {
     Json(Value),
     Sse(Vec<String>),
+    /// Incremental chunked SSE frames with explicit per-frame delays (proves mid-stream pipelining).
+    DelayedSse(Vec<(Duration, String)>),
+    Status(u16, Value),
 }
 
 type Handler = Box<dyn Fn(&str, &[(String, String)], &Value) -> MockReply + Send + Sync>;
@@ -86,21 +89,72 @@ fn spawn_mock_http(
                 }
                 let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
                 recorded_bg.lock().expect("rec").push(body.clone());
-                let (content_type, resp_bytes) = match handler(&path, &headers, &body) {
+                match handler(&path, &headers, &body) {
                     MockReply::Json(v) => {
-                        ("application/json", serde_json::to_vec(&v).expect("json"))
+                        let resp_bytes = serde_json::to_vec(&v).expect("json");
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            resp_bytes.len()
+                        );
+                        if writer.write_all(head.as_bytes()).is_err()
+                            || writer.write_all(&resp_bytes).is_err()
+                            || writer.flush().is_err()
+                        {
+                            break;
+                        }
                     }
-                    MockReply::Sse(frames) => ("text/event-stream", frames.join("").into_bytes()),
-                };
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-                    resp_bytes.len()
-                );
-                if writer.write_all(head.as_bytes()).is_err()
-                    || writer.write_all(&resp_bytes).is_err()
-                    || writer.flush().is_err()
-                {
-                    break;
+                    MockReply::Status(code, v) => {
+                        let resp_bytes = serde_json::to_vec(&v).expect("json");
+                        let head = format!(
+                            "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            resp_bytes.len()
+                        );
+                        if writer.write_all(head.as_bytes()).is_err()
+                            || writer.write_all(&resp_bytes).is_err()
+                            || writer.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    MockReply::Sse(frames) => {
+                        let resp_bytes = frames.join("").into_bytes();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            resp_bytes.len()
+                        );
+                        if writer.write_all(head.as_bytes()).is_err()
+                            || writer.write_all(&resp_bytes).is_err()
+                            || writer.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    MockReply::DelayedSse(frames) => {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+                        if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
+                            break;
+                        }
+                        let mut ok = true;
+                        for (delay, frame) in frames {
+                            if !delay.is_zero() {
+                                thread::sleep(delay);
+                            }
+                            let bytes = frame.as_bytes();
+                            let chunk_hdr = format!("{:x}\r\n", bytes.len());
+                            if writer.write_all(chunk_hdr.as_bytes()).is_err()
+                                || writer.write_all(bytes).is_err()
+                                || writer.write_all(b"\r\n").is_err()
+                                || writer.flush().is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok || writer.write_all(b"0\r\n\r\n").is_err() || writer.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
                 handled += 1;
             }
@@ -374,6 +428,177 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
     );
     assert_eq!(recorded.lock().expect("rec").len(), 2);
 
+    server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
+    let dir = temp_dir("pipelined-sse");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+    let marker_path = dir.join("tool0_ran.txt");
+    let marker_str = marker_path.display().to_string();
+
+    let step = Arc::new(Mutex::new(0usize));
+    let step_bg = Arc::clone(&step);
+
+    let (base_url, _recorded, server) = spawn_mock_http(
+        4,
+        Box::new(move |_path, _headers, body| {
+            let mut n = step_bg.lock().expect("step");
+            *n += 1;
+            match *n {
+                1 => {
+                    // Simulate transient 429 -> must transparently retry.
+                    MockReply::Status(429, json!({"error": "rate_limited"}))
+                }
+                2 => {
+                    // Stream tool 0 (`touch marker` + sleep 120ms), then pause 140ms BEFORE
+                    // sending tool 1 (malformed JSON) so tool 0 overlaps completely with SSE!
+                    let cmd0 = format!("touch '{marker_str}'; sleep 0.12; echo PIPE_ZERO");
+                    let args0 = serde_json::to_string(&json!({"command": cmd0})).expect("json");
+                    MockReply::DelayedSse(vec![
+                        (
+                            Duration::ZERO,
+                            format!(
+                                "event: message_start\ndata: {}\n\n",
+                                json!({"type": "message_start", "message": {"model": "claude-pipe"}})
+                            ),
+                        ),
+                        (
+                            Duration::ZERO,
+                            format!(
+                                "event: content_block_start\ndata: {}\n\n",
+                                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t0", "name": "bash", "input": {}}})
+                            ),
+                        ),
+                        (
+                            Duration::ZERO,
+                            format!(
+                                "event: content_block_delta\ndata: {}\n\n",
+                                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": args0}})
+                            ),
+                        ),
+                        (
+                            Duration::ZERO,
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                                .into(),
+                        ),
+                        // While server pauses 150ms generating tool 1, tool 0 should already run!
+                        (
+                            Duration::from_millis(150),
+                            format!(
+                                "event: content_block_start\ndata: {}\n\n",
+                                json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}})
+                            ),
+                        ),
+                        (
+                            Duration::ZERO,
+                            format!(
+                                "event: content_block_delta\ndata: {}\n\n",
+                                json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"unterminated"}})
+                            ),
+                        ),
+                        (
+                            Duration::ZERO,
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+                                .into(),
+                        ),
+                        (
+                            Duration::ZERO,
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                        ),
+                    ])
+                }
+                3 => {
+                    // Verify tool 0 succeeded AND tool 1 returned a safe malformed-JSON error!
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let last = msgs.last().expect("last");
+                    assert_eq!(last["content"][0]["tool_use_id"], "t0");
+                    assert!(last["content"][0]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("PIPE_ZERO"));
+                    assert_eq!(last["content"][1]["tool_use_id"], "t1");
+                    assert!(
+                        last["content"][1]["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("malformed JSON arguments"),
+                        "got: {}",
+                        last["content"][1]["content"]
+                    );
+                    // Also check 3rd prompt-cache breakpoint landed on the last user message!
+                    assert_eq!(last["content"][1]["cache_control"]["type"], "ephemeral");
+                    MockReply::Sse(vec![
+                        format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "RECOVERED_OK"}})
+                        ),
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                    ])
+                }
+                _ => {
+                    // Inline SSE error must propagate cleanly as Err!
+                    MockReply::Sse(vec![format!(
+                        "event: error\ndata: {}\n\n",
+                        json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+                    )])
+                }
+            }
+        }),
+    );
+
+    let engine = ApiEngine::new(ApiConfig {
+        protocol: ApiProtocol::Anthropic,
+        base_url,
+        api_key: "test-key".into(),
+        model: "claude-pipe".into(),
+        effort: None,
+        max_tokens: 1024,
+        max_tool_steps: 10,
+        max_history_msgs: 40,
+        http_timeout: Duration::from_secs(10),
+        layout,
+    });
+
+    let t0 = Instant::now();
+    let res = engine
+        .run_turn(&TurnRequest {
+            system: Some("sys"),
+            prompt: "Run pipelined tools.",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+        })
+        .expect("turn with 429 retry + pipelining + malformed json recovery");
+    let elapsed = t0.elapsed();
+    assert_eq!(res.response, "RECOVERED_OK");
+    assert!(marker_path.exists());
+    // 350ms 429 backoff + ~150ms overlapped stream/tool (if NOT pipelined, 150ms+120ms=270ms+350ms=620ms)
+    assert!(
+        elapsed < Duration::from_millis(620),
+        "pipelined tool should overlap with SSE delay, elapsed={elapsed:?}"
+    );
+
+    let err = engine
+        .run_turn(&TurnRequest {
+            system: None,
+            prompt: "Trigger stream error.",
+            session_id: res.session_id.as_deref(),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+        })
+        .expect_err("inline SSE error must return Err");
+    assert!(
+        err.to_string().contains("overloaded_error"),
+        "unexpected error: {err}"
+    );
+
+    drop(engine);
     server.join().expect("server");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -16,11 +16,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -117,18 +114,20 @@ def _iter_skill_files(base: Path, max_depth: int = 3) -> list[Path]:
     stack: list[tuple[Path, int]] = [(base, 0)]
     while stack:
         cur, depth = stack.pop()
+        if depth > 0:
+            skill_md = cur / "SKILL.md"
+            if skill_md.is_file():
+                found.append(skill_md)
+                continue
+        if depth >= max_depth:
+            continue
         try:
-            entries = sorted(cur.iterdir())
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=True):
+                        stack.append((Path(entry.path), depth + 1))
         except OSError:
             continue
-        skill_md = cur / "SKILL.md"
-        if depth > 0 and skill_md.is_file():
-            found.append(skill_md)
-            continue
-        if depth < max_depth:
-            for entry in entries:
-                if entry.is_dir() and not entry.name.startswith("."):
-                    stack.append((entry, depth + 1))
     return sorted(found)
 
 
@@ -138,7 +137,8 @@ def discover_skills(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     for source, base in skill_search_dirs(root):
         for skill_md in _iter_skill_files(base):
             try:
-                raw = skill_md.read_text(encoding="utf-8", errors="replace")
+                with skill_md.open("r", encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read(4096)
             except OSError as exc:
                 warnings.append(f"unreadable {skill_md}: {exc}")
                 continue
@@ -166,6 +166,8 @@ def _normalize_mcp_entry(name: str, cfg: dict[str, Any], source: str) -> dict[st
     cmd = cfg.get("command")
     url = cfg.get("url") or cfg.get("serverUrl") or cfg.get("httpUrl")
     if isinstance(cmd, str) and cmd.strip():
+        import shutil
+
         args = [str(a) for a in (cfg.get("args") or [])]
         raw_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
         env = {str(k): str(v) for k, v in raw_env.items()}
@@ -218,6 +220,8 @@ def _load_json_mcps(path: Path, source: str) -> list[dict[str, Any]]:
 def _load_toml_mcps(path: Path, source: str) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
+    import tomllib
+
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except Exception:
@@ -238,6 +242,7 @@ def discover_mcps(root: Path) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     sources: list[tuple[str, Path, str]] = [
         ("instance", root / "mcp.json", "json"),
+        ("instance", root / ".mcp.json", "json"),
     ]
     override = os.environ.get("AGENT_MCP_CONFIG", "").strip()
     if override:
@@ -327,6 +332,8 @@ def _mcp_stdio_session(
         raise RuntimeError(f"direct probe/call only supports stdio MCP servers (got {entry['transport']})")
     if not entry["installed"]:
         raise RuntimeError(f"MCP command not found on PATH: {entry['command']!r}")
+
+    import subprocess
 
     env = os.environ.copy()
     env.update(entry.get("env") or {})

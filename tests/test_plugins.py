@@ -61,6 +61,14 @@ class TestSlackRichFormattingAndRouting(unittest.TestCase):
         self.assertEqual(plan["markdown"], raw)
         self.assertEqual(plan["fallback"], "*Name — Status*\n<@U123> — *ok*")
 
+        # Large (5,000-char) Markdown tables should still use Slack's 12k markdown block
+        # while truncating only the plain-text notification fallback cleanly.
+        long_table = ("Intro detail. " * 320) + "\n\n| ColA | ColB |\n|---|---|\n| v1 | v2 |"
+        long_plan = slack_lib.plan_post(long_table)
+        self.assertEqual(long_plan["kind"], "markdown_block")
+        self.assertEqual(long_plan["markdown"], long_table)
+        self.assertLessEqual(len(long_plan["fallback"]), slack_lib.MAX_SLACK_TEXT)
+
     def test_chunking_never_splits_mentions_and_escalates_three_chunks_to_file_attach(self) -> None:
         mention = "<@U0CD9PCJ39V>"
         long_two = ("a" * (slack_lib.MAX_SLACK_TEXT - 4)) + mention + " tail"

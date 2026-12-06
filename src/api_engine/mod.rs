@@ -4,40 +4,40 @@
 //! - Zero subprocess cold start (no Node/Python startup per turn)
 //! - Pre-warmed persistent HTTP/1.1 + TLS keep-alive connection pooling via [`ureq::Agent`]
 //! - Native SSE streaming (`"stream": true`) with progressive text callbacks and graceful JSON fallback
-//! - Minimal 1-tool (`bash`) agentic loop with parallel execution (`std::thread::scope`) and an
-//!   in-process Rust fast-path for `agent ctl` builtins (~0.1 ms, 0 forks) + direct plugin dispatch
-//! - Native Anthropic prompt caching (`cache_control: ephemeral`) & OpenAI prefix caching
+//! - Speculative pipelined parallel `bash` tool execution (tools start running mid-stream as soon
+//!   as their arguments complete!) + in-process Rust `agent ctl` fast-path (~0.1 ms, 0 forks)
+//! - Native 3-breakpoint Anthropic prompt caching (`tools` + `system` + latest user message)
 //! - In-memory session cache with async background write-through `0600` persistence (`state/sessions/`)
 
-use crate::ctl::{dispatch_ctl, CtlDispatch};
-use crate::engine::{Engine, StreamCallback, TurnRequest, TurnResult};
+mod tools;
+mod wire;
+
+use crate::engine::{Engine, TurnRequest, TurnResult};
 use crate::error::{Error, Result};
-use crate::store::{create_private_dirs, next_id, write_json_atomic, write_private_atomic, Layout};
+use crate::store::{next_id, write_json_atomic, Layout};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tools::{execute_one_tool, truncate_chars};
+use wire::{read_anthropic_response, read_openai_response, ToolCall};
 
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
-const DEFAULT_MAX_TOOL_STEPS: usize = 25;
+const DEFAULT_MAX_TOOL_STEPS: usize = 40;
 const DEFAULT_MAX_HISTORY_MSGS: usize = 80;
-const DEFAULT_CMD_TIMEOUT_SECS: u64 = 60;
-const MAX_CMD_TIMEOUT_SECS: u64 = 300;
-const INLINE_OUTPUT_CAP_BYTES: usize = 16 * 1024;
-const PIPE_CAPTURE_CAP_BYTES: usize = 512 * 1024;
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 120_000;
+const MAX_RETRY_AFTER_MS: u64 = 5_000;
 
 /// Supported direct wire protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub enum ApiProtocol {
     /// OpenAI Chat Completions compatible (`/chat/completions` — OpenAI, Z.ai, Cerebras,
     /// Fireworks, DeepSeek, Groq, xAI, Moonshot, OpenRouter, Ollama, vLLM, etc.).
     OpenAi,
-    /// Anthropic Messages compatible (`/messages` — Anthropic, Z.ai Anthropic, proxies).
+    /// Anthropic Messages compatible (`/v1/messages` — Anthropic, Z.ai Anthropic, Qwen, proxies).
     Anthropic,
 }
 
@@ -54,7 +54,7 @@ pub enum ApiProtocol {
 pub struct ApiConfig {
     /// Wire protocol (`OpenAi` or `Anthropic`).
     pub protocol: ApiProtocol,
-    /// Base URL (e.g. `https://api.openai.com/v1`) or full endpoint URL.
+    /// Base URL (e.g. `https://api.openai.com/v1` or `https://api.anthropic.com`) or full endpoint URL.
     pub base_url: String,
     /// Bearer or `x-api-key` credential (never printed in `Debug` output).
     pub api_key: String,
@@ -227,7 +227,8 @@ impl Drop for SessionSaver {
     }
 }
 
-/// Native Rust in-process API engine with warm TLS pooling, SSE streaming, and fast-path `ctl`.
+/// Native Rust in-process API engine with warm TLS pooling, SSE streaming, pipelined tools,
+/// and fast-path `ctl`.
 pub struct ApiEngine {
     cfg: ApiConfig,
     http: ureq::Agent,
@@ -254,14 +255,22 @@ impl ApiEngine {
             .build();
         if cfg.base_url.starts_with("https://") {
             let warm_http = http.clone();
-            let warm_url = cfg.base_url.clone();
+            let warm_url = cfg.endpoint_url();
             let _ = thread::Builder::new()
                 .name("api-tls-warmup".into())
                 .spawn(move || {
-                    let _ = warm_http
+                    // Drain any error response body so `ureq` returns the warmed TLS socket
+                    // to its keep-alive pool instead of closing it on drop.
+                    match warm_http
                         .head(&warm_url)
                         .timeout(Duration::from_secs(3))
-                        .call();
+                        .call()
+                    {
+                        Ok(resp) | Err(ureq::Error::Status(_, resp)) => {
+                            let _ = io::copy(&mut resp.into_reader(), &mut io::sink());
+                        }
+                        Err(ureq::Error::Transport(_)) => {}
+                    }
                 });
         }
         Self {
@@ -334,11 +343,16 @@ impl ApiEngine {
             match req.send_bytes(&payload) {
                 Ok(resp) => return Ok(resp),
                 Err(ureq::Error::Status(code, resp)) => {
+                    let retry_after_ms = resp
+                        .header("retry-after")
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|secs| secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS));
                     let err_body = resp.into_string().unwrap_or_default();
                     let detail = truncate_chars(err_body.trim(), 320);
                     last_err = format!("HTTP {code}: {detail}");
                     if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
-                        thread::sleep(Duration::from_millis(350 * (attempt as u64 + 1)));
+                        let delay_ms = retry_after_ms.unwrap_or(350 * (attempt as u64 + 1));
+                        thread::sleep(Duration::from_millis(delay_ms));
                         continue;
                     }
                     return Err(Error::msg(format!("API error ({last_err})")));
@@ -366,7 +380,7 @@ impl ApiEngine {
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "Execute a shell command in AGENT_ROOT and return stdout, stderr, and exit_code.",
+                "description": "Execute a POSIX sh -c command in AGENT_ROOT (use python3 or standard Unix tools like cat <<'EOF' for file edits; apply_patch is not installed). Returns stdout, stderr, and exit_code.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -401,7 +415,21 @@ impl ApiEngine {
             }
 
             let resp = self.post_stream_raw(&url, &body)?;
-            let step_out = read_openai_response(resp, req.on_delta)?;
+            let layout = &self.cfg.layout;
+            let (step_out, outputs) = thread::scope(|scope| -> Result<_> {
+                let mut in_flight: BTreeMap<usize, thread::ScopedJoinHandle<'_, String>> =
+                    BTreeMap::new();
+                let mut on_ready = |idx: usize, call: ToolCall| {
+                    in_flight.entry(idx).or_insert_with(|| {
+                        scope.spawn(move || execute_one_tool(&call, req, layout))
+                    });
+                };
+                let step_out = read_openai_response(resp, req.on_delta, Some(&mut on_ready))?;
+                let outputs =
+                    finish_pipelined_tools(scope, &step_out.tool_calls, in_flight, req, layout);
+                Ok((step_out, outputs))
+            })?;
+
             if let Some(m) = step_out.served_model {
                 served_model = Some(m);
             }
@@ -433,7 +461,6 @@ impl ApiEngine {
                 "tool_calls": raw_tool_calls,
             }));
 
-            let outputs = execute_tool_calls_parallel(&step_out.tool_calls, req, &self.cfg.layout);
             for (call, output) in step_out.tool_calls.into_iter().zip(outputs) {
                 session.messages.push(json!({
                     "role": "tool",
@@ -457,7 +484,7 @@ impl ApiEngine {
         let url = self.cfg.endpoint_url();
         let tools = json!([{
             "name": "bash",
-            "description": "Execute a shell command in AGENT_ROOT and return stdout, stderr, and exit_code.",
+            "description": "Execute a POSIX sh -c command in AGENT_ROOT (use python3 or standard Unix tools like cat <<'EOF' for file edits; apply_patch is not installed). Returns stdout, stderr, and exit_code.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -493,7 +520,21 @@ impl ApiEngine {
             }
 
             let resp = self.post_stream_raw(&url, &body)?;
-            let step_out = read_anthropic_response(resp, req.on_delta)?;
+            let layout = &self.cfg.layout;
+            let (step_out, outputs) = thread::scope(|scope| -> Result<_> {
+                let mut in_flight: BTreeMap<usize, thread::ScopedJoinHandle<'_, String>> =
+                    BTreeMap::new();
+                let mut on_ready = |idx: usize, call: ToolCall| {
+                    in_flight.entry(idx).or_insert_with(|| {
+                        scope.spawn(move || execute_one_tool(&call, req, layout))
+                    });
+                };
+                let step_out = read_anthropic_response(resp, req.on_delta, Some(&mut on_ready))?;
+                let outputs =
+                    finish_pipelined_tools(scope, &step_out.tool_calls, in_flight, req, layout);
+                Ok((step_out, outputs))
+            })?;
+
             if let Some(m) = step_out.served_model {
                 served_model = Some(m);
             }
@@ -509,7 +550,6 @@ impl ApiEngine {
                 return Ok((step_out.text, served_model));
             }
 
-            let outputs = execute_tool_calls_parallel(&step_out.tool_calls, req, &self.cfg.layout);
             let result_blocks: Vec<Value> = step_out
                 .tool_calls
                 .into_iter()
@@ -533,6 +573,36 @@ impl ApiEngine {
             self.cfg.max_tool_steps
         )))
     }
+}
+
+fn finish_pipelined_tools<'scope, 'env>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    calls: &[ToolCall],
+    mut in_flight: BTreeMap<usize, thread::ScopedJoinHandle<'scope, String>>,
+    req: &'env TurnRequest<'env>,
+    layout: &'env Layout,
+) -> Vec<String> {
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    // Fast-path: single call not yet started mid-stream runs inline without spawning a thread.
+    if calls.len() == 1 && in_flight.is_empty() {
+        return vec![execute_one_tool(&calls[0], req, layout)];
+    }
+    for (idx, call) in calls.iter().enumerate() {
+        in_flight.entry(idx).or_insert_with(|| {
+            let owned = call.clone();
+            scope.spawn(move || execute_one_tool(&owned, req, layout))
+        });
+    }
+    (0..calls.len())
+        .map(|idx| {
+            in_flight
+                .remove(&idx)
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(|| "tool execution thread panicked".to_string())
+        })
+        .collect()
 }
 
 impl Engine for ApiEngine {
@@ -581,776 +651,6 @@ impl Engine for ApiEngine {
             served_model: served_model.or_else(|| Some(self.cfg.model.clone())),
         })
     }
-}
-
-// ---------------------------------------------------------------------------
-// SSE streaming & JSON response parsers (OpenAI + Anthropic)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct ToolCall {
-    id: String,
-    name: String,
-    raw_arguments: String,
-    input: Value,
-}
-
-struct OpenAiStepOutput {
-    text: String,
-    tool_calls: Vec<ToolCall>,
-    served_model: Option<String>,
-}
-
-struct AnthropicStepOutput {
-    text: String,
-    tool_calls: Vec<ToolCall>,
-    assistant_blocks: Vec<Value>,
-    served_model: Option<String>,
-}
-
-fn is_sse_response(resp: &ureq::Response) -> bool {
-    resp.content_type()
-        .to_ascii_lowercase()
-        .contains("text/event-stream")
-}
-
-fn read_openai_response(
-    resp: ureq::Response,
-    on_delta: Option<StreamCallback<'_>>,
-) -> Result<OpenAiStepOutput> {
-    if !is_sse_response(&resp) {
-        let text = resp
-            .into_string()
-            .map_err(|err| Error::io("reading OpenAI JSON response", err))?;
-        let val: Value = serde_json::from_str(&text)?;
-        return parse_openai_json(&val, on_delta);
-    }
-
-    let mut reader = BufReader::new(resp.into_reader());
-    let mut text = String::new();
-    let mut served_model: Option<String> = None;
-    // Map tool call stream index -> (id, name, arguments_buf)
-    let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|err| Error::io("reading OpenAI SSE stream", err))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        if let Some(err) = chunk.get("error") {
-            return Err(Error::msg(format!(
-                "OpenAI stream error: {}",
-                truncate_chars(&err.to_string(), 320)
-            )));
-        }
-        if served_model.is_none() {
-            if let Some(m) = chunk.get("model").and_then(Value::as_str) {
-                served_model = Some(m.to_string());
-            }
-        }
-        let Some(delta) = chunk
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("delta"))
-        else {
-            continue;
-        };
-
-        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-            for tc in tcs {
-                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let entry = tc_acc
-                    .entry(idx)
-                    .or_insert_with(|| (String::new(), String::new(), String::new()));
-                if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                    if !id.is_empty() {
-                        entry.0 = id.to_string();
-                    }
-                }
-                if let Some(func) = tc.get("function") {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        entry.1.push_str(name);
-                    }
-                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                        entry.2.push_str(args);
-                    }
-                }
-            }
-        }
-
-        if let Some(piece) = delta.get("content").and_then(Value::as_str) {
-            if !piece.is_empty() {
-                text.push_str(piece);
-                if tc_acc.is_empty() {
-                    if let Some(cb) = on_delta {
-                        cb(&text);
-                    }
-                }
-            }
-        }
-    }
-
-    let tool_calls = tc_acc
-        .into_iter()
-        .filter(|(_, (_, name, _))| !name.is_empty())
-        .map(|(idx, (id, name, raw_args))| {
-            let input = serde_json::from_str::<Value>(&raw_args)
-                .unwrap_or_else(|_| json!({ "command": raw_args }));
-            ToolCall {
-                id: if id.is_empty() {
-                    format!("call_{idx}")
-                } else {
-                    id
-                },
-                name,
-                raw_arguments: raw_args,
-                input,
-            }
-        })
-        .collect();
-
-    Ok(OpenAiStepOutput {
-        text,
-        tool_calls,
-        served_model,
-    })
-}
-
-fn parse_openai_json(
-    resp: &Value,
-    on_delta: Option<StreamCallback<'_>>,
-) -> Result<OpenAiStepOutput> {
-    let served_model = resp
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let msg = resp
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "missing choices[0].message in OpenAI response: {}",
-                truncate_chars(&resp.to_string(), 260)
-            ))
-        })?;
-    let text = extract_openai_text(msg.get("content"));
-    let tool_calls = parse_openai_tool_calls(msg.get("tool_calls"));
-    if tool_calls.is_empty() && !text.is_empty() {
-        if let Some(cb) = on_delta {
-            cb(&text);
-        }
-    }
-    Ok(OpenAiStepOutput {
-        text,
-        tool_calls,
-        served_model,
-    })
-}
-
-fn read_anthropic_response(
-    resp: ureq::Response,
-    on_delta: Option<StreamCallback<'_>>,
-) -> Result<AnthropicStepOutput> {
-    if !is_sse_response(&resp) {
-        let text = resp
-            .into_string()
-            .map_err(|err| Error::io("reading Anthropic JSON response", err))?;
-        let val: Value = serde_json::from_str(&text)?;
-        return parse_anthropic_json(&val, on_delta);
-    }
-
-    enum BlockAcc {
-        Text(String),
-        Tool {
-            id: String,
-            name: String,
-            json_buf: String,
-        },
-        Ignored,
-    }
-
-    let mut reader = BufReader::new(resp.into_reader());
-    let mut served_model: Option<String> = None;
-    let mut blocks: BTreeMap<usize, BlockAcc> = BTreeMap::new();
-    let mut cumulative_text = String::new();
-    let mut saw_tool = false;
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|err| Error::io("reading Anthropic SSE stream", err))?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        match ev.get("type").and_then(Value::as_str) {
-            Some("error") => {
-                let detail = ev.get("error").unwrap_or(&ev).to_string();
-                return Err(Error::msg(format!(
-                    "Anthropic stream error: {}",
-                    truncate_chars(&detail, 320)
-                )));
-            }
-            Some("message_start") => {
-                if let Some(m) = ev
-                    .get("message")
-                    .and_then(|m| m.get("model"))
-                    .and_then(Value::as_str)
-                {
-                    served_model = Some(m.to_string());
-                }
-            }
-            Some("content_block_start") => {
-                let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let cb = ev.get("content_block");
-                let acc = match cb.and_then(|b| b.get("type")).and_then(Value::as_str) {
-                    Some("text") => {
-                        let init = cb
-                            .and_then(|b| b.get("text"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        if !init.is_empty() {
-                            cumulative_text.push_str(&init);
-                            if !saw_tool {
-                                if let Some(f) = on_delta {
-                                    f(&cumulative_text);
-                                }
-                            }
-                        }
-                        BlockAcc::Text(init)
-                    }
-                    Some("tool_use") => {
-                        saw_tool = true;
-                        let id = cb
-                            .and_then(|b| b.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("toolu")
-                            .to_string();
-                        let name = cb
-                            .and_then(|b| b.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        BlockAcc::Tool {
-                            id,
-                            name,
-                            json_buf: String::new(),
-                        }
-                    }
-                    _ => BlockAcc::Ignored,
-                };
-                blocks.insert(idx, acc);
-            }
-            Some("content_block_delta") => {
-                let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let Some(delta) = ev.get("delta") else {
-                    continue;
-                };
-                if let Some(acc) = blocks.get_mut(&idx) {
-                    match (acc, delta.get("type").and_then(Value::as_str)) {
-                        (BlockAcc::Text(buf), Some("text_delta")) => {
-                            if let Some(piece) = delta.get("text").and_then(Value::as_str) {
-                                buf.push_str(piece);
-                                cumulative_text.push_str(piece);
-                                if !saw_tool {
-                                    if let Some(f) = on_delta {
-                                        f(&cumulative_text);
-                                    }
-                                }
-                            }
-                        }
-                        (BlockAcc::Tool { json_buf, .. }, Some("input_json_delta")) => {
-                            if let Some(piece) = delta.get("partial_json").and_then(Value::as_str) {
-                                json_buf.push_str(piece);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut assistant_blocks = Vec::new();
-    let mut tool_calls = Vec::new();
-    for (_, acc) in blocks {
-        match acc {
-            BlockAcc::Text(t) => {
-                if !t.is_empty() {
-                    assistant_blocks.push(json!({ "type": "text", "text": t }));
-                }
-            }
-            BlockAcc::Tool { id, name, json_buf } => {
-                let input: Value = if json_buf.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&json_buf)
-                        .unwrap_or_else(|_| json!({ "command": json_buf }))
-                };
-                assistant_blocks.push(json!({
-                    "type": "tool_use",
-                    "id": id,
-                    "name": name,
-                    "input": input,
-                }));
-                tool_calls.push(ToolCall {
-                    id,
-                    name,
-                    raw_arguments: json_buf,
-                    input,
-                });
-            }
-            BlockAcc::Ignored => {}
-        }
-    }
-
-    Ok(AnthropicStepOutput {
-        text: cumulative_text,
-        tool_calls,
-        assistant_blocks,
-        served_model,
-    })
-}
-
-fn parse_anthropic_json(
-    resp: &Value,
-    on_delta: Option<StreamCallback<'_>>,
-) -> Result<AnthropicStepOutput> {
-    let served_model = resp
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let blocks = resp
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            Error::msg(format!(
-                "missing content array in Anthropic response: {}",
-                truncate_chars(&resp.to_string(), 260)
-            ))
-        })?;
-    let mut text_parts = Vec::new();
-    let mut tool_calls = Vec::new();
-    let mut assistant_blocks = Vec::new();
-    for blk in blocks {
-        match blk.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(t) = blk.get("text").and_then(Value::as_str) {
-                    text_parts.push(t);
-                }
-                assistant_blocks.push(blk.clone());
-            }
-            Some("tool_use") => {
-                let id = blk
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool-call")
-                    .to_string();
-                let name = blk
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let input = blk.get("input").cloned().unwrap_or_else(|| json!({}));
-                let raw_arguments = serde_json::to_string(&input).unwrap_or_default();
-                tool_calls.push(ToolCall {
-                    id,
-                    name,
-                    raw_arguments,
-                    input,
-                });
-                assistant_blocks.push(blk.clone());
-            }
-            _ => {}
-        }
-    }
-    let text = text_parts.join("");
-    if tool_calls.is_empty() && !text.is_empty() {
-        if let Some(cb) = on_delta {
-            cb(&text);
-        }
-    }
-    Ok(AnthropicStepOutput {
-        text,
-        tool_calls,
-        assistant_blocks,
-        served_model,
-    })
-}
-
-fn extract_openai_text(val: Option<&Value>) -> String {
-    match val {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| {
-                if p.get("type").and_then(Value::as_str) == Some("text") {
-                    p.get("text").and_then(Value::as_str)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
-    }
-}
-
-fn parse_openai_tool_calls(val: Option<&Value>) -> Vec<ToolCall> {
-    let Some(arr) = val.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("call")
-                .to_string();
-            let func = item.get("function")?;
-            let name = func.get("name").and_then(Value::as_str)?.to_string();
-            let raw_args = func.get("arguments");
-            let (raw_arguments, input) = match raw_args {
-                Some(Value::String(s)) => (
-                    s.clone(),
-                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "command": s })),
-                ),
-                Some(v @ Value::Object(_)) => {
-                    (serde_json::to_string(v).unwrap_or_default(), v.clone())
-                }
-                _ => ("{}".to_string(), json!({})),
-            };
-            Some(ToolCall {
-                id,
-                name,
-                raw_arguments,
-                input,
-            })
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Parallel tool execution + in-process `agent ctl` fast-path
-// ---------------------------------------------------------------------------
-
-fn execute_tool_calls_parallel(
-    calls: &[ToolCall],
-    req: &TurnRequest<'_>,
-    layout: &Layout,
-) -> Vec<String> {
-    if calls.len() == 1 {
-        return vec![execute_one_tool(&calls[0], req, layout)];
-    }
-    thread::scope(|scope| {
-        let handles: Vec<_> = calls
-            .iter()
-            .map(|call| scope.spawn(move || execute_one_tool(call, req, layout)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| "tool execution thread panicked".to_string())
-            })
-            .collect()
-    })
-}
-
-fn execute_one_tool(call: &ToolCall, req: &TurnRequest<'_>, layout: &Layout) -> String {
-    if call.name != "bash" {
-        return format!(
-            "error: unknown tool {:?}; only `bash` is available",
-            call.name
-        );
-    }
-    let Some(command) = call.input.get("command").and_then(Value::as_str) else {
-        return "error: bash tool requires string `command`".to_string();
-    };
-    let timeout_secs = call
-        .input
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
-        .clamp(1, MAX_CMD_TIMEOUT_SECS);
-    let timeout = Duration::from_secs(timeout_secs);
-
-    // Fast-path: pure single `agent ctl <args...>` command without shell metacharacters.
-    if let Some(ctl_args) = try_parse_pure_ctl_command(command) {
-        let agent_addr = req
-            .env
-            .iter()
-            .find(|(k, _)| k == "AGENT_ADDR")
-            .map(|(_, v)| v.as_str());
-        match dispatch_ctl(layout, &ctl_args, agent_addr) {
-            Ok(CtlDispatch::InProcess(out)) => {
-                return format!("exit_code: 0\n{out}\n");
-            }
-            Ok(CtlDispatch::Plugin { program, args }) => {
-                return run_direct_program(
-                    &program,
-                    &args,
-                    req.workdir,
-                    req.env,
-                    timeout,
-                    &layout.sessions_dir(),
-                );
-            }
-            Err(err) => {
-                return format!("exit_code: 1\nstderr:\nagent: {err}\n");
-            }
-        }
-    }
-
-    run_direct_program(
-        Path::new("sh"),
-        &["-c".to_string(), command.to_string()],
-        req.workdir,
-        req.env,
-        timeout,
-        &layout.sessions_dir(),
-    )
-}
-
-/// If `cmd` is a single simple `agent ctl ...` invocation with zero shell metacharacters
-/// (`|`, `&`, `;`, `<`, `>`, `(`, `)`, `` ` ``, `$`, `\n`), return the parsed `ctl` arguments.
-fn try_parse_pure_ctl_command(cmd: &str) -> Option<Vec<String>> {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
-        return None;
-    }
-    let tokens = split_simple_shell_words(trimmed)?;
-    if tokens.len() < 3 {
-        return None;
-    }
-    let bin = tokens[0].as_str();
-    if (bin == "agent" || bin == "./agent" || bin.ends_with("/agent")) && tokens[1] == "ctl" {
-        return Some(tokens[2..].to_vec());
-    }
-    None
-}
-
-fn split_simple_shell_words(input: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some('"') => match ch {
-                '"' => quote = None,
-                '$' | '`' => return None,
-                '\\' => {
-                    let next = chars.next()?;
-                    cur.push(next);
-                }
-                _ => cur.push(ch),
-            },
-            Some(_) => return None,
-            None => match ch {
-                ' ' | '\t' => {
-                    if in_word {
-                        words.push(std::mem::take(&mut cur));
-                        in_word = false;
-                    }
-                }
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    in_word = true;
-                }
-                '\\' => {
-                    let next = chars.next()?;
-                    cur.push(next);
-                    in_word = true;
-                }
-                '|' | '&' | ';' | '<' | '>' | '(' | ')' | '`' | '$' | '*' | '?' | '[' | '~' => {
-                    return None;
-                }
-                _ => {
-                    cur.push(ch);
-                    in_word = true;
-                }
-            },
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    if in_word {
-        words.push(cur);
-    }
-    Some(words)
-}
-
-fn run_direct_program(
-    program: &Path,
-    args: &[String],
-    workdir: &Path,
-    env: &[(String, String)],
-    timeout: Duration,
-    sessions_dir: &Path,
-) -> String {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            return format!(
-                "exit_code: 127\nerror spawning {}: {err}",
-                program.display()
-            )
-        }
-    };
-
-    let stdout_buf = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-    let out_reader = spawn_capped_pipe(
-        child.stdout.take().expect("stdout piped"),
-        Arc::clone(&stdout_buf),
-    );
-    let err_reader = spawn_capped_pipe(
-        child.stderr.take().expect("stderr piped"),
-        Arc::clone(&stderr_buf),
-    );
-
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let mut poll_ms = 1u64;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
-                }
-                thread::sleep(Duration::from_millis(poll_ms));
-                poll_ms = (poll_ms * 2).min(10);
-            }
-            Err(_) => break None,
-        }
-    };
-
-    let _ = out_reader.join();
-    let _ = err_reader.join();
-
-    let stdout =
-        String::from_utf8_lossy(&stdout_buf.lock().expect("stdout lock poisoned")).into_owned();
-    let stderr =
-        String::from_utf8_lossy(&stderr_buf.lock().expect("stderr lock poisoned")).into_owned();
-    let code = if timed_out {
-        124
-    } else {
-        status.and_then(|s| s.code()).unwrap_or(1)
-    };
-
-    let mut combined = format!("exit_code: {code}\n");
-    if timed_out {
-        combined.push_str(&format!("timed_out_after_secs: {}\n", timeout.as_secs()));
-    }
-    if !stdout.is_empty() {
-        combined.push_str(&stdout);
-        if !stdout.ends_with('\n') {
-            combined.push('\n');
-        }
-    }
-    if !stderr.is_empty() {
-        combined.push_str("stderr:\n");
-        combined.push_str(&stderr);
-    }
-
-    if combined.len() <= INLINE_OUTPUT_CAP_BYTES {
-        return combined;
-    }
-
-    let spill_note = spill_large_output(sessions_dir, &combined);
-    let head = truncate_chars(&combined, INLINE_OUTPUT_CAP_BYTES / 2);
-    let tail_start = combined.len().saturating_sub(INLINE_OUTPUT_CAP_BYTES / 3);
-    let tail = &combined[combined.floor_char_boundary(tail_start)..];
-    format!("{head}\n…({spill_note})…\n{tail}")
-}
-
-fn spill_large_output(sessions_dir: &Path, full: &str) -> String {
-    if create_private_dirs(sessions_dir).is_ok() {
-        let path = sessions_dir.join(format!("{}.out", next_id("cmd")));
-        if write_private_atomic(&path, full.as_bytes()).is_ok() {
-            return format!(
-                "truncated {} bytes; full output saved at {}",
-                full.len(),
-                path.display()
-            );
-        }
-    }
-    format!("truncated {} bytes", full.len())
-}
-
-fn spawn_capped_pipe<R: Read + Send + 'static>(
-    mut reader: R,
-    sink: Arc<Mutex<Vec<u8>>>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut chunk = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            let mut guard = sink.lock().expect("pipe lock poisoned");
-            if guard.len() < PIPE_CAPTURE_CAP_BYTES {
-                let take = n.min(PIPE_CAPTURE_CAP_BYTES - guard.len());
-                guard.extend_from_slice(&chunk[..take]);
-            }
-        }
-    })
 }
 
 /// Attach an ephemeral prompt-cache breakpoint to the last block of the latest user message
@@ -1414,16 +714,10 @@ fn env_first(keys: &[&str]) -> Option<String> {
     None
 }
 
-fn truncate_chars(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    &s[..s.floor_char_boundary(max_bytes)]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tools::try_parse_pure_ctl_command;
 
     #[test]
     fn pure_ctl_command_parser_accepts_clean_invocations_and_rejects_shell_ops() {
@@ -1535,12 +829,10 @@ mod tests {
         );
         assert!(msgs[4]["content"][0].get("cache_control").is_none());
 
-        // Trimming to 4 msgs must skip the orphaned tool_result user message and start cleanly at turn 2.
         trim_history(&mut msgs, 4, ApiProtocol::Anthropic);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"][0]["text"], "turn 2");
 
-        // OpenAI trim must also never start on an assistant or tool message.
         let mut oa = vec![
             json!({ "role": "user", "content": "u1" }),
             json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1" }] }),

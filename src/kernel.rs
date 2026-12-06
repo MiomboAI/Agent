@@ -23,11 +23,13 @@ use std::time::{Duration, Instant};
 /// Exit code returned on graceful reload so Layer 0 (`agent boot`) respawns `bin/current`.
 pub const EXIT_RELOAD: i32 = 75;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const POLL_ACTIVE: Duration = Duration::from_millis(2);
+const POLL_IDLE: Duration = Duration::from_millis(20);
+const ACTIVE_POLL_WINDOW: Duration = Duration::from_secs(3);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HOT_MEMORY_CHARS: usize = 8_000;
-const STREAM_INITIAL_DELAY: Duration = Duration::from_millis(450);
-const STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(700);
+const STREAM_INITIAL_DELAY: Duration = Duration::from_millis(300);
+const STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(600);
 const STREAM_MIN_CHARS: usize = 40;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -79,14 +81,15 @@ struct KernelCore {
 }
 
 impl KernelCore {
-    fn enqueue_new_inbox_files(self: &Arc<Self>) {
+    fn enqueue_new_inbox_files(self: &Arc<Self>) -> bool {
         let pending = match self.inbox.scan() {
             Ok(list) => list,
             Err(err) => {
                 eprintln!("kernel: inbox scan failed: {err}");
-                return;
+                return false;
             }
         };
+        let mut enqueued = false;
         for spooled in pending {
             let addr = spooled.event.addr.clone();
             let should_spawn = {
@@ -94,6 +97,7 @@ impl KernelCore {
                 if !guard.accepting || !guard.in_flight_files.insert(spooled.path.clone()) {
                     continue;
                 }
+                enqueued = true;
                 guard
                     .queues
                     .entry(addr.clone())
@@ -106,16 +110,18 @@ impl KernelCore {
                 thread::spawn(move || core.run_address_worker(addr));
             }
         }
+        enqueued
     }
 
-    fn fire_due_timers(&self) {
+    fn fire_due_timers(&self) -> bool {
         let due = match self.timers.pop_due(now_ms()) {
             Ok(list) => list,
             Err(err) => {
                 eprintln!("kernel: timer scan failed: {err}");
-                return;
+                return false;
             }
         };
+        let fired = !due.is_empty();
         for entry in due {
             let event = Event {
                 id: next_id("wake"),
@@ -132,6 +138,16 @@ impl KernelCore {
                 eprintln!("kernel: failed spooling due timer {}: {err}", entry.id);
             }
         }
+        fired
+    }
+
+    fn has_active_turns(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .expect("queue lock poisoned")
+            .active
+            .is_empty()
     }
 
     fn run_address_worker(self: Arc<Self>, addr: Address) {
@@ -451,6 +467,7 @@ pub fn run_kernel(
     let mut last_timer_check = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
+    let mut last_activity = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         if layout.reload_path().exists() {
@@ -458,12 +475,25 @@ pub fn run_kernel(
             exit = KernelExit::Reload;
             break;
         }
+        let mut did_work = false;
         if last_timer_check.elapsed() >= Duration::from_millis(250) {
-            core.fire_due_timers();
+            if core.fire_due_timers() {
+                did_work = true;
+            }
             last_timer_check = Instant::now();
         }
-        core.enqueue_new_inbox_files();
-        thread::sleep(POLL_INTERVAL);
+        if core.enqueue_new_inbox_files() {
+            did_work = true;
+        }
+        if did_work || core.has_active_turns() {
+            last_activity = Instant::now();
+        }
+        let sleep_for = if last_activity.elapsed() < ACTIVE_POLL_WINDOW {
+            POLL_ACTIVE
+        } else {
+            POLL_IDLE
+        };
+        thread::sleep(sleep_for);
     }
 
     let _ = fs::remove_file(layout.ready_path());

@@ -279,8 +279,9 @@ def plan_post(raw: str) -> dict[str, Any]:
     clean = to_slack_mrkdwn(stripped)
     if not clean.strip():
         return {"kind": "empty"}
-    if has_markdown_table(stripped) and len(clean) <= MAX_SLACK_TEXT and len(stripped) <= 12_000:
-        return {"kind": "markdown_block", "fallback": clean, "markdown": stripped}
+    if has_markdown_table(stripped) and len(stripped) <= 12_000:
+        fallback = clean if len(clean) <= MAX_SLACK_TEXT else clean[: MAX_SLACK_TEXT - 1].rstrip() + "…"
+        return {"kind": "markdown_block", "fallback": fallback, "markdown": stripped}
     chunks = chunk_text(clean)
     if len(chunks) >= 3:
         return {"kind": "file_attach", "full": clean, "lead": chunks[0], "chunks": chunks}
