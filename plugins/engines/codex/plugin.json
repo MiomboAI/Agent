@@ -1,0 +1,9 @@
+{
+  "name": "codex",
+  "kind": "engine",
+  "runtime": "python3",
+  "binary": "codex",
+  "default_model": "gpt-6.2-sol",
+  "default_service_tier": "fast",
+  "description": "OpenAI Codex CLI (--dangerously-bypass-approvals-and-sandbox, JSONL resume)"
+}

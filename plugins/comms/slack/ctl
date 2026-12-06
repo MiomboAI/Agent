@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Direct Slack control CLI (`agent ctl send|read|who` → Slack Web API directly)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from agent_plugin import agent_root, load_env
+from slack_lib import SlackApi, parse_slack_addr
+
+
+def main() -> None:
+    root = agent_root()
+    load_env(root)
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: ctl <send|read|who> ...\n")
+        sys.exit(1)
+
+    api = SlackApi.from_env()
+    bridge = os.environ.get("BRIDGE_CHANNEL_ID", "").strip() or None
+    cmd, rest = sys.argv[1], sys.argv[2:]
+
+    try:
+        if cmd == "send":
+            if len(rest) < 2:
+                raise ValueError("usage: send <slack:addr> <text...>")
+            target = parse_slack_addr(rest[0], bridge)
+            res = api.send_rendered(target, " ".join(rest[1:]))
+            print(json.dumps(res, indent=2))
+        elif cmd == "read":
+            if not rest:
+                raise ValueError("usage: read <slack:addr> [--limit N] [--cursor C]")
+            target = parse_slack_addr(rest[0], bridge)
+            limit = 20
+            cursor = None
+            i = 1
+            while i < len(rest):
+                if rest[i] == "--limit" and i + 1 < len(rest):
+                    limit = int(rest[i + 1])
+                    i += 2
+                elif rest[i] == "--cursor" and i + 1 < len(rest):
+                    cursor = rest[i + 1]
+                    i += 2
+                else:
+                    raise ValueError(f"unknown read option: {rest[i]}")
+            res = api.read_history(target, limit=limit, cursor=cursor)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif cmd == "who":
+            people = api.list_people()
+            print(json.dumps({"people": people}, indent=2, ensure_ascii=False))
+        else:
+            raise ValueError(f"unknown slack ctl command: {cmd}")
+    except Exception as exc:
+        sys.stderr.write(f"slack ctl: {exc}\n")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

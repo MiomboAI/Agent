@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from agent_plugin import emit_progress, emit_turn, engine_config, read_prompt, run_cli_stream
+
+cfg = engine_config(__file__)
+prompt = read_prompt()
+model = cfg["model"]
+effort = cfg["effort"]
+session_id = cfg["session_id"]
+
+# Skip TUI themes, prompt templates, MCP, and (unless PI_LOAD_SKILLS=1) auto-loaded global
+# skill dumps to cut headless turn latency and input token overhead by ~70%.
+argv = [
+    cfg["binary"],
+    "-p",
+    "--mode",
+    "json",
+    "--approve",
+    "--no-themes",
+    "--no-prompt-templates",
+    "--no-mcp",
+    "--model",
+    model,
+]
+if effort and ":" not in model:
+    argv.extend(["--thinking", effort])
+if os.environ.get("PI_LOAD_SKILLS", "").strip().lower() not in ("1", "true", "yes"):
+    argv.append("--no-skills")
+argv.extend(cfg["extra_args"])
+if session_id:
+    argv.extend(["--session", session_id])
+argv.append(prompt)
+
+sid = session_id
+response = ""
+served = None
+last_error = None
+for ev in run_cli_stream(argv):
+    t = ev.get("type")
+    if t == "session" and isinstance(ev.get("id"), str):
+        sid = ev["id"]
+        emit_progress(f"pi session {sid[:12]}")
+    elif t == "tool_execution_start":
+        tname = ev.get("toolName") or ev.get("name") or "tool"
+        args = ev.get("args") or {}
+        detail = args.get("command") or args.get("path") or ""
+        emit_progress(f"{tname}: {detail}")
+    elif t == "message_end":
+        msg = ev.get("message") or {}
+        if msg.get("role") == "assistant":
+            blocks = msg.get("content") or []
+            text = "".join(
+                b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+            )
+            if text:
+                response = text
+            if isinstance(msg.get("model"), str):
+                served = msg["model"]
+            if msg.get("stopReason") == "error" and msg.get("errorMessage"):
+                last_error = str(msg["errorMessage"])
+
+if not response:
+    if last_error:
+        sys.stderr.write(f"pi error: {last_error[:400]}\n")
+    else:
+        sys.stderr.write("no assistant reply in pi output\n")
+    sys.exit(1)
+emit_turn(response=response, session_id=sid, served_model=served or model)

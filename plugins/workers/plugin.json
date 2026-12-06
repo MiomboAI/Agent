@@ -1,0 +1,21 @@
+{
+  "name": "workers",
+  "kind": "tool",
+  "runtime": "python3",
+  "description": "Zero-tmux multi-day detached POSIX & interactive PTY worker orchestrator with live progress streaming, idle/blocked state detection, screen peek, stdin send, heartbeats, and two-way update/ask/answer",
+  "entrypoints": {
+    "ctl": "ctl"
+  },
+  "commands": [
+    "spawn",
+    "run",
+    "list",
+    "peek",
+    "read",
+    "send",
+    "kill",
+    "update",
+    "ask",
+    "answer"
+  ]
+}

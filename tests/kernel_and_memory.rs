@@ -1,0 +1,286 @@
+//! Integration tests for the file-spool kernel, 3-tier Bitter-Lesson memory, timers, and plugins.
+
+use agent::engine::{Engine, MockEngine, PluginEngine, TurnResult};
+use agent::kernel::{run_kernel, KernelExit};
+use agent::store::{
+    create_private_dirs, next_id, now_ms, Address, Event, EventKind, InboxSpool, Layout, Outbound,
+    TimerStore,
+};
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn agent_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_agent"))
+}
+
+fn repo_plugins_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins")
+}
+
+fn temp_layout(tag: &str) -> Layout {
+    let dir = std::env::temp_dir().join(format!(
+        "agent-v3-it-{tag}-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    create_private_dirs(&dir).expect("temp dir");
+    Layout::new(dir)
+}
+
+fn wait_ready(layout: &Layout) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !layout.ready_path().exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(layout.ready_path().exists(), "kernel did not reach READY");
+}
+
+fn wait_outbox(layout: &Layout, plugin: &str, count: usize, timeout: Duration) -> Vec<Outbound> {
+    let dir = layout.outbox_dir(plugin);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut msgs = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(msg) = serde_json::from_str::<Outbound>(&raw) {
+                        msgs.push(msg);
+                    }
+                }
+            }
+        }
+        if msgs.len() >= count || Instant::now() >= deadline {
+            return msgs;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
+    let layout = temp_layout("memory-tiers");
+    fs::write(layout.identity_path(), "You are Data.").expect("identity");
+    fs::write(layout.system_path(), "Custom rules.").expect("system");
+    fs::write(
+        layout.memory_cache_path(),
+        "- User lives in Lisbon (ref seq 1)",
+    )
+    .expect("l0 cache");
+
+    type PromptLog = Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>>;
+    let prompts: PromptLog = Arc::new(Mutex::new(Vec::new()));
+    let turn_num = Arc::new(AtomicUsize::new(0));
+    let engine = {
+        let prompts = Arc::clone(&prompts);
+        let turn_num = Arc::clone(&turn_num);
+        Arc::new(MockEngine::from_fn(move |req| {
+            let n = turn_num.fetch_add(1, Ordering::SeqCst);
+            prompts.lock().expect("prompts").push((
+                req.session_id.map(str::to_string),
+                req.system.map(str::to_string),
+                req.prompt.to_string(),
+            ));
+            match n {
+                // First turn empty -> retries once.
+                0 => Ok(TurnResult {
+                    response: "  ".into(),
+                    session_id: None,
+                    served_model: None,
+                }),
+                1 => Ok(TurnResult {
+                    response: "Noted: Blue Bottle latte preference.".into(),
+                    session_id: Some("sess-42".into()),
+                    served_model: Some("neon".into()),
+                }),
+                2 => Ok(TurnResult {
+                    response: "SILENCE".into(),
+                    session_id: Some("sess-42".into()),
+                    served_model: None,
+                }),
+                _ => Ok(TurnResult {
+                    response: "Second visible reply.".into(),
+                    session_id: Some("sess-42".into()),
+                    served_model: None,
+                }),
+            }
+        }))
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    let spool = InboxSpool::new(layout.inbox_dir());
+    let addr = Address::try_new("cli:coffee").expect("addr");
+    for (i, text) in [
+        "Still doing Blue Bottle if I'm out early enough.",
+        "Ambient chatter",
+        "Follow-up question",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spool
+            .push(&Event {
+                id: format!("m-{i}"),
+                addr: addr.clone(),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                text: text.into(),
+                ts_ms: now_ms() + i as u64,
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    }
+
+    let replies = wait_outbox(&layout, "cli", 2, Duration::from_secs(5));
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0].text, "Noted: Blue Bottle latte preference.");
+    assert_eq!(replies[1].text, "Second visible reply.");
+
+    // Verify first turn saw identity.md, system.md, AND L0 memory.md in `system`, while resumed turn did not.
+    let seen = prompts.lock().expect("prompts");
+    assert_eq!(seen.len(), 4);
+    let sys0 = seen[0].1.as_deref().expect("turn 1 system prompt");
+    assert!(sys0.contains("You are Data."));
+    assert!(sys0.contains("Custom rules."));
+    assert!(sys0.contains("User lives in Lisbon"));
+    assert_eq!(seen[2].0.as_deref(), Some("sess-42"));
+    assert!(
+        seen[2].1.is_none(),
+        "resumed turn must not re-send system bootstrap"
+    );
+    assert!(!seen[2].2.contains("User lives in Lisbon"));
+    drop(seen);
+
+    // Exercise L1 SQLite FTS5 + SQL memory plugin via `agent ctl memory ...`.
+    let run_mem = |args: &[&str]| -> Value {
+        let out = Command::new(agent_bin())
+            .arg("ctl")
+            .arg("memory")
+            .args(args)
+            .env("AGENT_ROOT", layout.root())
+            .env("AGENT_PLUGINS_DIR", repo_plugins_dir())
+            .output()
+            .expect("run memory ctl");
+        assert!(
+            out.status.success(),
+            "memory {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid json")
+    };
+
+    let search = run_mem(&["search", "Blue Bottle"]);
+    assert!(search["count"].as_u64().unwrap_or(0) >= 2);
+
+    let read = run_mem(&["read", "--from", "1", "--to", "10"]);
+    assert_eq!(
+        read["count"].as_u64(),
+        Some(6),
+        "3 inbound + 3 outbound verbatim events"
+    );
+
+    let sessions = run_mem(&["sessions"]);
+    assert_eq!(sessions["sessions"][0]["addr"], "cli:coffee");
+
+    let sql = run_mem(&[
+        "sql",
+        "SELECT COUNT(*) AS n FROM events WHERE direction = 'out'",
+    ]);
+    assert_eq!(sql["rows"][0]["n"], 3);
+
+    // Read-only SQL must reject mutations!
+    let mut_out = Command::new(agent_bin())
+        .args(["ctl", "memory", "sql", "DELETE FROM events"])
+        .env("AGENT_ROOT", layout.root())
+        .env("AGENT_PLUGINS_DIR", repo_plugins_dir())
+        .output()
+        .expect("run read-only check");
+    assert!(!mut_out.status.success(), "read-only SQL must block DELETE");
+
+    let desc = run_mem(&["describe"]);
+    assert_eq!(desc["total_events"], 6);
+    assert_eq!(desc["hot_cache_exists"], true);
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn kernel_runs_parallel_addresses_fires_timers_and_executes_plugin_engine() {
+    let layout = temp_layout("parallel-timer-plugin");
+    let script = r#"
+body=$(cat)
+printf '{"response":"addr=%s last=%s","session_id":"plg-1"}\n' "$AGENT_ADDR" "$(printf '%s' "$body" | tail -n 1)"
+"#;
+    let engine: Arc<dyn Engine> = Arc::new(PluginEngine::new(
+        "sh",
+        vec!["-c".into(), script.into()],
+        Duration::from_secs(5),
+    ));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    // Schedule a 1-second timer directly into the lock-free state/timers/ directory.
+    let addr = Address::try_new("cli:wake").expect("addr");
+    TimerStore::new(layout.timers_dir())
+        .schedule(addr.clone(), 1, "check build", now_ms())
+        .expect("schedule");
+
+    // Also push two different addresses simultaneously.
+    let spool = InboxSpool::new(layout.inbox_dir());
+    for room in ["cli:a", "cli:b"] {
+        spool
+            .push(&Event {
+                id: next_id("par"),
+                addr: Address::try_new(room).expect("addr"),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                text: format!("ping-{room}"),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    }
+
+    let replies = wait_outbox(&layout, "cli", 3, Duration::from_secs(5));
+    assert_eq!(replies.len(), 3);
+    assert!(replies.iter().any(|m| m.addr == addr
+        && m.text.contains("addr=cli:wake")
+        && m.text.contains("Wake-up: check build")));
+
+    // Trigger reload via file marker (`agent ctl reload`).
+    agent::ctl::trigger_reload(&layout).expect("reload");
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Reload);
+    let _ = fs::remove_dir_all(layout.root());
+}

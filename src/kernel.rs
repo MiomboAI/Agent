@@ -1,0 +1,583 @@
+//! The Mind: ultra-minimal file-spool turn kernel.
+//!
+//! Polls `state/inbox/` and `state/timers/`, runs turns serially per [`Address`] and in
+//! parallel across addresses via the configured [`Engine`] plugin, and writes replies
+//! atomically to `state/outbox/<plugin>/`. Zero sockets, zero platform code, zero LLM tools.
+
+use crate::engine::{Engine, TurnRequest};
+use crate::error::Result;
+use crate::store::{
+    create_private_dirs, iso_utc, next_id, now_ms, replace_symlink_atomic, write_json_atomic,
+    write_private_atomic, Address, Event, EventKind, EventLog, InboxSpool, Layout, LogDirection,
+    NewMemoryEntry, Outbound, OutboxSpool, SpooledEvent, ThreadRecord, ThreadStore, TimerStore,
+};
+use serde_json::json;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Exit code returned on graceful reload so Layer 0 (`agent boot`) respawns `bin/current`.
+pub const EXIT_RELOAD: i32 = 75;
+
+const POLL_ACTIVE: Duration = Duration::from_millis(2);
+const POLL_IDLE: Duration = Duration::from_millis(20);
+const ACTIVE_POLL_WINDOW: Duration = Duration::from_secs(3);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_HOT_MEMORY_CHARS: usize = 8_000;
+const STREAM_INITIAL_DELAY: Duration = Duration::from_millis(300);
+const STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(600);
+const STREAM_MIN_CHARS: usize = 40;
+
+const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`; `agent` is on `PATH`).
+- Native shell: handle quick edits/commands directly; run long or parallel work as detached workers via `agent ctl workers`:
+  - `agent ctl workers spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--heartbeat SECS] [--idle-alert SECS]` — runs any installed CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached for minutes to days, streams live progress, alerts when blocked/idle, and wakes your inbox on completion (no polling)
+  - `agent ctl workers list [--running|--blocked|--done] | peek | read | send <name> <text> | answer <name> <qid> <text> | kill | run`
+- Memory (Bitter-Lesson 3-tier):
+  - L2 verbatim log: `$AGENT_ROOT/state/memory/events.jsonl`
+  - L1 FTS5 + SQL index: `agent ctl memory search|read|sessions|sql|describe` (always verify stale facts against L2)
+  - L0 hot cache: `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`)
+- Skills & MCP (`agent ctl capabilities`):
+  - `skills [query]` / `skill <name>` — discover and read installed `SKILL.md` guides on demand
+  - `mcps` / `verify [server]` / `mcp-tools <server>` / `mcp-call <server> <tool> '<json>'` / `doctor` — inspect, health-check, and invoke stdio MCP servers directly
+- Control (`agent ctl`):
+  - `send <addr> <text>` / `read <addr>` / `who <plugin>` / `status`
+  - `wake <secs> <prompt> [--addr A]` / `timers` / `cancel-timer <id>`
+  - `promote <bin> [--addr A] [--note N]` (safe self-reload with automatic Layer 0 rollback)
+- Your final reply posts directly to `AGENT_ADDR`.";
+
+/// Clean exit reason from [`run_kernel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelExit {
+    /// Stopped by SIGINT/SIGTERM or external shutdown flag.
+    Shutdown,
+    /// Stopped by `run/reload` trigger; Layer 0 should immediately spawn `bin/current`.
+    Reload,
+}
+
+struct QueueState {
+    queues: HashMap<Address, VecDeque<SpooledEvent>>,
+    active: HashSet<Address>,
+    in_flight_files: HashSet<PathBuf>,
+    accepting: bool,
+}
+
+struct KernelCore {
+    layout: Layout,
+    engine: Arc<dyn Engine>,
+    inbox: InboxSpool,
+    outbox: OutboxSpool,
+    threads: ThreadStore,
+    timers: TimerStore,
+    event_log: EventLog,
+    state: Mutex<QueueState>,
+    drained: Condvar,
+    current_exe: String,
+    path_with_shim: String,
+}
+
+impl KernelCore {
+    fn enqueue_new_inbox_files(self: &Arc<Self>) -> bool {
+        let pending = match self.inbox.scan() {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("kernel: inbox scan failed: {err}");
+                return false;
+            }
+        };
+        let mut enqueued = false;
+        for spooled in pending {
+            let addr = spooled.event.addr.clone();
+            let should_spawn = {
+                let mut guard = self.state.lock().expect("queue lock poisoned");
+                if !guard.accepting || !guard.in_flight_files.insert(spooled.path.clone()) {
+                    continue;
+                }
+                enqueued = true;
+                guard
+                    .queues
+                    .entry(addr.clone())
+                    .or_default()
+                    .push_back(spooled);
+                guard.active.insert(addr.clone())
+            };
+            if should_spawn {
+                let core = Arc::clone(self);
+                thread::spawn(move || core.run_address_worker(addr));
+            }
+        }
+        enqueued
+    }
+
+    fn fire_due_timers(&self) -> bool {
+        let due = match self.timers.pop_due(now_ms()) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("kernel: timer scan failed: {err}");
+                return false;
+            }
+        };
+        let fired = !due.is_empty();
+        for entry in due {
+            let event = Event {
+                id: next_id("wake"),
+                addr: entry.addr,
+                kind: EventKind::Signal,
+                sender: "timer".into(),
+                text: format!("Wake-up: {}", entry.prompt),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            };
+            if let Err(err) = self.inbox.push(&event) {
+                eprintln!("kernel: failed spooling due timer {}: {err}", entry.id);
+            }
+        }
+        fired
+    }
+
+    fn has_active_turns(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .expect("queue lock poisoned")
+            .active
+            .is_empty()
+    }
+
+    fn run_address_worker(self: Arc<Self>, addr: Address) {
+        loop {
+            let next = {
+                let mut guard = self.state.lock().expect("queue lock poisoned");
+                let item = if guard.accepting {
+                    guard.queues.get_mut(&addr).and_then(VecDeque::pop_front)
+                } else {
+                    None
+                };
+                if item.is_none() {
+                    if guard.queues.get(&addr).is_some_and(VecDeque::is_empty) {
+                        guard.queues.remove(&addr);
+                    }
+                    guard.active.remove(&addr);
+                    if guard.active.is_empty() {
+                        self.drained.notify_all();
+                    }
+                    return;
+                }
+                item
+            };
+            if let Some(spooled) = next {
+                self.process_one(&spooled);
+                self.inbox.complete(&spooled.path);
+                self.state
+                    .lock()
+                    .expect("queue lock poisoned")
+                    .in_flight_files
+                    .remove(&spooled.path);
+            }
+        }
+    }
+
+    fn process_one(&self, spooled: &SpooledEvent) {
+        let event = &spooled.event;
+        let existing = match self.threads.load(&event.addr) {
+            Ok(rec) => rec,
+            Err(err) => {
+                eprintln!("kernel: failed loading thread {}: {err}", event.addr);
+                None
+            }
+        };
+        let session_id = existing.as_ref().and_then(|r| r.session_id.as_deref());
+        if let Err(err) = self.event_log.append(NewMemoryEntry {
+            addr: &event.addr,
+            direction: LogDirection::In,
+            kind: event.kind,
+            sender: &event.sender,
+            session_id,
+            model: None,
+            text: &event.text,
+            ts_ms: event.ts_ms,
+        }) {
+            eprintln!("kernel: failed appending inbound memory log: {err}");
+        }
+        let (system, prompt) = self.build_turn_prompts(event, session_id.is_none());
+        let env = vec![
+            (
+                "AGENT_ROOT".into(),
+                self.layout.root().display().to_string(),
+            ),
+            ("AGENT_ADDR".into(), event.addr.to_string()),
+            ("AGENT_BIN".into(), self.current_exe.clone()),
+            ("PATH".into(), self.path_with_shim.clone()),
+        ];
+        let stream_id = next_id("str");
+        let stream_emitted = AtomicBool::new(false);
+        let stream_state = Mutex::new((Instant::now(), Option::<Instant>::None));
+        let stream_cb = |cumulative: &str| {
+            let visible = strip_think_blocks(cumulative);
+            let trimmed = visible.trim();
+            if trimmed.len() < STREAM_MIN_CHARS || is_silence_reply(trimmed) {
+                return;
+            }
+            let now = Instant::now();
+            let should_emit = {
+                let mut guard = stream_state.lock().expect("stream state lock poisoned");
+                match guard.1 {
+                    None if now.duration_since(guard.0) >= STREAM_INITIAL_DELAY => {
+                        guard.1 = Some(now);
+                        true
+                    }
+                    Some(prev) if now.duration_since(prev) >= STREAM_UPDATE_INTERVAL => {
+                        guard.1 = Some(now);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if should_emit {
+                stream_emitted.store(true, Ordering::Relaxed);
+                let _ = self.outbox.push(&Outbound {
+                    id: next_id("out"),
+                    addr: event.addr.clone(),
+                    text: trimmed.to_string(),
+                    ts_ms: now_ms(),
+                    reply_to_bot: event.from_bot,
+                    stream_id: Some(stream_id.clone()),
+                    partial: true,
+                });
+            }
+        };
+        let can_stream = !event.addr.is_system() && !event.ambient;
+        let req = TurnRequest {
+            system: system.as_deref(),
+            prompt: &prompt,
+            session_id,
+            workdir: self.layout.root(),
+            env: &env,
+            on_delta: can_stream.then_some(&stream_cb as crate::engine::StreamCallback<'_>),
+        };
+
+        let mut outcome = self.engine.run_turn(&req);
+        if let Ok(ref turn) = outcome {
+            if strip_think_blocks(&turn.response).trim().is_empty() {
+                outcome = self.engine.run_turn(&req);
+            }
+        }
+
+        let used_stream_id = stream_emitted.load(Ordering::Relaxed).then_some(stream_id);
+        match outcome {
+            Ok(turn) => {
+                let record = ThreadRecord {
+                    addr: event.addr.clone(),
+                    session_id: turn
+                        .session_id
+                        .or_else(|| existing.and_then(|r| r.session_id)),
+                    last_model: turn.served_model,
+                    updated_ms: now_ms(),
+                };
+                if let Err(err) = self.threads.save(&record) {
+                    eprintln!("kernel: failed saving thread {}: {err}", event.addr);
+                }
+                if let Err(err) = self.event_log.append(NewMemoryEntry {
+                    addr: &event.addr,
+                    direction: LogDirection::Out,
+                    kind: event.kind,
+                    sender: "agent",
+                    session_id: record.session_id.as_deref(),
+                    model: record.last_model.as_deref(),
+                    text: &turn.response,
+                    ts_ms: record.updated_ms,
+                }) {
+                    eprintln!("kernel: failed appending outbound memory log: {err}");
+                }
+                self.deliver_reply(event, &turn.response, used_stream_id);
+            }
+            Err(err) => {
+                eprintln!("kernel: turn failed on {}: {err}", event.addr);
+                if (event.kind == EventKind::Message && !event.ambient) || used_stream_id.is_some()
+                {
+                    self.deliver_reply(event, &format!("(turn failed: {err})"), used_stream_id);
+                }
+            }
+        }
+    }
+
+    fn build_turn_prompts(&self, event: &Event, is_first_turn: bool) -> (Option<String>, String) {
+        let mut sys_sections = Vec::new();
+        if is_first_turn {
+            if let Ok(identity) = fs::read_to_string(self.layout.identity_path()) {
+                let trimmed = identity.trim();
+                if !trimmed.is_empty() {
+                    sys_sections.push(trimmed.to_string());
+                }
+            }
+            let system = fs::read_to_string(self.layout.system_path())
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+            sys_sections.push(system.trim().to_string());
+            if let Ok(hot_cache) = fs::read_to_string(self.layout.memory_cache_path()) {
+                let trimmed = hot_cache.trim();
+                if !trimmed.is_empty() {
+                    let body: String = trimmed.chars().take(MAX_HOT_MEMORY_CHARS).collect();
+                    let suffix = if trimmed.chars().count() > MAX_HOT_MEMORY_CHARS {
+                        "\n…(truncated; keep memory.md concise and query state/memory/events.jsonl for detail)"
+                    } else {
+                        ""
+                    };
+                    sys_sections.push(format!("[L0 Hot Memory Cache (memory.md)]\n{body}{suffix}"));
+                }
+            }
+        }
+        let kind_label = match event.kind {
+            EventKind::Message => "message",
+            EventKind::Signal => "signal",
+        };
+        let mut header = format!(
+            "[{kind_label} from {} on {} at {}]",
+            event.sender,
+            event.addr,
+            iso_utc(event.ts_ms)
+        );
+        if event.ambient {
+            if event.addressed_to_other {
+                header.push_str(
+                    "\n[Ambient channel: addressed to someone else. Reply SILENCE unless you truly must add something.]",
+                );
+            } else {
+                header.push_str(
+                    "\n[Ambient channel: reply SILENCE unless addressed or genuinely worth adding to.]",
+                );
+            }
+        }
+        let system = (!sys_sections.is_empty()).then(|| sys_sections.join("\n\n"));
+        (system, format!("{header}\n{}", event.text))
+    }
+
+    fn deliver_reply(&self, event: &Event, raw_reply: &str, stream_id: Option<String>) {
+        let visible = strip_think_blocks(raw_reply);
+        let trimmed = visible.trim();
+        if is_silence_reply(trimmed) {
+            return;
+        }
+        if event.addr.is_system() {
+            let path = self.threads.last_reply_path(&event.addr);
+            if let Err(err) = write_private_atomic(&path, format!("{trimmed}\n").as_bytes()) {
+                eprintln!(
+                    "kernel: failed writing system reply {}: {err}",
+                    path.display()
+                );
+            }
+            return;
+        }
+        let out = Outbound {
+            id: next_id("out"),
+            addr: event.addr.clone(),
+            text: trimmed.to_string(),
+            ts_ms: now_ms(),
+            reply_to_bot: event.from_bot,
+            stream_id,
+            partial: false,
+        };
+        if let Err(err) = self.outbox.push(&out) {
+            eprintln!(
+                "kernel: failed writing outbox reply for {}: {err}",
+                event.addr
+            );
+        }
+    }
+
+    fn wait_for_drain(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().expect("queue lock poisoned");
+        guard.accepting = false;
+        while !guard.active.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                eprintln!(
+                    "kernel: drain timed out with {} active address(es)",
+                    guard.active.len()
+                );
+                break;
+            }
+            let (next, _) = self
+                .drained
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .expect("drained condvar poisoned");
+            guard = next;
+        }
+    }
+}
+
+/// Run the file-spool kernel until `stop` is set or `run/reload` appears.
+///
+/// # Errors
+///
+/// Returns an error if directories or `run/ready` cannot be created.
+pub fn run_kernel(
+    layout: Layout,
+    engine: Arc<dyn Engine>,
+    stop: Arc<AtomicBool>,
+) -> Result<KernelExit> {
+    layout.ensure_dirs()?;
+    let _ = fs::remove_file(layout.reload_path());
+    let started_ms = now_ms();
+    let current_exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent"));
+    let current_exe = current_exe_path.display().to_string();
+    let run_bin = layout.run_bin_dir();
+    create_private_dirs(&run_bin)?;
+    if current_exe_path.is_absolute() {
+        let _ = replace_symlink_atomic(&run_bin.join("agent"), &current_exe_path);
+    }
+    let path_with_shim = match std::env::var("PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{}:{existing}", run_bin.display()),
+        _ => run_bin.display().to_string(),
+    };
+
+    let core = Arc::new(KernelCore {
+        inbox: InboxSpool::new(layout.inbox_dir()),
+        outbox: OutboxSpool::new(layout.outbox_root()),
+        threads: ThreadStore::new(layout.threads_dir()),
+        timers: TimerStore::new(layout.timers_dir()),
+        event_log: EventLog::open(layout.event_log_path()),
+        layout: layout.clone(),
+        engine,
+        state: Mutex::new(QueueState {
+            queues: HashMap::new(),
+            active: HashSet::new(),
+            in_flight_files: HashSet::new(),
+            accepting: true,
+        }),
+        drained: Condvar::new(),
+        current_exe,
+        path_with_shim,
+    });
+
+    write_json_atomic(
+        &layout.ready_path(),
+        &json!({ "pid": std::process::id(), "started_ms": started_ms }),
+    )?;
+
+    let mut exit = KernelExit::Shutdown;
+    let mut last_timer_check = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut last_activity = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        if layout.reload_path().exists() {
+            let _ = fs::remove_file(layout.reload_path());
+            exit = KernelExit::Reload;
+            break;
+        }
+        let mut did_work = false;
+        if last_timer_check.elapsed() >= Duration::from_millis(250) {
+            if core.fire_due_timers() {
+                did_work = true;
+            }
+            last_timer_check = Instant::now();
+        }
+        if core.enqueue_new_inbox_files() {
+            did_work = true;
+        }
+        if did_work || core.has_active_turns() {
+            last_activity = Instant::now();
+        }
+        let sleep_for = if last_activity.elapsed() < ACTIVE_POLL_WINDOW {
+            POLL_ACTIVE
+        } else {
+            POLL_IDLE
+        };
+        thread::sleep(sleep_for);
+    }
+
+    let _ = fs::remove_file(layout.ready_path());
+    core.wait_for_drain(DRAIN_TIMEOUT);
+    Ok(exit)
+}
+
+/// Strip `<think>...</think>` reasoning blocks (case-insensitive) from model output.
+fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = find_ascii_ci(rest, "<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = find_ascii_ci(after, "</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let n = needle_lower.len();
+    if n == 0 || haystack.len() < n {
+        return None;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    for i in 0..=hb.len() - n {
+        if hb[i..i + n]
+            .iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Return true if visible reply text represents intentional silence (`SILENCE` / `NO_UPDATE` / empty),
+/// tolerating common LLM wrappers like backticks, quotes, markdown asterisks, or a trailing period.
+fn is_silence_reply(visible_trimmed: &str) -> bool {
+    if visible_trimmed.is_empty() {
+        return true;
+    }
+    let cleaned = visible_trimmed.trim_matches(|c: char| {
+        matches!(c, '`' | '*' | '_' | '"' | '\'' | '.' | ' ' | '\n' | '\r')
+    });
+    cleaned.is_empty() || cleaned == "SILENCE" || cleaned == "NO_UPDATE"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_think_and_silence_detection_handle_llm_wrappers() {
+        assert_eq!(
+            strip_think_blocks("<think>hidden</think>\nHello"),
+            "\nHello"
+        );
+        assert_eq!(strip_think_blocks("<THINK>x</THINK>SILENCE"), "SILENCE");
+        for silent in [
+            "",
+            "   ",
+            "SILENCE",
+            "`SILENCE`",
+            "**SILENCE**",
+            "SILENCE.",
+            "NO_UPDATE",
+            "<think>addressed to Alex</think>\n`SILENCE`",
+        ] {
+            let visible = strip_think_blocks(silent);
+            assert!(
+                is_silence_reply(visible.trim()),
+                "expected silence for {silent:?}"
+            );
+        }
+        assert!(!is_silence_reply("SILENCE is golden"));
+        assert!(!is_silence_reply("Done."));
+    }
+}

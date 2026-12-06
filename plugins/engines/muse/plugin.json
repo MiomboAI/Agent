@@ -1,0 +1,9 @@
+{
+  "name": "muse",
+  "kind": "engine",
+  "runtime": "python3",
+  "binary": "muse",
+  "default_model": "muse-wonder-full-1.0",
+  "default_effort": "low",
+  "description": "Muse CLI (--yolo, JSONL session resume)"
+}

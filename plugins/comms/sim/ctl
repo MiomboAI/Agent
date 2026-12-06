@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Direct CLI for the Slack-equivalent simulator plugin (`plugins/comms/sim/ctl`).
+
+Supports all standard comms commands (`send`, `read`, `who`) identically to Slack,
+plus observability & test-injection commands via `agent ctl comms sim ...`:
+  - send <addr> <text...>
+  - read <addr> [--limit N]
+  - who
+  - inject --channel C --user U --text T [--type message|app_mention] [--thread-ts TS]
+           [--ts TS] [--bot-id B] [--subtype S] [--channel-type im|channel]
+  - transcript [--channel C] [--limit N]
+  - audit [--limit N]
+  - leases
+  - seed-roster --json '[...]'
+  - reset
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "slack"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from agent_plugin import agent_root, load_env
+from sim_lib import SimWorkspace
+from slack_lib import parse_bot_allowlist
+
+
+def _opt_value(args: list[str], idx: int, flag: str) -> str:
+    if idx + 1 >= len(args):
+        raise ValueError(f"missing value for {flag}")
+    return args[idx + 1]
+
+
+def main() -> int:
+    root = agent_root()
+    load_env(root)
+
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(
+            "Usage: sim ctl <send|read|who|inject|transcript|audit|leases|seed-roster|reset> [args]"
+        )
+        return 0
+
+    ws = SimWorkspace(root)
+    bridge_channel = os.environ.get("BRIDGE_CHANNEL_ID", "").strip() or None
+    bot_allowlist = parse_bot_allowlist(os.environ.get("SLACK_BOT_ALLOWLIST"))
+    cmd, rest = args[0], args[1:]
+
+    try:
+        if cmd == "send":
+            if len(rest) < 2:
+                raise ValueError("usage: send <sim:addr> <text...>")
+            res = ws.deliver_rendered(
+                addr=rest[0],
+                raw_text=" ".join(rest[1:]),
+                bridge_channel_id=bridge_channel,
+                bot_allowlist=bot_allowlist,
+                reply_to_bot=False,
+                source="ctl_send",
+            )
+            print(json.dumps(res, indent=2))
+        elif cmd == "read":
+            if not rest:
+                raise ValueError("usage: read <sim:addr> [--limit N]")
+            addr = rest[0]
+            limit = 20
+            i = 1
+            while i < len(rest):
+                if rest[i] == "--limit":
+                    limit = int(_opt_value(rest, i, "--limit"))
+                    i += 2
+                elif rest[i] == "--cursor":
+                    i += 2
+                else:
+                    raise ValueError(f"unknown read option: {rest[i]}")
+            print(json.dumps(ws.read_history(addr, bridge_channel, limit), indent=2, ensure_ascii=False))
+        elif cmd == "who":
+            print(json.dumps({"people": ws.list_people()}, indent=2, ensure_ascii=False))
+        elif cmd == "inject":
+            event: dict[str, Any] = {"type": "message"}
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok in ("--channel", "--user", "--text", "--type", "--thread-ts", "--ts", "--bot-id", "--subtype", "--channel-type"):
+                    key = tok[2:].replace("-", "_")
+                    event[key] = _opt_value(rest, i, tok)
+                    i += 2
+                else:
+                    raise ValueError(f"unknown inject option: {tok}")
+            if not event.get("channel") or not event.get("user"):
+                raise ValueError("inject requires --channel and --user")
+            event.setdefault("text", "")
+            path = ws.enqueue_wire_event(event)
+            print(json.dumps({"injected": True, "path": str(path), "event": event}, indent=2))
+        elif cmd == "transcript":
+            channel = None
+            limit = 100
+            i = 0
+            while i < len(rest):
+                if rest[i] == "--channel":
+                    channel = _opt_value(rest, i, "--channel")
+                    i += 2
+                elif rest[i] == "--limit":
+                    limit = int(_opt_value(rest, i, "--limit"))
+                    i += 2
+                else:
+                    raise ValueError(f"unknown transcript option: {rest[i]}")
+            print(json.dumps(ws.read_transcript(channel, limit), indent=2, ensure_ascii=False))
+        elif cmd == "audit":
+            limit = 200
+            i = 0
+            while i < len(rest):
+                if rest[i] == "--limit":
+                    limit = int(_opt_value(rest, i, "--limit"))
+                    i += 2
+                else:
+                    raise ValueError(f"unknown audit option: {rest[i]}")
+            print(json.dumps({"events": ws.read_audit(limit)}, indent=2, ensure_ascii=False))
+        elif cmd == "leases":
+            print(json.dumps(ws.read_leases(), indent=2, ensure_ascii=False))
+        elif cmd == "seed-roster":
+            if len(rest) < 2 or rest[0] != "--json":
+                raise ValueError("usage: seed-roster --json '<json-array>'")
+            people = json.loads(rest[1])
+            if not isinstance(people, list):
+                raise ValueError("roster must be a JSON array")
+            ws.seed_roster(people)
+            print(json.dumps({"seeded": len(people)}, indent=2))
+        elif cmd == "reset":
+            shutil.rmtree(ws.sim_dir, ignore_errors=True)
+            SimWorkspace(root)
+            print(json.dumps({"reset": True}, indent=2))
+        else:
+            raise ValueError(f"unknown sim ctl command: {cmd}")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"sim ctl: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

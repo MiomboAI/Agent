@@ -1,0 +1,9 @@
+{
+  "name": "pi",
+  "kind": "engine",
+  "runtime": "python3",
+  "binary": "pi",
+  "default_model": "zai/glm-5.3-flash",
+  "default_effort": "low",
+  "description": "Pi coding agent CLI (--approve, native tools enabled, JSONL session resume)"
+}

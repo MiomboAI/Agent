@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from agent_plugin import emit_turn, engine_config, first_json_object, read_prompt, run_cli
+
+EFFORT_MAP = {"max": "xhigh", "xhigh": "xhigh", "high": "high", "medium": "medium", "low": "low"}
+
+cfg = engine_config(__file__)
+prompt = read_prompt()
+model = cfg["model"]
+effort = EFFORT_MAP.get(cfg["effort"], cfg["effort"])
+session_id = cfg["session_id"]
+
+argv = [cfg["binary"], "--always-approve"]
+if session_id:
+    argv.extend(["--resume", session_id])
+argv.extend(["-p", prompt, "-m", model, "--output-format", "json"])
+if effort:
+    argv.extend(["--reasoning-effort", effort])
+argv.extend(cfg["extra_args"])
+
+parsed = first_json_object(run_cli(argv), "grok")
+text = parsed.get("text")
+if not isinstance(text, str) or not text:
+    sys.stderr.write("no text in grok output\n")
+    sys.exit(1)
+
+usage = parsed.get("modelUsage")
+served = next(iter(usage.keys()), None) if isinstance(usage, dict) else None
+emit_turn(response=text, session_id=parsed.get("sessionId") or session_id, served_model=served or model)

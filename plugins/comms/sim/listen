@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Long-running Slack-equivalent simulator Comms plugin (`agent plugin sim`).
+
+Exact local twin of `plugins/comms/slack/listen`:
+- Polls `state/sim/wire_in/*.json` (injected Slack-shaped events)
+- Routes via `slack_lib.route_slack_event(..., prefix="sim")` + 512-entry dedup
+- Writes accepted events atomically to `state/inbox/` and logs drops to `state/sim/audit.jsonl`
+- Polls `state/outbox/sim/` and renders via `slack_lib.plan_post` + one-hop bot guard
+  into inspectable `state/sim/channels/*.jsonl`, `state/sim/attachments/`, and `audit.jsonl`
+- Optionally runs `slack_lib.Lease` against `state/sim/leases.json`
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "slack"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from agent_plugin import agent_root, load_env, poll_outbox, push_inbox
+from sim_lib import SimLeaseApi, SimWorkspace, explain_drop
+from slack_lib import Lease, parse_bot_allowlist, route_slack_event
+
+DEDUP_CAP = 512
+
+
+def main() -> None:
+    root = agent_root()
+    load_env(root)
+
+    ws = SimWorkspace(root)
+    bridge_channel = os.environ.get("BRIDGE_CHANNEL_ID", "").strip() or None
+    bot_allowlist = parse_bot_allowlist(os.environ.get("SLACK_BOT_ALLOWLIST"))
+    agent_name = (
+        os.environ.get("AGENT_NAME", "").strip()
+        or os.environ.get("AGENT_SESSION_PREFIX", "").strip()
+        or "agent"
+    )
+    lease = Lease.from_env(SimLeaseApi(ws), agent_name)  # type: ignore[arg-type]
+    lease_interval = float(os.environ.get("SIM_LEASE_INTERVAL_SECS", "300"))
+
+    stop = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+
+    ws.record_audit(
+        "sim_started",
+        bot_user_id=ws.bot_user_id,
+        bridge_channel=bridge_channel,
+        bot_allowlist=sorted(bot_allowlist),
+        liveness_channel=lease.channel if lease else None,
+    )
+    print(f"sim plugin ready as {ws.bot_user_id} (root={root})", file=sys.stderr, flush=True)
+
+    dedup_order: collections.deque[tuple[str, str]] = collections.deque()
+    dedup_set: set[tuple[str, str]] = set()
+    last_activity = [time.monotonic()]
+
+    def outbox_loop() -> None:
+        while not stop.is_set():
+            did_work = False
+            for path, msg in poll_outbox(root, "sim"):
+                did_work = True
+                try:
+                    ws.deliver_rendered(
+                        addr=str(msg["addr"]),
+                        raw_text=str(msg.get("text") or ""),
+                        bridge_channel_id=bridge_channel,
+                        bot_allowlist=bot_allowlist,
+                        reply_to_bot=bool(msg.get("reply_to_bot")),
+                        source="outbox",
+                        stream_id=msg.get("stream_id"),
+                        partial=bool(msg.get("partial")),
+                    )
+                    path.unlink(missing_ok=True)
+                except Exception as exc:
+                    print(f"sim: failed delivering {path.name}: {exc}", file=sys.stderr, flush=True)
+                    ws.record_audit("outbound_error", file=path.name, error=str(exc))
+                    path.unlink(missing_ok=True)
+            if did_work:
+                last_activity[0] = time.monotonic()
+            stop.wait(0.003 if (time.monotonic() - last_activity[0]) < 3.0 else 0.025)
+
+    outbox_thread = threading.Thread(target=outbox_loop, daemon=True)
+    outbox_thread.start()
+
+    lease_thread = None
+    if lease is not None:
+        def lease_loop() -> None:
+            next_renew = 0.0
+            while not stop.is_set():
+                now = time.monotonic()
+                if now >= next_renew:
+                    try:
+                        lease.renew(int(time.time()))
+                        next_renew = now + lease_interval
+                    except Exception as exc:
+                        print(f"sim lease renewal failed: {exc}", file=sys.stderr, flush=True)
+                        next_renew = now + 5.0
+                stop.wait(0.05)
+
+        lease_thread = threading.Thread(target=lease_loop, daemon=True)
+        lease_thread.start()
+
+    while not stop.is_set():
+        files = sorted(
+            p
+            for p in ws.wire_in_dir.iterdir()
+            if p.suffix == ".json" and not p.name.startswith(".") and p.is_file()
+        )
+        for path in files:
+            try:
+                event = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                ws.record_audit("inbound_corrupt", file=path.name, error=str(exc))
+                path.unlink(missing_ok=True)
+                continue
+            path.unlink(missing_ok=True)
+
+            ws.record_inbound_message(event)
+            routed = route_slack_event(
+                event,
+                ws.bot_user_id,
+                bridge_channel,
+                bot_allowlist,
+                prefix="sim",
+            )
+            if routed is None:
+                reason = explain_drop(event, ws.bot_user_id, bridge_channel, bot_allowlist)
+                ws.record_audit(
+                    "inbound_dropped",
+                    reason=reason,
+                    channel=event.get("channel"),
+                    user=event.get("user"),
+                    ts=event.get("ts"),
+                    text=str(event.get("text") or "")[:200],
+                )
+                continue
+
+            norm, ch, ts = routed
+            key = (ch, ts)
+            if key in dedup_set:
+                ws.record_audit("inbound_deduped", channel=ch, ts=ts, addr=norm["addr"])
+                continue
+            dedup_set.add(key)
+            dedup_order.append(key)
+            if len(dedup_order) > DEDUP_CAP:
+                dedup_set.discard(dedup_order.popleft())
+
+            push_inbox(root, norm)
+            last_activity[0] = time.monotonic()
+            ws.record_audit(
+                "inbound_routed",
+                channel=ch,
+                ts=ts,
+                addr=norm["addr"],
+                sender=norm["sender"],
+                from_bot=norm["from_bot"],
+                ambient=norm["ambient"],
+                addressed_to_other=norm["addressed_to_other"],
+                text=norm["text"][:200],
+            )
+        stop.wait(0.003 if (time.monotonic() - last_activity[0]) < 3.0 else 0.025)
+
+    outbox_thread.join(timeout=2.0)
+    if lease_thread is not None:
+        lease_thread.join(timeout=2.0)
+
+
+if __name__ == "__main__":
+    main()

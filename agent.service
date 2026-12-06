@@ -1,25 +1,17 @@
 [Unit]
-Description=Agent — chat-fronted tmux supervisor agent (Slack, Rust)
+Description=Agent v2 — Layer 0 watchdog and microkernel
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
 WorkingDirectory=AGENT_DIR
-ExecStart=AGENT_DIR/rust-supervisor-prototype --daemon
-# The binary reads configuration from the process environment only —
-# it loads no dotenv file itself — so the deployment's .env must be
-# injected here. Without it the daemon defaults to the mock engine
-# and then refuses mock in daemon mode.
-EnvironmentFile=AGENT_DIR/.env
+Environment=AGENT_ROOT=AGENT_DIR
+EnvironmentFile=-AGENT_DIR/.env
+ExecStart=AGENT_DIR/bin/agent boot
 Restart=always
 RestartSec=5
-Environment=HOME=/root
-# Supervised tmux sessions must outlive the service (they are the
-# agent's in-flight work, resumed via state/supervision.json after a
-# restart), so systemd must not kill the unit's whole control group
-# on stop: only the main process is terminated.
+# Keep child tmux sessions alive across service restarts.
 KillMode=process
 
 [Install]
