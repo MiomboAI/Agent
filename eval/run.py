@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Isolated end-to-end evaluation harness for Agent (`eval/run.py`).
+
+Runs deterministic standard, coding, memory, capability, worker, streaming, and discretion
+tasks in clean isolated temporary `AGENT_ROOT` workspaces through the real `agent kernel`
++ `agent plugin sim` stack. Reports per-task pass/fail, latency, TTFT, LLM tool steps,
+kernel peak RSS (full process tree), and optional diff against a saved baseline JSON.
+
+Examples:
+  python3 eval/run.py --engine mock --tasks fast_ping,ambient_silence
+  python3 eval/run.py --engine openai --model gpt-oss-120b --api-url https://api.cerebras.ai/v1 --out /tmp/base.json
+  python3 eval/run.py --engine openai --model gpt-oss-120b --compare /tmp/base.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tasks import ALL_TASKS, EvalTask
+
+
+def read_rss_tree_kb(pid: int) -> int:
+    """Sum VmRSS (KB) for `pid` and all descendants via `/proc` (Linux)."""
+    if not Path("/proc").is_dir():
+        return 0
+    children: dict[int, list[tuple[int, int]]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            st = Path(f"/proc/{entry}/status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        ppid = rss = None
+        for line in st.splitlines():
+            if line.startswith("PPid:"):
+                ppid = int(line.split()[1])
+            elif line.startswith("VmRSS:"):
+                rss = int(line.split()[1])
+        if ppid is not None:
+            children.setdefault(ppid, []).append((int(entry), rss or 0))
+    total = 0
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("VmRSS:"):
+                total += int(line.split()[1])
+                break
+    except OSError:
+        return 0
+    stack = [pid]
+    seen = {pid}
+    while stack:
+        cur = stack.pop()
+        for cpid, crss in children.get(cur, ()):
+            if cpid not in seen:
+                seen.add(cpid)
+                total += crss
+                stack.append(cpid)
+    return total
+
+
+def count_session_tool_steps(root: Path) -> int | None:
+    """Count total assistant tool-call turns persisted in `state/sessions/*.json` (direct-API engine)."""
+    sdir = root / "state" / "sessions"
+    if not sdir.is_dir():
+        return None
+    files = list(sdir.glob("*.json"))
+    if not files:
+        return None
+    steps = 0
+    for f in files:
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for msg in data.get("messages", []):
+            if msg.get("role") != "assistant":
+                continue
+            if msg.get("tool_calls"):
+                steps += 1
+            elif isinstance(msg.get("content"), list) and any(
+                isinstance(b, dict) and b.get("type") == "tool_use" for b in msg["content"]
+            ):
+                steps += 1
+    return steps
+
+
+class IsolatedTaskHarness:
+    """Controls one isolated `agent kernel` + `agent plugin sim` pair for a single eval task."""
+
+    def __init__(
+        self,
+        root: Path,
+        kernel_pid: int,
+        timeout_secs: float,
+        binary: Path,
+        env: dict[str, str],
+    ) -> None:
+        self.root = root
+        self.kernel_pid = kernel_pid
+        self.timeout_secs = timeout_secs
+        self.binary = binary
+        self.env = env
+        self.peak_rss_kb = read_rss_tree_kb(kernel_pid)
+        self._seq = 0
+
+    def sample_rss(self) -> None:
+        self.peak_rss_kb = max(self.peak_rss_kb, read_rss_tree_kb(self.kernel_pid))
+
+    def channel_outs(self, channel: str) -> list[dict[str, Any]]:
+        ch = self.root / "state" / "sim" / "channels" / f"{channel}.jsonl"
+        if not ch.is_file():
+            return []
+        rows = []
+        for raw in ch.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("direction") == "out":
+                rows.append(obj)
+        return rows
+
+    def inject_raw(self, ev: dict[str, Any]) -> None:
+        wire_in = self.root / "state" / "sim" / "wire_in"
+        wire_in.mkdir(parents=True, exist_ok=True)
+        self._seq += 1
+        p = wire_in / f"{int(time.time()*1000):013d}-{self._seq:04d}.json"
+        p.write_text(json.dumps(ev), encoding="utf-8")
+
+    def send_dm(self, channel: str, text: str) -> dict[str, Any]:
+        prev_count = len(self.channel_outs(channel))
+        t0 = time.perf_counter()
+        self.inject_raw({
+            "type": "message",
+            "channel": channel,
+            "channel_type": "im",
+            "user": "UOWNER01",
+            "text": text,
+            "ts": f"{time.time():.6f}",
+        })
+        first_partial_ms: float | None = None
+        while time.perf_counter() - t0 < self.timeout_secs:
+            self.sample_rss()
+            outs = self.channel_outs(channel)
+            if len(outs) > prev_count:
+                last = outs[-1]
+                if last.get("partial") and first_partial_ms is None:
+                    first_partial_ms = (time.perf_counter() - t0) * 1000.0
+                if not last.get("partial", False):
+                    return {
+                        "raw_text": str(last.get("raw_text") or last.get("text") or ""),
+                        "plan_kind": last.get("plan_kind"),
+                        "stream_updates": int(last.get("stream_updates") or 0),
+                        "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                        "first_partial_ms": round(first_partial_ms, 1) if first_partial_ms is not None else None,
+                    }
+            time.sleep(0.005)
+        raise TimeoutError(f"timeout ({self.timeout_secs}s) waiting for reply on {channel}")
+
+
+def run_one_task(task: EvalTask, binary: Path, base_env: dict[str, str], use_mock: bool) -> dict[str, Any]:
+    root = Path(tempfile.mkdtemp(prefix=f"agent_eval_{task.id}_"))
+    kernel = None
+    sim = None
+    try:
+        ctx = task.setup(root)
+        env = dict(base_env)
+        env["AGENT_ROOT"] = str(root)
+        env["AGENT_PLUGINS_DIR"] = str(REPO_ROOT / "plugins")
+        env["AGENT_BIN"] = str(binary)
+        for k, v in task.extra_env:
+            env[k] = v
+
+        k_cmd = [str(binary), "kernel", "--mock"] if use_mock else [str(binary), "kernel"]
+        kernel = subprocess.Popen(k_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        sim = subprocess.Popen([str(binary), "plugin", "sim"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+        ready = root / "run" / "ready"
+        t_boot = time.monotonic()
+        while not ready.exists() and time.monotonic() - t_boot < 10.0:
+            time.sleep(0.005)
+        if not ready.exists():
+            raise RuntimeError("kernel failed to write run/ready")
+        time.sleep(0.55)  # allow TLS prewarm & sim startup
+
+        idle_rss_kb = read_rss_tree_kb(kernel.pid)
+        harness = IsolatedTaskHarness(root, kernel.pid, task.timeout_secs, binary, env)
+        t0 = time.perf_counter()
+        error = None
+        outcome: dict[str, Any] = {"passed": False, "checks": {}}
+        try:
+            outcome = task.run(root, ctx, harness)
+        except Exception as exc:
+            error = str(exc)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        harness.sample_rss()
+
+        # Stop kernel cleanly so async SessionSaver flushes before inspecting tool steps.
+        sim.terminate()
+        kernel.terminate()
+        for p in (kernel, sim):
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        sim = kernel = None
+
+        return {
+            "id": task.id,
+            "category": task.category,
+            "passed": bool(outcome.get("passed")) and error is None,
+            "elapsed_ms": round(elapsed_ms, 1),
+            "first_partial_ms": outcome.get("first_partial_ms"),
+            "tool_steps": count_session_tool_steps(root),
+            "idle_rss_mb": round(idle_rss_kb / 1024.0, 2),
+            "peak_rss_mb": round(harness.peak_rss_kb / 1024.0, 2),
+            "checks": outcome.get("checks", {}),
+            "metrics": outcome.get("metrics", {}),
+            "error": error,
+        }
+    finally:
+        for p in (sim, kernel):
+            if p is not None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def print_summary(report: dict[str, Any], baseline: dict[str, Any] | None = None) -> None:
+    base_by_id = {t["id"]: t for t in (baseline or {}).get("tasks", [])}
+    print(f"\n=== AGENT ISOLATED EVAL ({report['engine']} / {report['model'] or 'default'}) ===")
+    header = f"{'Task':22s} {'Status':6s} {'Time(ms)':>10s} {'TTFT(ms)':>10s} {'Steps':>6s} {'PeakMB':>8s}"
+    if baseline:
+        header += f" {'Delta(ms)':>11s}"
+    print(header)
+    print("-" * len(header))
+    for t in report["tasks"]:
+        st = "PASS" if t["passed"] else "FAIL"
+        ttft = f"{t['first_partial_ms']:.1f}" if t["first_partial_ms"] is not None else "-"
+        steps = str(t["tool_steps"]) if t["tool_steps"] is not None else "-"
+        line = f"{t['id']:22s} {st:6s} {t['elapsed_ms']:10.1f} {ttft:>10s} {steps:>6s} {t['peak_rss_mb']:8.2f}"
+        if baseline and t["id"] in base_by_id:
+            diff = t["elapsed_ms"] - base_by_id[t["id"]]["elapsed_ms"]
+            line += f" {diff:+10.1f}"
+        print(line)
+        if not t["passed"]:
+            print(f"    checks={t['checks']} error={t['error']}")
+    s = report["summary"]
+    print("-" * len(header))
+    print(
+        f"SCORE: {s['passed']}/{s['total']} ({s['pass_rate_pct']:.1f}%) | "
+        f"TOTAL: {s['total_ms']:.1f}ms | MAX PEAK RSS: {s['max_peak_rss_mb']:.2f}MB"
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run isolated end-to-end Agent evaluations.")
+    ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "agent"))
+    ap.add_argument("--engine", default="openai", help="Engine name (openai, anthropic, pi, codex, agy, mock, ...)")
+    ap.add_argument("--model", default="", help="Optional AGENT_MODEL override")
+    ap.add_argument("--effort", default="", help="Optional AGENT_EFFORT override")
+    ap.add_argument("--api-url", default="", help="Optional AGENT_API_URL override")
+    ap.add_argument("--api-key-env", default="", help="Env var holding API key (e.g. CEREBRAS_API_KEY)")
+    ap.add_argument("--tasks", default="", help="Comma-separated task IDs (default: all)")
+    ap.add_argument("--out", default="", help="Write JSON report to this path")
+    ap.add_argument("--compare", default="", help="Compare against a baseline JSON report")
+    ap.add_argument("--list", action="store_true", help="List available eval tasks and exit")
+    args = ap.parse_args()
+
+    if args.list:
+        for t in ALL_TASKS:
+            print(f"{t.id:22s} [{t.category:12s}] {t.description}")
+        return 0
+
+    binary = Path(args.binary)
+    if not binary.is_file():
+        binary = REPO_ROOT / "target" / "debug" / "agent"
+    if not binary.is_file():
+        print(f"eval: agent binary not found at {args.binary}; run `cargo build --release`", file=sys.stderr)
+        return 2
+
+    selected = list(ALL_TASKS)
+    if args.tasks:
+        wanted = [s.strip() for s in args.tasks.split(",") if s.strip()]
+        by_id = {t.id: t for t in ALL_TASKS}
+        unknown = [w for w in wanted if w not in by_id]
+        if unknown:
+            print(f"eval: unknown task(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+        selected = [by_id[w] for w in wanted]
+
+    env = os.environ.copy()
+    use_mock = args.engine == "mock"
+    if not use_mock:
+        env["AGENT_ENGINE"] = args.engine
+    if args.model:
+        env["AGENT_MODEL"] = args.model
+    if args.effort:
+        env["AGENT_EFFORT"] = args.effort
+    if args.api_url:
+        env["AGENT_API_URL"] = args.api_url
+    if args.api_key_env:
+        val = os.environ.get(args.api_key_env, "").strip()
+        if not val:
+            print(f"eval: env var {args.api_key_env} is empty", file=sys.stderr)
+            return 2
+        env["AGENT_API_KEY"] = val
+
+    task_results = []
+    for task in selected:
+        res = run_one_task(task, binary, env, use_mock=use_mock)
+        task_results.append(res)
+        st = "PASS" if res["passed"] else "FAIL"
+        print(f"[{st}] {res['id']:22s} {res['elapsed_ms']:7.1f}ms  peak={res['peak_rss_mb']:.2f}MB  steps={res['tool_steps']}", flush=True)
+
+    passed = sum(1 for t in task_results if t["passed"])
+    total = len(task_results)
+    report = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git_head": subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True).strip(),
+        "engine": args.engine,
+        "model": args.model or env.get("AGENT_MODEL", ""),
+        "tasks": task_results,
+        "summary": {
+            "passed": passed,
+            "total": total,
+            "pass_rate_pct": round((passed / total * 100.0) if total else 0.0, 1),
+            "total_ms": round(sum(t["elapsed_ms"] for t in task_results), 1),
+            "max_peak_rss_mb": round(max((t["peak_rss_mb"] for t in task_results), default=0.0), 2),
+        },
+    }
+
+    baseline = None
+    if args.compare and Path(args.compare).is_file():
+        baseline = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+    print_summary(report, baseline)
+
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"\nSaved eval report -> {out_p}")
+
+    return 0 if passed == total else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

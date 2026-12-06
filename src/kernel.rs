@@ -46,7 +46,8 @@ You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, 
   - `mcps` / `verify [server]` / `mcp-tools <server>` / `mcp-call <server> <tool> '<json>'` / `doctor` — inspect, health-check, and invoke stdio MCP servers directly
 - Control (`agent ctl`):
   - `send <addr> <text>` / `read <addr>` / `who <plugin>` / `status`
-  - `wake <secs> <prompt> [--addr A]` / `timers` / `cancel-timer <id>`
+  - `wake <secs> <prompt> [--addr A] [--every S]` / `timers` / `cancel-timer <id>`
+  - `heartbeat status|check|pause|resume` (proactive `HEARTBEAT.md` + worker watchdog)
   - `promote <bin> [--addr A] [--note N]` (safe self-reload with automatic Layer 0 rollback)
 - Your final reply posts directly to `AGENT_ADDR`.";
 
@@ -252,7 +253,8 @@ impl KernelCore {
                 });
             }
         };
-        let can_stream = !event.addr.is_system() && !event.ambient;
+        let can_stream =
+            !event.addr.is_system() && !event.ambient && event.kind == EventKind::Message;
         let req = TurnRequest {
             system: system.as_deref(),
             prompt: &prompt,
@@ -354,6 +356,10 @@ impl KernelCore {
                     "\n[Ambient channel: reply SILENCE unless addressed or genuinely worth adding to.]",
                 );
             }
+        } else if event.kind == EventKind::Signal {
+            header.push_str(
+                "\n[Signal: take any needed action; reply NO_UPDATE if nothing requires notifying the user.]",
+            );
         }
         let system = (!sys_sections.is_empty()).then(|| sys_sections.join("\n\n"));
         (system, format!("{header}\n{}", event.text))

@@ -1,0 +1,9 @@
+{
+  "name": "heartbeat",
+  "kind": "tool",
+  "description": "Zero-LLM-cost diff-gated worker watchdog (2h->4h->8h->silence escalation) and periodic HEARTBEAT.md checklist with quiet hours.",
+  "entrypoints": {
+    "ctl": "ctl",
+    "listen": "listen"
+  }
+}

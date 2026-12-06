@@ -1142,5 +1142,94 @@ class TestCapabilitiesPlugin(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+class TestHeartbeatPlugin(unittest.TestCase):
+    def test_heartbeat_watchdog_escalation_quiet_hours_and_checklist(self) -> None:
+        import datetime as dt
+        import importlib.machinery
+        import importlib.util
+
+        hb_path = REPO / "plugins" / "heartbeat" / "ctl"
+        loader = importlib.machinery.SourceFileLoader("hb_mod", str(hb_path))
+        spec = importlib.util.spec_from_loader("hb_mod", loader)
+        assert spec is not None
+        hb = importlib.util.module_from_spec(spec)
+        loader.exec_module(hb)
+
+        # Checklist filtering: comments/headings/checked items earn 0 LLM tokens.
+        self.assertFalse(hb.has_actionable_checklist("# Heartbeat\n<!-- note -->\n- [x] Done\n"))
+        self.assertTrue(hb.has_actionable_checklist("# Heartbeat\n- [ ] Check deploy health\n"))
+
+        # Quiet hours (including midnight wraparound).
+        self.assertTrue(hb.in_quiet_hours("23:00-07:00", dt.datetime(2026, 12, 6, 23, 30)))
+        self.assertTrue(hb.in_quiet_hours("23:00-07:00", dt.datetime(2026, 12, 6, 3, 15)))
+        self.assertFalse(hb.in_quiet_hours("23:00-07:00", dt.datetime(2026, 12, 6, 12, 0)))
+
+        # Exponential backoff schedule: 2h -> 4h -> 8h -> None (silence).
+        H = 3600 * 1000
+        self.assertEqual(hb.idle_escalation_delay_ms(0, 7200), 2 * H)
+        self.assertEqual(hb.idle_escalation_delay_ms(1, 7200), 4 * H)
+        self.assertEqual(hb.idle_escalation_delay_ms(2, 7200), 8 * H)
+        self.assertIsNone(hb.idle_escalation_delay_ms(3, 7200))
+
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-hb-"))
+        try:
+            # Seed a live running worker whose output.log stays unchanged.
+            wdir = root / "state" / "workers" / "longjob"
+            wdir.mkdir(parents=True)
+            (wdir / "output.log").write_text("started\n", encoding="utf-8")
+            (wdir / "meta.json").write_text(
+                json.dumps({
+                    "name": "longjob",
+                    "engine": "codex",
+                    "pid": os.getpid(),
+                    "status": "running",
+                    "notify_addr": "sim:dm:D1",
+                }),
+                encoding="utf-8",
+            )
+            (root / "HEARTBEAT.md").write_text("# Heartbeat\n- [ ] Check alerts\n", encoding="utf-8")
+
+            old_env = {k: os.environ.get(k) for k in ("AGENT_HEARTBEAT_ADDR", "AGENT_HEARTBEAT_SECS", "AGENT_IDLE_ESCALATION_SECS", "AGENT_QUIET_HOURS")}
+            try:
+                os.environ["AGENT_HEARTBEAT_ADDR"] = "sim:dm:D1"
+                os.environ["AGENT_HEARTBEAT_SECS"] = "600"
+                os.environ["AGENT_IDLE_ESCALATION_SECS"] = "100"
+                os.environ["AGENT_QUIET_HOURS"] = ""
+
+                # Tick 1 at t=1000s: stamps worker clock (0 worker signals), fires checklist once.
+                r1 = hb.evaluate_once(root, now=1_000_000)
+                self.assertEqual([e["reason"] for e in r1["emitted"]], ["heartbeat_checklist"])
+                # Tick 2 at t=1050s: 50s < 100s -> 0 signals!
+                r2 = hb.evaluate_once(root, now=1_050_000)
+                self.assertEqual(r2["emitted"], [])
+                # Tick 3 at t=1105s: 105s >= 100s -> escalation #1!
+                r3 = hb.evaluate_once(root, now=1_105_000)
+                self.assertEqual([e["reason"] for e in r3["emitted"]], ["worker_idle_escalation"])
+                self.assertEqual(r3["emitted"][0]["escalation"], 1)
+                # Tick 4 at t=1250s: 145s < 200s (2x backoff) -> 0 signals!
+                r4 = hb.evaluate_once(root, now=1_250_000)
+                self.assertEqual(r4["emitted"], [])
+                # Tick 5 at t=1310s: 205s >= 200s -> escalation #2!
+                r5 = hb.evaluate_once(root, now=1_310_000)
+                self.assertEqual(r5["emitted"][0]["escalation"], 2)
+
+                # Pause suppresses checklist wakes cleanly.
+                env = {**os.environ, "AGENT_ROOT": str(root), "AGENT_PLUGINS_DIR": str(REPO / "plugins")}
+                p_out = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "heartbeat", "pause"], env=env, text=True
+                ))
+                self.assertTrue(p_out["paused"])
+                r6 = hb.evaluate_once(root, now=2_500_000, force_checklist=True)
+                self.assertEqual(r6["checklist_status"], "skipped_paused")
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
