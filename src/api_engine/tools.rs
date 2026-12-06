@@ -1,12 +1,22 @@
-//! Parallel `bash` tool execution and zero-fork in-process `agent ctl` fast-path.
+//! Parallel native tools (`read`, `edit`, `write`, `bash`) and zero-fork in-process `agent ctl` fast-path.
+//!
+//! File tools (`read`, `edit`, `write`) execute purely in-process (~0.05 ms, 0 forks) and
+//! preserve executable permissions on atomic edits. Shell commands (`bash`) run inside their
+//! own POSIX process group (`CommandExt::process_group(0)`) so timeouts immediately reap
+//! grandchildren instead of hanging on open pipes.
 
 use crate::api_engine::wire::ToolCall;
 use crate::ctl::{dispatch_ctl, CtlDispatch};
 use crate::engine::TurnRequest;
 use crate::store::{create_private_dirs, next_id, write_private_atomic, Layout};
 use serde_json::Value;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,26 +25,176 @@ const DEFAULT_CMD_TIMEOUT_SECS: u64 = 60;
 const MAX_CMD_TIMEOUT_SECS: u64 = 300;
 const INLINE_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 const PIPE_CAPTURE_CAP_BYTES: usize = 512 * 1024;
+const DEFAULT_READ_LIMIT_LINES: usize = 250;
 
-/// Execute one model tool call (`bash`), accelerating pure `agent ctl` calls in-process
-/// or via direct plugin exec without spawning an intermediate `sh` shell.
+static WORKSPACE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Execute one model tool call (`read`, `edit`, `write`, or `bash`).
 pub(super) fn execute_one_tool(call: &ToolCall, req: &TurnRequest<'_>, layout: &Layout) -> String {
-    if call.name != "bash" {
+    if let Some(ref parse_err) = call.parse_error {
         return format!(
-            "error: unknown tool {:?}; only `bash` is available",
+            "error: malformed JSON arguments for `{}` tool ({parse_err}); retry with valid JSON",
             call.name
         );
     }
-    if let Some(ref parse_err) = call.parse_error {
+    match call.name.as_str() {
+        "read" => execute_read(&call.input, req.workdir),
+        "edit" => execute_edit(&call.input, req.workdir),
+        "write" => execute_write(&call.input, req.workdir),
+        "bash" => execute_bash(&call.input, req, layout),
+        other => format!(
+            "error: unknown tool {other:?}; available tools are `read`, `edit`, `write`, `bash`"
+        ),
+    }
+}
+
+fn resolve_path(workdir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workdir.join(p)
+    }
+}
+
+fn execute_read(input: &Value, workdir: &Path) -> String {
+    let Some(raw_path) = input.get("path").and_then(Value::as_str) else {
+        return "error: `read` requires string `path`".into();
+    };
+    let path = resolve_path(workdir, raw_path);
+    let content = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => return format!("error reading {}: {err}", path.display()),
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let offset = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_READ_LIMIT_LINES as u64)
+        .clamp(1, 2000) as usize;
+    let start_idx = offset.saturating_sub(1).min(total);
+    let end_idx = (start_idx + limit).min(total);
+
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
+        let entry = format!("{:>4}: {line}\n", start_idx + idx + 1);
+        if out.len() + entry.len() > INLINE_OUTPUT_CAP_BYTES && shown > 0 {
+            break;
+        }
+        out.push_str(&entry);
+        shown += 1;
+    }
+    let last_line = start_idx + shown;
+    if last_line < total {
+        out.push_str(&format!(
+            "…(showing lines {offset}..{last_line} of {total}; pass offset={} to continue)\n",
+            last_line + 1
+        ));
+    }
+    out
+}
+
+fn execute_edit(input: &Value, workdir: &Path) -> String {
+    let Some(raw_path) = input.get("path").and_then(Value::as_str) else {
+        return "error: `edit` requires string `path`".into();
+    };
+    let Some(old_text) = input.get("old_text").and_then(Value::as_str) else {
+        return "error: `edit` requires string `old_text`".into();
+    };
+    let Some(new_text) = input.get("new_text").and_then(Value::as_str) else {
+        return "error: `edit` requires string `new_text`".into();
+    };
+    if old_text.is_empty() {
+        return "error: `old_text` must be non-empty (use `write` to create/replace a full file)"
+            .into();
+    }
+    let path = resolve_path(workdir, raw_path);
+    let content = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) => return format!("error reading {}: {err}", path.display()),
+    };
+    let matches = content.matches(old_text).count();
+    if matches == 0 {
         return format!(
-            "error: malformed JSON arguments for `bash` tool ({parse_err}); retry with valid JSON {{\"command\": \"...\"}}"
+            "error: `old_text` not found in {} (re-read file and match exact whitespace)",
+            path.display()
         );
     }
-    let Some(command) = call.input.get("command").and_then(Value::as_str) else {
+    if matches > 1 {
+        return format!(
+            "error: `old_text` matched {matches} times in {}; include more surrounding context to make it unique",
+            path.display()
+        );
+    }
+    let updated = content.replacen(old_text, new_text, 1);
+    match write_workspace_atomic(&path, updated.as_bytes()) {
+        Ok(()) => format!("edited {} ({} bytes)", raw_path, updated.len()),
+        Err(err) => format!("error writing {}: {err}", path.display()),
+    }
+}
+
+fn execute_write(input: &Value, workdir: &Path) -> String {
+    let Some(raw_path) = input.get("path").and_then(Value::as_str) else {
+        return "error: `write` requires string `path`".into();
+    };
+    let Some(content) = input.get("content").and_then(Value::as_str) else {
+        return "error: `write` requires string `content`".into();
+    };
+    let path = resolve_path(workdir, raw_path);
+    match write_workspace_atomic(&path, content.as_bytes()) {
+        Ok(()) => format!("wrote {} ({} bytes)", raw_path, content.len()),
+        Err(err) => format!("error writing {}: {err}", path.display()),
+    }
+}
+
+/// Atomic workspace file write preserving existing permissions (e.g. executable scripts) or `0644`.
+fn write_workspace_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let existing_mode = fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let mode = existing_mode.unwrap_or(0o644);
+    let tmp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        WORKSPACE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    if let Err(err) = file
+        .write_all(bytes)
+        .and_then(|()| fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)))
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&tmp, path)
+        })
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn execute_bash(input: &Value, req: &TurnRequest<'_>, layout: &Layout) -> String {
+    let Some(command) = input.get("command").and_then(Value::as_str) else {
         return "error: bash tool requires string `command`".to_string();
     };
-    let timeout_secs = call
-        .input
+    let timeout_secs = input
         .get("timeout_secs")
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
@@ -170,7 +330,8 @@ fn run_direct_program(
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -205,6 +366,13 @@ fn run_direct_program(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
+                    let pgid = child.id();
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &format!("-{pgid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                     let _ = child.kill();
                     break child.wait().ok();
                 }

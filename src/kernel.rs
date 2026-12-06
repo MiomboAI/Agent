@@ -34,7 +34,7 @@ const STREAM_MIN_CHARS: usize = 40;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`; `agent` is on `PATH`).
-- Native shell: handle quick edits/commands directly; run long or parallel work as detached workers via `agent ctl workers`:
+- Tools: handle quick reads/edits/commands directly (prefer `read`/`edit`/`write` when available, `bash` for commands); run long or parallel work as detached workers via `agent ctl workers`:
   - `agent ctl workers spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--heartbeat SECS] [--idle-alert SECS]` — runs any installed CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached for minutes to days, streams live progress, alerts when blocked/idle, and wakes your inbox on completion (no polling)
   - `agent ctl workers list [--running|--blocked|--done] | peek | read | send <name> <text> | answer <name> <qid> <text> | kill | run`
 - Memory (Bitter-Lesson 3-tier):

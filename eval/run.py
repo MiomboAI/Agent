@@ -173,7 +173,13 @@ class IsolatedTaskHarness:
         raise TimeoutError(f"timeout ({self.timeout_secs}s) waiting for reply on {channel}")
 
 
-def run_one_task(task: EvalTask, binary: Path, base_env: dict[str, str], use_mock: bool) -> dict[str, Any]:
+def run_one_task(
+    task: EvalTask,
+    binary: Path,
+    base_env: dict[str, str],
+    use_mock: bool,
+    timeout_scale: float = 1.0,
+) -> dict[str, Any]:
     root = Path(tempfile.mkdtemp(prefix=f"agent_eval_{task.id}_"))
     kernel = None
     sim = None
@@ -199,7 +205,9 @@ def run_one_task(task: EvalTask, binary: Path, base_env: dict[str, str], use_moc
         time.sleep(0.55)  # allow TLS prewarm & sim startup
 
         idle_rss_kb = read_rss_tree_kb(kernel.pid)
-        harness = IsolatedTaskHarness(root, kernel.pid, task.timeout_secs, binary, env)
+        harness = IsolatedTaskHarness(
+            root, kernel.pid, task.timeout_secs * max(0.1, timeout_scale), binary, env
+        )
         t0 = time.perf_counter()
         error = None
         outcome: dict[str, Any] = {"passed": False, "checks": {}}
@@ -280,6 +288,7 @@ def main() -> int:
     ap.add_argument("--api-url", default="", help="Optional AGENT_API_URL override")
     ap.add_argument("--api-key-env", default="", help="Env var holding API key (e.g. CEREBRAS_API_KEY)")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs (default: all)")
+    ap.add_argument("--timeout-scale", type=float, default=1.0, help="Multiplier for per-task timeouts (e.g. 2.5 for slow thinking models)")
     ap.add_argument("--out", default="", help="Write JSON report to this path")
     ap.add_argument("--compare", default="", help="Compare against a baseline JSON report")
     ap.add_argument("--list", action="store_true", help="List available eval tasks and exit")
@@ -326,7 +335,7 @@ def main() -> int:
 
     task_results = []
     for task in selected:
-        res = run_one_task(task, binary, env, use_mock=use_mock)
+        res = run_one_task(task, binary, env, use_mock=use_mock, timeout_scale=args.timeout_scale)
         task_results.append(res)
         st = "PASS" if res["passed"] else "FAIL"
         print(f"[{st}] {res['id']:22s} {res['elapsed_ms']:7.1f}ms  peak={res['peak_rss_mb']:.2f}MB  steps={res['tool_steps']}", flush=True)

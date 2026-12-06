@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from agent_plugin import agent_root, atomic_write_json, ensure_private_dir, load_env, now_ms, push_inbox
+from agent_plugin import agent_root, atomic_write_json, ensure_private_dir, load_env, now_ms, push_signal
 
 DEFAULT_TICK_SECS = 30
 DEFAULT_CHECKLIST_SECS = 1800
@@ -205,23 +205,19 @@ def evaluate_once(
             prev["status"] = status
             if status == "blocked" and not prev.get("blocked_notified") and target_addr:
                 prev["blocked_notified"] = True
-                sig = {
-                    "id": f"hb-blk-{name}-{ts}",
-                    "addr": target_addr,
-                    "kind": "signal",
-                    "sender": "heartbeat",
-                    "text": (
-                        f"Heartbeat watchdog: worker `{name}` is blocked awaiting input.\n"
-                        f"Inspect with `agent ctl workers peek {name}` and unblock with `agent ctl workers send`."
-                    ),
-                    "ts_ms": ts,
-                    "from_bot": False,
-                    "ambient": False,
-                    "addressed_to_other": False,
-                }
                 emitted.append({"reason": "worker_blocked", "worker": name, "addr": target_addr})
                 if not dry_run:
-                    push_inbox(root, sig)
+                    push_signal(
+                        root,
+                        target_addr,
+                        f"hb-blk-{name}-{ts}",
+                        "heartbeat",
+                        (
+                            f"Heartbeat watchdog: worker `{name}` is blocked awaiting input.\n"
+                            f"Inspect with `agent ctl workers peek {name}` and unblock with `agent ctl workers send`."
+                        ),
+                        ts_ms=ts,
+                    )
                 continue
 
             if status == "running" and target_addr:
@@ -232,21 +228,6 @@ def evaluate_once(
                     idle_s = max(1, (ts - since) // 1000)
                     prev["escalations"] = escalations + 1
                     prev["unchanged_since_ms"] = ts
-                    sig = {
-                        "id": f"hb-idle-{name}-{ts}",
-                        "addr": target_addr,
-                        "kind": "signal",
-                        "sender": "heartbeat",
-                        "text": (
-                            f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) has produced no output "
-                            f"for {idle_s}s (escalation {escalations + 1}/{IDLE_MAX_ESCALATIONS}).\n"
-                            f"Check `agent ctl workers peek {name}`; reply NO_UPDATE if healthy."
-                        ),
-                        "ts_ms": ts,
-                        "from_bot": False,
-                        "ambient": False,
-                        "addressed_to_other": False,
-                    }
                     emitted.append({
                         "reason": "worker_idle_escalation",
                         "worker": name,
@@ -254,7 +235,18 @@ def evaluate_once(
                         "addr": target_addr,
                     })
                     if not dry_run:
-                        push_inbox(root, sig)
+                        push_signal(
+                            root,
+                            target_addr,
+                            f"hb-idle-{name}-{ts}",
+                            "heartbeat",
+                            (
+                                f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) has produced no output "
+                                f"for {idle_s}s (escalation {escalations + 1}/{IDLE_MAX_ESCALATIONS}).\n"
+                                f"Check `agent ctl workers peek {name}`; reply NO_UPDATE if healthy."
+                            ),
+                            ts_ms=ts,
+                        )
 
     for stale in [k for k in tracked if k not in seen_names]:
         tracked.pop(stale, None)
@@ -281,24 +273,20 @@ def evaluate_once(
             if due:
                 checklist_status = "triggered"
                 state["last_checklist_ms"] = ts
-                sig = {
-                    "id": f"hb-chk-{ts}",
-                    "addr": default_addr,
-                    "kind": "signal",
-                    "sender": "heartbeat",
-                    "text": (
-                        "Periodic HEARTBEAT.md check-in. Review these items and take action or update "
-                        "the user only if something needs attention; otherwise reply NO_UPDATE.\n\n"
-                        f"{body[:6000]}"
-                    ),
-                    "ts_ms": ts,
-                    "from_bot": False,
-                    "ambient": False,
-                    "addressed_to_other": False,
-                }
                 emitted.append({"reason": "heartbeat_checklist", "addr": default_addr})
                 if not dry_run:
-                    push_inbox(root, sig)
+                    push_signal(
+                        root,
+                        default_addr,
+                        f"hb-chk-{ts}",
+                        "heartbeat",
+                        (
+                            "Periodic HEARTBEAT.md check-in. Review these items and take action or update "
+                            "the user only if something needs attention; otherwise reply NO_UPDATE.\n\n"
+                            f"{body[:6000]}"
+                        ),
+                        ts_ms=ts,
+                    )
             else:
                 checklist_status = "not_due"
 

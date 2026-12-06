@@ -10,6 +10,7 @@ use crate::store::{find_plugin, Layout, PluginKind};
 use serde_json::Value;
 use std::fmt;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -306,6 +307,7 @@ fn run_subprocess(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|err| Error::msg(format!("spawning {}: {err}", program.display())))?;
 
@@ -330,6 +332,7 @@ fn run_subprocess(
     );
 
     let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
     let status = loop {
         match child
             .try_wait()
@@ -338,6 +341,13 @@ fn run_subprocess(
             Some(status) => break status,
             None => {
                 if Instant::now() >= deadline {
+                    let pgid = child.id();
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &format!("-{pgid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                     let _ = child.kill();
                     let _ = child.wait();
                     let tail = tail_chars(read_buf(&err_buf).trim(), 500);
@@ -347,7 +357,8 @@ fn run_subprocess(
                         format!("engine timed out: {}: {tail}", program.display())
                     }));
                 }
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(15);
             }
         }
     };

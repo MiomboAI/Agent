@@ -101,6 +101,31 @@ def push_inbox(root: Path, event: dict[str, Any]) -> Path:
     return path
 
 
+def push_signal(
+    root: Path,
+    addr: str,
+    sig_id: str,
+    sender: str,
+    text: str,
+    ts_ms: int | None = None,
+) -> Path:
+    """Push a standard non-ambient `kind: "signal"` wake-up into `state/inbox/`."""
+    return push_inbox(
+        root,
+        {
+            "id": sig_id,
+            "addr": addr,
+            "kind": "signal",
+            "sender": sender,
+            "text": text,
+            "ts_ms": ts_ms if ts_ms is not None else now_ms(),
+            "from_bot": False,
+            "ambient": False,
+            "addressed_to_other": False,
+        },
+    )
+
+
 def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Yield `(path, outbound_dict)` chronologically from `state/outbox/<plugin_name>/`."""
     outbox = root / "state" / "outbox" / plugin_name

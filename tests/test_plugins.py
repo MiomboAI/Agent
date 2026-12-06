@@ -1230,6 +1230,39 @@ class TestHeartbeatPlugin(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_eval_harness_list_and_mock_smoke(self) -> None:
+        listed = subprocess.check_output(
+            [sys.executable, str(REPO / "eval" / "run.py"), "--list"],
+            text=True,
+        )
+        for tid in ("fast_ping", "coding_bugfix", "coding_cli_spec", "proactive_heartbeat"):
+            self.assertIn(tid, listed)
+        out_json = Path(tempfile.mkdtemp(prefix="agent-eval-smoke-")) / "report.json"
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "eval" / "run.py"),
+                    "--binary",
+                    str(AGENT_BIN),
+                    "--engine",
+                    "mock",
+                    "--tasks",
+                    "fast_ping",
+                    "--out",
+                    str(out_json),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["passed"], 1)
+            self.assertEqual(report["summary"]["total"], 1)
+        finally:
+            shutil.rmtree(out_json.parent, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

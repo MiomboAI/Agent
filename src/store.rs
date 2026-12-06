@@ -436,12 +436,13 @@ impl PluginInfo {
     }
 }
 
-/// Discover all plugins of `kind` across [`Layout::plugin_search_dirs`] (first match wins).
-#[must_use]
-pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
+fn scan_plugin_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    require_manifest: bool,
+    exclude: &[&str],
+) -> Vec<PluginInfo> {
     let mut found: BTreeMap<String, PluginInfo> = BTreeMap::new();
-    for base in layout.plugin_search_dirs() {
-        let dir = base.join(kind.dir_name());
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -457,11 +458,17 @@ pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
             else {
                 continue;
             };
-            if name.starts_with('.') || found.contains_key(&name) {
+            if name.starts_with('.')
+                || exclude.contains(&name.as_str())
+                || found.contains_key(&name)
+            {
                 continue;
             }
-            let manifest = fs::read_to_string(path.join("plugin.json"))
-                .ok()
+            let raw = fs::read_to_string(path.join("plugin.json")).ok();
+            if require_manifest && raw.is_none() {
+                continue;
+            }
+            let manifest = raw
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null);
             found.insert(
@@ -475,6 +482,16 @@ pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
         }
     }
     found.into_values().collect()
+}
+
+/// Discover all plugins of `kind` across [`Layout::plugin_search_dirs`] (first match wins).
+#[must_use]
+pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
+    let dirs = layout
+        .plugin_search_dirs()
+        .into_iter()
+        .map(|base| base.join(kind.dir_name()));
+    scan_plugin_dirs(dirs, false, &[])
 }
 
 /// Resolve one named plugin of `kind`.
@@ -1107,45 +1124,11 @@ impl TimerStore {
 /// manifest so helper folders are not misreported as plugins.
 #[must_use]
 pub fn discover_tool_plugins(layout: &Layout) -> Vec<PluginInfo> {
-    let mut found: BTreeMap<String, PluginInfo> = BTreeMap::new();
-    for base in layout.plugin_search_dirs() {
-        let Ok(entries) = fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if name.starts_with('.')
-                || matches!(name.as_str(), "engines" | "comms" | "lib")
-                || found.contains_key(&name)
-            {
-                continue;
-            }
-            let manifest_path = path.join("plugin.json");
-            let Ok(raw) = fs::read_to_string(&manifest_path) else {
-                continue;
-            };
-            let manifest = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            found.insert(
-                name.clone(),
-                PluginInfo {
-                    name,
-                    dir: path,
-                    manifest,
-                },
-            );
-        }
-    }
-    found.into_values().collect()
+    scan_plugin_dirs(
+        layout.plugin_search_dirs(),
+        true,
+        &["engines", "comms", "lib"],
+    )
 }
 
 /// Locate an optional standalone plugin entrypoint under `<plugins_dir>/<subdir>/<entrypoint>`
