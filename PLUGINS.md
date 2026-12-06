@@ -71,9 +71,9 @@ Any executable `plugins/<name>/ctl` with a `plugin.json` manifest is automatical
 
 ### Memory Plugin (`plugins/memory/ctl`)
 
-Invoked by `agent ctl memory <subcommand>`:
-- `search <fts5-query> [--addr A] [--limit N]` — BM25-ranked FTS5 snippets with `seq` pointers (per-token quoting fallback for punctuated queries; WAL concurrency-safe)
-- `read [--from <seq> --to <seq> | <seq> [to]] [--addr A]` — verbatim turn window
+Invoked by `agent ctl memory <subcommand>` (fast read-only check skips SQLite write locks when already in sync):
+- `search <query> [--addr A] [--sender S] [--since ISO] [--until ISO] [--limit N] [--context K]` — Porter-stemmed BM25 FTS5 search with automatic self-echo-safe 4-stage recall cascade (`fts5` → punctuated quoted AND → stop-word-filtered BM25 `OR` → substring) and inline surrounding turn `--context K`
+- `read [--from S --to E | <seq> [to] | --around S [--window W] | --tail N] [--addr A]` — verbatim turn window
 - `sessions [--limit N] [--since ISO]` — conversation summary table
 - `sql "<SELECT ...>"` — read-only SQLite query over `events` and `events_fts`
 - `describe` / `rebuild` — schema summary and streaming O(1)-RAM index rebuild from immutable `state/memory/events.jsonl`
@@ -93,20 +93,24 @@ Invoked by `agent ctl memory <subcommand>`:
 
 ### Skills & MCP Capabilities Plugin (`plugins/capabilities/ctl`)
 
-Keeps front-end prompts lean (zero 15k-token skill dumps, zero idle MCP RAM) while making every installed skill and MCP server visible, verifiable, and callable across all 7 CLIs:
-
-- `skills [query]` / `skill <name>` — discover and read `SKILL.md` guides (`$AGENT_ROOT/skills/` first, then standard host skill directories)
-- `mcps` — list configured MCP servers across `$AGENT_ROOT/mcp.json` and host CLI configs (secrets strictly redacted to `env_keys` only)
-- `verify [server] [--timeout SECS]` — live stdio MCP JSON-RPC 2.0 `initialize` + `tools/list` health check
-- `mcp-tools <server>` / `mcp-call <server> <tool> '<json-args>'` — inspect tool schemas and invoke stdio MCP tools directly on demand
+Minimal, file-native configuration aligned with intelligent self-configuring agents (zero 15k-token prompt dumps, 0 MB idle MCP RAM, zero daemon restarts):
+- **Skills** are plain folders at `$AGENT_ROOT/skills/<name>/SKILL.md` (auto-inheriting host skills as fallback) — author or edit directly with `read`/`edit`/`write`.
+- **MCPs** live in `$AGENT_ROOT/mcp.json` (or `.mcp.json`) using standard `mcpServers` JSON with `${ENV_VAR}` secret expansion so credentials stay strictly in `.env` (`0600`), supporting both `stdio` and Streamable HTTP servers.
+- `skills [query]` / `skill <name>` — discover (`instance_skills_dir` + host dirs) and read `SKILL.md` guides on demand
+- `mcps` — list configured servers (`instance_mcp_config` + `config_path`, secrets strictly redacted to `env_keys`/`header_keys` + `missing_env_vars`)
+- `verify [server] [--timeout SECS]` — live JSON-RPC 2.0 `initialize` + `tools/list` health check (`stdio` and `http`)
+- `mcp-tools <server>` / `mcp-call <server> <tool> '<json-args>'` — inspect schemas and call `stdio` or `http` MCP tools directly on demand
 - `doctor [--probe]` — full Skills + MCP visibility and health report
 
 ### Proactive Heartbeat & Worker Watchdog Plugin (`plugins/heartbeat/`)
 
-Runs either on-demand (`agent ctl heartbeat status|check|pause|resume`) or as a lightweight daemon (`agent plugin heartbeat`) with **zero LLM cost when nothing needs attention**:
+Runs either on-demand (`agent ctl heartbeat status|check|pause|resume`) or as a lightweight daemon (`agent plugin heartbeat`) with **zero LLM API cost when nothing has changed**:
 
 - **Diff-gated worker watchdog:** stats `state/workers/*/output.log` on a cheap local tick (`AGENT_HEARTBEAT_TICK_SECS=30`). Healthy progressing workers earn silence; stalled running workers escalate on exponential backoff (`2h → 4h → 8h → silence`, configurable via `AGENT_IDLE_ESCALATION_SECS`); newly `blocked` workers alert immediately.
-- **Periodic `HEARTBEAT.md` checklist + quiet hours:** fires every `AGENT_HEARTBEAT_SECS` (default `1800`) to `AGENT_HEARTBEAT_ADDR` (or most recent non-system thread), skipped at 0 tokens if `HEARTBEAT.md` is missing/empty/checked-only, paused, or within `AGENT_QUIET_HOURS=HH:MM-HH:MM`. Signal turns suppress outbound replies whenever the agent replies `NO_UPDATE` or `SILENCE`.
+- **Zero-LLM inline probes in `HEARTBEAT.md`:**
+  - `` `when: <cmd>` `` (condition-gated): runs locally at 0 tokens; wakes the LLM only when exit code == 0 and output hash changed from last alert; resets once cleared.
+  - `` `watch: <cmd>` `` (diff-gated): hashes `(exit_code, stdout)` locally at 0 tokens; wakes the LLM only when output actually changes, inlining the diff so the agent needs 0–1 tool calls.
+- **Optional prose items + quiet hours:** fires every `AGENT_HEARTBEAT_SECS` (or only on `HEARTBEAT.md` change when `AGENT_HEARTBEAT_PROSE_ONLY_ON_CHANGE=1`), skipped at 0 tokens when paused, empty, or inside `AGENT_QUIET_HOURS=HH:MM-HH:MM`. Signal turns suppress outbound replies on `NO_UPDATE` / `SILENCE`.
 
 ## 4. Per-Engine Model Configuration
 

@@ -39,15 +39,16 @@ You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, 
   - `agent ctl workers list [--running|--blocked|--done] | peek | read | send <name> <text> | answer <name> <qid> <text> | kill | run`
 - Memory (Bitter-Lesson 3-tier):
   - L2 verbatim log: `$AGENT_ROOT/state/memory/events.jsonl`
-  - L1 FTS5 + SQL index: `agent ctl memory search|read|sessions|sql|describe` (always verify stale facts against L2)
+  - L1 stemmed FTS5 + SQL index: `agent ctl memory search <q> [--since ISO] [--sender S] [--context 2] | read [--tail N | --around SEQ | --from A --to B] | sessions | sql | describe` (always verify past facts against L2)
   - L0 hot cache: `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`)
 - Skills & MCP (`agent ctl capabilities`):
   - `skills [query]` / `skill <name>` — discover and read installed `SKILL.md` guides on demand
   - `mcps` / `verify [server]` / `mcp-tools <server>` / `mcp-call <server> <tool> '<json>'` / `doctor` — inspect, health-check, and invoke stdio MCP servers directly
-- Control (`agent ctl`):
-  - `send <addr> <text>` / `read <addr>` / `who <plugin>` / `status`
+- Control & Self-Introspection (`agent ctl`):
+  - `status` — live self-introspection (your active engine, model, API URL, binary, `source_dir`, rollback state, workspace files, env key names, worker counts; zero secrets)
+  - `send <other-addr> <text>` (for OTHER channels only; your final reply posts directly to `AGENT_ADDR`) / `read <addr>` / `who <plugin>`
   - `wake <secs> <prompt> [--addr A] [--every S]` / `timers` / `cancel-timer <id>`
-  - `heartbeat status|check|pause|resume` (proactive `HEARTBEAT.md` + worker watchdog)
+  - `heartbeat status|check|pause|resume` (zero-LLM diff/condition probes in `HEARTBEAT.md` + worker watchdog)
   - `promote <bin> [--addr A] [--note N]` (safe self-reload with automatic Layer 0 rollback)
 - Your final reply posts directly to `AGENT_ADDR`.";
 
@@ -464,9 +465,24 @@ pub fn run_kernel(
         path_with_shim,
     });
 
+    let source_dir = std::env::var("AGENT_SOURCE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            compiled.is_dir().then(|| compiled.display().to_string())
+        });
+
     write_json_atomic(
         &layout.ready_path(),
-        &json!({ "pid": std::process::id(), "started_ms": started_ms }),
+        &json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "started_ms": started_ms,
+            "binary": core.current_exe,
+            "source_dir": source_dir,
+            "runtime": core.engine.info(),
+        }),
     )?;
 
     let mut exit = KernelExit::Shutdown;

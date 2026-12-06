@@ -754,6 +754,23 @@ impl Engine for ApiEngine {
             served_model: served_model.or_else(|| Some(self.cfg.model.clone())),
         })
     }
+
+    fn info(&self) -> Value {
+        json!({
+            "kind": "api",
+            "engine": match self.cfg.protocol {
+                ApiProtocol::OpenAi => "openai",
+                ApiProtocol::Anthropic => "anthropic",
+            },
+            "model": self.cfg.model,
+            "effort": self.cfg.effort,
+            "api_url": self.cfg.endpoint_url(),
+            "max_tokens": self.cfg.max_tokens,
+            "max_tool_steps": self.cfg.max_tool_steps,
+            "max_history_msgs": self.cfg.max_history_msgs,
+            "tools": ["read", "edit", "write", "bash"],
+        })
+    }
 }
 
 /// Attach an ephemeral prompt-cache breakpoint to the last block of the latest user message

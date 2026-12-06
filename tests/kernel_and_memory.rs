@@ -222,6 +222,44 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
     let desc = run_mem(&["describe"]);
     assert_eq!(desc["total_events"], 6);
     assert_eq!(desc["hot_cache_exists"], true);
+    assert_eq!(desc["schema_version"], "2");
+
+    // Verify Porter stemming (`preferences` -> `preference`), BM25 OR-fallback, --context, and read --tail!
+    let stem = run_mem(&["search", "preferences", "--context", "1"]);
+    assert!(stem["count"].as_u64().unwrap_or(0) >= 1);
+    assert!(stem["matches"][0]["context"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty()));
+
+    let or_hit = run_mem(&["search", "what nonmatchingword latte did we mention"]);
+    assert!(or_hit["count"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(or_hit["match_mode"], "bm25_or");
+
+    let tail = run_mem(&["read", "--tail", "2"]);
+    assert_eq!(tail["count"].as_u64(), Some(2));
+
+    // Verify rich self-introspection via `agent ctl status` (never leaks .env secret values!).
+    fs::write(
+        layout.root().join(".env"),
+        "AGENT_SECRET_TEST_KEY=super-secret-value-999\n",
+    )
+    .expect("write .env");
+    let status_out = Command::new(agent_bin())
+        .args(["ctl", "status"])
+        .env("AGENT_ROOT", layout.root())
+        .env("AGENT_PLUGINS_DIR", repo_plugins_dir())
+        .output()
+        .expect("run ctl status");
+    assert!(status_out.status.success());
+    let status_raw = String::from_utf8_lossy(&status_out.stdout);
+    assert!(!status_raw.contains("super-secret-value-999"));
+    let status_json: serde_json::Value = serde_json::from_str(&status_raw).expect("status json");
+    assert_eq!(status_json["runtime"]["kind"], "mock");
+    assert!(status_json["self_mod"]["binary"].as_str().is_some());
+    assert!(status_json["self_mod"]["source_dir"].as_str().is_some());
+    assert!(status_json["workspace"]["env_keys"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|k| k == "AGENT_SECRET_TEST_KEY")));
 
     stop.store(true, Ordering::Relaxed);
     assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);

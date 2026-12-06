@@ -44,7 +44,7 @@ pub fn dispatch_ctl(
     match cmd.as_str() {
         "-h" | "--help" | "help" => Ok(CtlDispatch::InProcess(ctl_usage().to_string())),
         "status" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
-            &status_value(layout),
+            &status_value(layout, default_agent_addr),
         )?)),
         "wake" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
             &wake_value(layout, rest, default_agent_addr)?,
@@ -142,7 +142,7 @@ pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
     }
 }
 
-fn status_value(layout: &Layout) -> Value {
+fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
     let ready: Option<Value> = fs::read_to_string(layout.ready_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -153,6 +153,46 @@ fn status_value(layout: &Layout) -> Value {
         .as_ref()
         .and_then(|v| v.get("started_ms").and_then(Value::as_u64));
     let uptime_ms = started_ms.map(|s| now_ms().saturating_sub(s));
+    let version = ready
+        .as_ref()
+        .and_then(|v| v.get("version").and_then(Value::as_str))
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let runtime = ready
+        .as_ref()
+        .and_then(|v| v.get("runtime").cloned())
+        .unwrap_or(Value::Null);
+    let binary = ready
+        .as_ref()
+        .and_then(|v| v.get("binary").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.display().to_string())
+        });
+    let source_dir = ready
+        .as_ref()
+        .and_then(|v| v.get("source_dir").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("AGENT_SOURCE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            compiled.is_dir().then(|| compiled.display().to_string())
+        });
+
+    let thread_store = ThreadStore::new(layout.threads_dir());
+    let current_thread = current_addr
+        .and_then(|raw| Address::try_new(raw).ok())
+        .and_then(|addr| thread_store.load(&addr).ok().flatten());
+    let last_served_model = current_thread
+        .as_ref()
+        .and_then(|t| t.last_model.clone())
+        .or_else(|| latest_thread_model(layout));
+
     let engines: Vec<String> = discover_plugins(layout, PluginKind::Engine)
         .into_iter()
         .map(|p| p.name)
@@ -166,20 +206,123 @@ fn status_value(layout: &Layout) -> Value {
         .map(|p| p.name)
         .collect();
     let memory_events = EventLog::open(layout.event_log_path()).last_seq();
+    let workspace_files: Vec<&str> = [
+        "identity.md",
+        "system.md",
+        "memory.md",
+        "HEARTBEAT.md",
+        "mcp.json",
+        ".mcp.json",
+        ".env",
+    ]
+    .into_iter()
+    .filter(|name| layout.root().join(name).is_file())
+    .collect();
+    let env_keys = read_env_key_names(&layout.env_path());
+    let workers = summarize_workers(layout);
+
     json!({
         "running": pid.is_some(),
+        "version": version,
         "pid": pid,
         "started_ms": started_ms,
         "uptime_ms": uptime_ms,
         "root": layout.root(),
+        "runtime": runtime,
+        "last_served_model": last_served_model,
+        "current_addr": current_addr,
+        "self_mod": {
+            "binary": binary,
+            "current_symlink": fs::read_link(layout.current_bin()).ok().map(|p| p.display().to_string()),
+            "previous_symlink": fs::read_link(layout.previous_bin()).ok().map(|p| p.display().to_string()),
+            "can_rollback": layout.previous_bin().exists(),
+            "source_dir": source_dir,
+            "promote_cmd": "agent ctl promote <new-bin> --addr \"$AGENT_ADDR\" --note \"<summary>\"",
+        },
+        "workspace": {
+            "files": workspace_files,
+            "env_keys": env_keys,
+        },
+        "workers": workers,
         "pending_inbox": InboxSpool::new(layout.inbox_dir()).count(),
-        "threads": ThreadStore::new(layout.threads_dir()).count(),
+        "threads": thread_store.count(),
         "pending_timers": TimerStore::new(layout.timers_dir()).list().map(|t| t.len()).unwrap_or(0),
         "memory_events": memory_events,
         "engine_plugins": engines,
         "comms_plugins": comms,
         "tool_plugins": tools,
     })
+}
+
+fn latest_thread_model(layout: &Layout) -> Option<String> {
+    let entries = fs::read_dir(layout.threads_dir()).ok()?;
+    let mut best: Option<(u64, String)> = None;
+    for entry in entries.flatten() {
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(model) = val.get("last_model").and_then(Value::as_str) else {
+            continue;
+        };
+        let updated = val.get("updated_ms").and_then(Value::as_u64).unwrap_or(0);
+        if best.as_ref().is_none_or(|(ts, _)| updated > *ts) {
+            best = Some((updated, model.to_string()));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+/// Extract ONLY key names from `.env` (never values — zero secret leakage).
+fn read_env_key_names(path: &std::path::Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once('=') {
+            let k = key.trim();
+            if !k.is_empty()
+                && k.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                keys.push(k.to_string());
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn summarize_workers(layout: &Layout) -> Value {
+    let dir = layout.root().join("state").join("workers");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return json!({ "running": 0, "blocked": 0, "total": 0 });
+    };
+    let (mut running, mut blocked, mut total) = (0usize, 0usize, 0usize);
+    for entry in entries.flatten() {
+        let meta = entry.path().join("meta.json");
+        let Ok(raw) = fs::read_to_string(&meta) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        total += 1;
+        match val.get("status").and_then(Value::as_str) {
+            Some("running") => running += 1,
+            Some("blocked") | Some("waiting_answer") => blocked += 1,
+            _ => {}
+        }
+    }
+    json!({ "running": running, "blocked": blocked, "total": total })
 }
 
 fn wake_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {

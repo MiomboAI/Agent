@@ -1138,6 +1138,77 @@ class TestCapabilitiesPlugin(unittest.TestCase):
             self.assertTrue(doc["healthy"])
             self.assertEqual(doc["skill_count"], 1)
             self.assertEqual(doc["mcp_count"], 1)
+
+            # Verify `${ENV_VAR}` expansion + Streamable HTTP MCP verify/call (never leaking secret!).
+            import http.server
+
+            class _McpHttp(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args: object) -> None:
+                    pass
+
+                def do_POST(self) -> None:
+                    auth = self.headers.get("Authorization", "")
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    mid, method = body.get("id"), body.get("method")
+                    if method == "initialize":
+                        res: dict[str, Any] = {"serverInfo": {"name": "http-mcp", "version": "1.0"}}
+                    elif method == "tools/list":
+                        res = {"tools": [{"name": "ping_auth", "inputSchema": {"type": "object", "properties": {"tag": {"type": "string"}}}}]}
+                    elif method == "tools/call":
+                        tag = (body.get("params") or {}).get("arguments", {}).get("tag", "")
+                        res = {"content": [{"type": "text", "text": json.dumps({"tag": tag, "authed": auth == "Bearer HTTP-SECRET-441"})}]}
+                    else:
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    out_bytes = json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out_bytes)))
+                    self.end_headers()
+                    self.wfile.write(out_bytes)
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpHttp)
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                (root / ".env").write_text("HTTP_MCP_TOKEN=HTTP-SECRET-441\n", encoding="utf-8")
+                (root / "mcp.json").write_text(
+                    json.dumps({
+                        "mcpServers": {
+                            "dummy-inv": {
+                                "command": sys.executable,
+                                "args": [str(mcp_srv)],
+                                "env": {"DUMMY_SECRET": "${HTTP_MCP_TOKEN}"},
+                            },
+                            "remote-http": {
+                                "url": f"http://127.0.0.1:{srv.server_address[1]}/mcp",
+                                "headers": {"Authorization": "Bearer ${HTTP_MCP_TOKEN}"},
+                            },
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                mcps_txt = subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "capabilities", "mcps"], env=env, text=True
+                )
+                self.assertNotIn("HTTP-SECRET-441", mcps_txt)
+                http_ver = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "capabilities", "verify", "remote-http"], env=env, text=True
+                ))
+                self.assertTrue(http_ver["all_ok"])
+                self.assertEqual(http_ver["servers"][0]["tools"], ["ping_auth"])
+                http_call = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "capabilities", "mcp-call", "remote-http", "ping_auth", '{"tag":"ok"}'],
+                    env=env, text=True,
+                ))
+                self.assertEqual(
+                    json.loads(http_call["result"]["content"][0]["text"]),
+                    {"tag": "ok", "authed": True},
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
@@ -1221,6 +1292,38 @@ class TestHeartbeatPlugin(unittest.TestCase):
                 self.assertTrue(p_out["paused"])
                 r6 = hb.evaluate_once(root, now=2_500_000, force_checklist=True)
                 self.assertEqual(r6["checklist_status"], "skipped_paused")
+
+                # Resume and test zero-LLM `when:` & `watch:` probes (0 tokens while steady!).
+                subprocess.check_call([str(AGENT_BIN), "ctl", "heartbeat", "resume"], env=env, stdout=subprocess.DEVNULL)
+                (root / "ops").mkdir(exist_ok=True)
+                health_f = root / "ops" / "health.txt"
+                ver_f = root / "ops" / "ver.txt"
+                health_f.write_text("OK\n", encoding="utf-8")
+                ver_f.write_text("v1\n", encoding="utf-8")
+                (root / "HEARTBEAT.md").write_text(
+                    "# Probes\n"
+                    "- [ ] Health alert `when: grep ALERT ops/health.txt`\n"
+                    "- [ ] Version watch `watch: cat ops/ver.txt`\n",
+                    encoding="utf-8",
+                )
+                # Baseline + 3 unchanged ticks -> 0 signals emitted!
+                for t_step in range(4):
+                    rp = hb.evaluate_once(root, now=3_000_000 + t_step * 30_000)
+                    self.assertEqual(rp["emitted"], [], f"expected 0 LLM signals on steady tick {t_step}")
+                # Mutate watch target -> exactly 1 signal!
+                ver_f.write_text("v2\n", encoding="utf-8")
+                rp_chg = hb.evaluate_once(root, now=3_200_000)
+                self.assertEqual([e["reason"] for e in rp_chg["emitted"]], ["heartbeat_probe"])
+                # Next unchanged tick -> 0 duplicate signals!
+                self.assertEqual(hb.evaluate_once(root, now=3_230_000)["emitted"], [])
+                # Trigger `when:` condition -> 1 signal, repeat -> 0, clear -> re-arm!
+                health_f.write_text("ALERT:CPU\n", encoding="utf-8")
+                self.assertEqual([e["reason"] for e in hb.evaluate_once(root, now=3_260_000)["emitted"]], ["heartbeat_probe"])
+                self.assertEqual(hb.evaluate_once(root, now=3_290_000)["emitted"], [])
+                health_f.write_text("OK\n", encoding="utf-8")
+                self.assertEqual(hb.evaluate_once(root, now=3_320_000)["emitted"], [])
+                health_f.write_text("ALERT:CPU\n", encoding="utf-8")
+                self.assertEqual([e["reason"] for e in hb.evaluate_once(root, now=3_350_000)["emitted"]], ["heartbeat_probe"])
             finally:
                 for k, v in old_env.items():
                     if v is None:

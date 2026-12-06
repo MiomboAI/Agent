@@ -26,14 +26,14 @@
   - `sim` — inspectable Slack-equivalent local simulator (`agent plugin sim`) reusing `slack_lib` routing, dedup, one-hop guard, rich rendering, and leases over `state/sim/` for offline & live hill-climbing.
   - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).
 - **Tools (`plugins/<name>/ctl` — generic dispatch via `agent ctl <tool> ...`):**
-  - `memory` — SQLite FTS5 + read-only SQL closed-loop search (`agent ctl memory ...`).
+  - `memory` — Porter-stemmed SQLite FTS5 (`porter unicode61`) + read-only SQL closed-loop search with 4-stage recall cascade (FTS5 → quoted → self-echo-safe BM25 OR → substring), `--since`/`--until`/`--sender`/`--context K`, `read --tail`/`--around`, and zero-write-lock read-only fast-path (`agent ctl memory ...`).
   - `workers` — zero-`tmux` multi-day detached POSIX & interactive PTY worker orchestrator (`agent ctl workers spawn|run|list|peek|read|send|update|ask|answer|kill`) with live JSONL progress streaming, `running`/`blocked`/`idle`/`completed` state counts, heartbeats, and automatic `state/inbox/` wake-ups.
-  - `capabilities` — progressive-disclosure Skills & MCP registry, live JSON-RPC `verify`, and zero-idle-RAM stdio `mcp-call` (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`).
-  - `heartbeat` — zero-LLM-cost diff-gated worker watchdog (`2h → 4h → 8h → silence` idle escalation) + periodic `HEARTBEAT.md` checklist with quiet hours (`agent plugin heartbeat` / `agent ctl heartbeat status|check|pause|resume`).
+  - `capabilities` — minimal file-native Skills & MCP system (`$AGENT_ROOT/skills/<name>/SKILL.md` + `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` secret expansion, 0 MB idle RAM, zero restarts), supporting live JSON-RPC `verify` and direct `mcp-call` over **both `stdio` and Streamable HTTP** (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`).
+  - `heartbeat` — zero-LLM-when-unchanged diff-gated worker watchdog (`2h → 4h → 8h → silence` idle escalation) + `HEARTBEAT.md` deterministic zero-LLM probes (`` `when: <cmd>` `` / `` `watch: <cmd>` ``) & quiet hours (`agent plugin heartbeat` / `agent ctl heartbeat status|check|pause|resume`).
 
 ## Isolated Eval Suite (`eval/`)
 
-Run deterministic isolated benchmark & correctness tasks (coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, and proactive heartbeat) against any engine:
+Run 13 deterministic isolated benchmark & correctness tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive heartbeat, zero-LLM heartbeat probes, and live self-introspection) against any engine:
 
 ```sh
 python3 eval/run.py --list

@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 """Proactive heartbeat daemon & control CLI (`agent ctl heartbeat` / `agent plugin heartbeat`).
 
-Zero LLM cost when nothing needs attention:
+Designed for **zero LLM API usage when nothing has changed**:
   1. Diff-gated worker watchdog: stats `state/workers/*/output.log` on a cheap local tick.
-     Healthy progressing workers produce zero turns; stalled running workers escalate on an
-     exponential backoff (`base * 2^k` for k=0,1,2 -> default 2h, 4h, 8h, then silence).
-  2. Optional `HEARTBEAT.md` periodic checklist + quiet hours (`AGENT_HEARTBEAT_SECS`,
-     `AGENT_HEARTBEAT_ADDR`, `AGENT_QUIET_HOURS=HH:MM-HH:MM`): skipped with zero tokens if
-     missing, empty, comments/checked-only, paused, or inside quiet hours.
+     Healthy progressing workers earn silence (0 LLM calls); stalled running workers escalate
+     on `2h -> 4h -> 8h -> silence`; newly `blocked` workers alert immediately.
+  2. Zero-LLM inline probes in `HEARTBEAT.md`:
+     - `` `when: <cmd>` ``  (condition-gated: runs locally at 0 tokens; wakes LLM ONLY when
+       exit code == 0 and output hash changed from last alert; resets once condition clears)
+     - `` `watch: <cmd>` `` (diff-gated: hashes `(exit_code, stdout)` locally at 0 tokens;
+       stamps initial baseline silently and wakes LLM ONLY when output actually changes,
+       inlining the new output so the agent needs 0-1 tool calls)
+  3. Optional plain-prose `HEARTBEAT.md` checklist items + quiet hours (`AGENT_HEARTBEAT_SECS`,
+     `AGENT_HEARTBEAT_ADDR`, `AGENT_QUIET_HOURS=HH:MM-HH:MM`, `AGENT_HEARTBEAT_PROSE_ONLY_ON_CHANGE=1`).
+     When `HEARTBEAT.md` contains only `when:`/`watch:` probes and nothing changes, idle LLM cost is $0.
 
 Commands:
-  - status                         Show watchdog state, quiet hours, and tracked workers
+  - status                         Show watchdog state, efficiency stats, probes, and tracked workers
   - check [--dry-run] [--force]    Run one evaluation pass immediately
-  - pause / resume                 Pause or resume periodic HEARTBEAT.md checklist wakes
+  - pause / resume                 Pause or resume periodic checklist/probe wakes
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -34,8 +41,10 @@ DEFAULT_TICK_SECS = 30
 DEFAULT_CHECKLIST_SECS = 1800
 DEFAULT_IDLE_BASE_SECS = 2 * 60 * 60
 IDLE_MAX_ESCALATIONS = 3
+PROBE_TIMEOUT_SECS = 10
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _DONE_CHECKBOX_RE = re.compile(r"^[-*+]\s*\[[xX]\]\s*")
+_PROBE_RE = re.compile(r"`(when|watch):\s*([^`]+)`")
 
 
 def state_path(root: Path) -> Path:
@@ -50,11 +59,25 @@ def load_state(root: Path) -> dict[str, Any]:
             if isinstance(data, dict):
                 data.setdefault("paused", False)
                 data.setdefault("last_checklist_ms", 0)
+                data.setdefault("last_prose_hash", "")
                 data.setdefault("workers", {})
+                data.setdefault("probes", {})
+                data.setdefault("ticks_total", 0)
+                data.setdefault("ticks_zero_llm", 0)
+                data.setdefault("signals_emitted", 0)
                 return data
         except Exception:
             pass
-    return {"paused": False, "last_checklist_ms": 0, "workers": {}}
+    return {
+        "paused": False,
+        "last_checklist_ms": 0,
+        "last_prose_hash": "",
+        "workers": {},
+        "probes": {},
+        "ticks_total": 0,
+        "ticks_zero_llm": 0,
+        "signals_emitted": 0,
+    }
 
 
 def save_state(root: Path, state: dict[str, Any]) -> None:
@@ -70,15 +93,30 @@ def idle_escalation_delay_ms(escalations: int, base_secs: int) -> int | None:
     return base_secs * 1000 * (2**escalations)
 
 
-def has_actionable_checklist(text: str) -> bool:
-    """True only when `HEARTBEAT.md` contains at least one open, non-heading, non-comment item."""
+def parse_checklist(text: str) -> tuple[list[dict[str, str]], list[str]]:
+    """Split `HEARTBEAT.md` into deterministic `(probes, prose_lines)` ignoring headings/comments/done items."""
     cleaned = _HTML_COMMENT_RE.sub("", text)
+    probes: list[dict[str, str]] = []
+    prose: list[str] = []
     for raw in cleaned.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or _DONE_CHECKBOX_RE.match(line):
             continue
-        return True
-    return False
+        m = _PROBE_RE.search(line)
+        if m:
+            kind = m.group(1).strip()
+            cmd = m.group(2).strip()
+            key = hashlib.sha256(f"{kind}:{cmd}".encode("utf-8")).hexdigest()[:12]
+            probes.append({"key": key, "kind": kind, "cmd": cmd, "line": line})
+        else:
+            prose.append(line)
+    return probes, prose
+
+
+def has_actionable_checklist(text: str) -> bool:
+    """True when `HEARTBEAT.md` contains at least one open probe or prose item."""
+    probes, prose = parse_checklist(text)
+    return bool(probes or prose)
 
 
 def in_quiet_hours(spec: str, now_dt: datetime | None = None) -> bool:
@@ -144,6 +182,26 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _run_probe(root: Path, cmd: str) -> tuple[int, str]:
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["sh", "-c", cmd],
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=PROBE_TIMEOUT_SECS,
+        )
+        return proc.returncode, (proc.stdout or "").strip()[:3000]
+    except subprocess.TimeoutExpired:
+        return 124, f"(probe timed out after {PROBE_TIMEOUT_SECS}s)"
+    except OSError as exc:
+        return 127, f"(probe failed: {exc})"
+
+
 def evaluate_once(
     root: Path,
     *,
@@ -152,11 +210,14 @@ def evaluate_once(
     dry_run: bool = False,
     force_checklist: bool = False,
 ) -> dict[str, Any]:
-    """Run one zero-LLM-cost evaluation pass over active workers and `HEARTBEAT.md`."""
+    """Run one zero-LLM-cost evaluation pass over active workers, probes, and `HEARTBEAT.md`."""
     ts = now if now is not None else now_ms()
     state = load_state(root)
     idle_base_secs = _env_int("AGENT_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
     checklist_secs = _env_int("AGENT_HEARTBEAT_SECS", DEFAULT_CHECKLIST_SECS)
+    prose_only_on_change = os.environ.get("AGENT_HEARTBEAT_PROSE_ONLY_ON_CHANGE", "").strip().lower() in (
+        "1", "true", "yes"
+    )
     quiet_spec = os.environ.get("AGENT_QUIET_HOURS", "").strip()
     quiet = in_quiet_hours(quiet_spec, now_dt)
     default_addr = resolve_default_addr(root)
@@ -165,7 +226,7 @@ def evaluate_once(
     tracked: dict[str, Any] = state.get("workers", {})
     seen_names: set[str] = set()
 
-    # 1) Diff-gated worker watchdog (0 tokens while workers are progressing or finished).
+    # 1) Diff-gated worker watchdog (0 LLM calls while workers are progressing or finished).
     workers_dir = root / "state" / "workers"
     if workers_dir.is_dir():
         for entry in sorted(workers_dir.iterdir()):
@@ -252,45 +313,130 @@ def evaluate_once(
         tracked.pop(stale, None)
     state["workers"] = tracked
 
-    # 2) Optional periodic HEARTBEAT.md checklist (skipped with 0 tokens if empty, paused, or quiet).
+    # 2) Zero-LLM probes (`when:` / `watch:`) + optional prose items in HEARTBEAT.md.
     hb_file = root / "HEARTBEAT.md"
+    probe_state: dict[str, Any] = state.get("probes", {})
     checklist_status = "skipped_missing"
+
     if state.get("paused"):
         checklist_status = "skipped_paused"
-    elif checklist_secs <= 0 and not force_checklist:
-        checklist_status = "skipped_disabled"
     elif quiet and not force_checklist:
         checklist_status = "skipped_quiet_hours"
     elif hb_file.is_file():
         body = hb_file.read_text(encoding="utf-8", errors="replace").strip()
-        if not has_actionable_checklist(body):
+        probes, prose = parse_checklist(body)
+        if not probes and not prose:
             checklist_status = "skipped_empty"
         elif not default_addr:
             checklist_status = "skipped_no_addr"
         else:
-            last_ms = int(state.get("last_checklist_ms") or 0)
-            due = force_checklist or last_ms == 0 or (ts - last_ms) >= (checklist_secs * 1000)
-            if due:
-                checklist_status = "triggered"
-                state["last_checklist_ms"] = ts
-                emitted.append({"reason": "heartbeat_checklist", "addr": default_addr})
+            # 2a) Evaluate deterministic zero-LLM probes first.
+            seen_keys: set[str] = set()
+            triggered_probes: list[str] = []
+            for p in probes:
+                key, kind, cmd = p["key"], p["kind"], p["cmd"]
+                seen_keys.add(key)
+                rc, out = _run_probe(root, cmd)
+                digest = hashlib.sha256(f"{rc}\n{out}".encode("utf-8")).hexdigest()[:16]
+                prev_p = probe_state.get(key)
+                if kind == "when":
+                    if rc == 0:
+                        if prev_p is None or prev_p.get("last_alert_hash") != digest:
+                            triggered_probes.append(
+                                f"- [when triggered] {p['line']}\n  output:\n```\n{out or '(exit 0)'}\n```"
+                            )
+                        probe_state[key] = {
+                            "kind": kind,
+                            "last_rc": rc,
+                            "last_hash": digest,
+                            "last_alert_hash": digest,
+                            "last_checked_ms": ts,
+                        }
+                    else:
+                        probe_state[key] = {
+                            "kind": kind,
+                            "last_rc": rc,
+                            "last_hash": digest,
+                            "last_alert_hash": None,
+                            "last_checked_ms": ts,
+                        }
+                else:  # kind == "watch" (diff-gated; baseline tick spends 0 LLM tokens)
+                    if prev_p is not None and prev_p.get("last_hash") != digest:
+                        triggered_probes.append(
+                            f"- [watch changed] {p['line']}\n  new output (exit={rc}):\n```\n{out or '(empty)'}\n```"
+                        )
+                    probe_state[key] = {
+                        "kind": kind,
+                        "last_rc": rc,
+                        "last_hash": digest,
+                        "last_alert_hash": None,
+                        "last_checked_ms": ts,
+                    }
+
+            for stale_k in [k for k in probe_state if k not in seen_keys]:
+                probe_state.pop(stale_k, None)
+            state["probes"] = probe_state
+
+            if triggered_probes:
+                checklist_status = "probe_triggered"
+                emitted.append({
+                    "reason": "heartbeat_probe",
+                    "count": len(triggered_probes),
+                    "addr": default_addr,
+                })
                 if not dry_run:
                     push_signal(
                         root,
                         default_addr,
-                        f"hb-chk-{ts}",
+                        f"hb-prb-{ts}",
                         "heartbeat",
                         (
-                            "Periodic HEARTBEAT.md check-in. Review these items and take action or update "
-                            "the user only if something needs attention; otherwise reply NO_UPDATE.\n\n"
-                            f"{body[:6000]}"
-                        ),
+                            "Heartbeat change detected by zero-LLM probe (no need to re-run probe unless verifying). "
+                            "Act or notify the user concisely; reply NO_UPDATE if benign:\n\n"
+                            + "\n\n".join(triggered_probes)
+                        )[:6000],
                         ts_ms=ts,
                     )
-            else:
-                checklist_status = "not_due"
+            elif not prose:
+                checklist_status = "probes_unchanged"
+
+            # 2b) Evaluate plain-prose items only when present and due (or changed if prose_only_on_change).
+            if prose:
+                prose_body = "\n".join(prose)
+                prose_hash = hashlib.sha256(prose_body.encode("utf-8")).hexdigest()[:16]
+                if checklist_secs <= 0 and not force_checklist:
+                    checklist_status = "skipped_disabled"
+                elif prose_only_on_change and not force_checklist and state.get("last_prose_hash") == prose_hash:
+                    checklist_status = "prose_unchanged"
+                else:
+                    last_ms = int(state.get("last_checklist_ms") or 0)
+                    due = force_checklist or last_ms == 0 or (ts - last_ms) >= (checklist_secs * 1000)
+                    if due:
+                        checklist_status = "triggered"
+                        state["last_checklist_ms"] = ts
+                        state["last_prose_hash"] = prose_hash
+                        emitted.append({"reason": "heartbeat_checklist", "addr": default_addr})
+                        if not dry_run:
+                            push_signal(
+                                root,
+                                default_addr,
+                                f"hb-chk-{ts}",
+                                "heartbeat",
+                                (
+                                    "Periodic HEARTBEAT.md check-in. Review these items and take action or update "
+                                    "the user only if something needs attention; otherwise reply NO_UPDATE.\n\n"
+                                    f"{prose_body[:6000]}"
+                                ),
+                                ts_ms=ts,
+                            )
+                    elif not triggered_probes:
+                        checklist_status = "not_due"
 
     if not dry_run:
+        state["ticks_total"] = int(state.get("ticks_total") or 0) + 1
+        if not emitted:
+            state["ticks_zero_llm"] = int(state.get("ticks_zero_llm") or 0) + 1
+        state["signals_emitted"] = int(state.get("signals_emitted") or 0) + len(emitted)
         save_state(root, state)
 
     return {
@@ -303,6 +449,12 @@ def evaluate_once(
         "default_addr": default_addr,
         "checklist_status": checklist_status,
         "tracked_workers": tracked,
+        "probes": probe_state,
+        "stats": {
+            "ticks_total": int(state.get("ticks_total") or 0),
+            "ticks_zero_llm": int(state.get("ticks_zero_llm") or 0),
+            "signals_emitted": int(state.get("signals_emitted") or 0),
+        },
         "emitted": emitted,
         "dry_run": dry_run,
     }
