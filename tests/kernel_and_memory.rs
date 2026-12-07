@@ -740,3 +740,113 @@ else:
     assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn reset_command_drops_session_without_engine_call_and_failed_turns_are_logged() {
+    let layout = temp_layout("reset_cmd");
+    layout.ensure_dirs().expect("dirs");
+    let calls = Arc::new(Mutex::new(Vec::<(Option<String>, bool, String)>::new()));
+    let engine = {
+        let calls = Arc::clone(&calls);
+        Arc::new(MockEngine::from_fn(move |req| {
+            calls.lock().expect("calls").push((
+                req.session_id.map(str::to_string),
+                req.system.is_some(),
+                req.prompt.to_string(),
+            ));
+            if req.prompt.contains("BOOM") {
+                return Err(agent::error::Error::msg("upstream quota exhausted"));
+            }
+            Ok(TurnResult {
+                response: "ok".into(),
+                session_id: Some("sess-1".into()),
+                served_model: Some("mock".into()),
+                usage: None,
+            })
+        }))
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    let inbox = InboxSpool::new(layout.inbox_dir());
+    let addr = Address::try_new("cli:reset").expect("addr");
+    let push = |id: &str, text: &str, trust: TrustTier| {
+        inbox
+            .push(&Event {
+                id: id.into(),
+                addr: addr.clone(),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                trust: Some(trust),
+                text: text.into(),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    };
+    let threads = agent::store::ThreadStore::new(layout.threads_dir());
+    let sid = || {
+        threads
+            .load(&addr)
+            .expect("load")
+            .and_then(|r| r.session_id)
+    };
+
+    push("m1", "hello", TrustTier::Owner);
+    wait_outbox(&layout, "cli", 1, Duration::from_secs(5));
+    assert_eq!(sid().as_deref(), Some("sess-1"));
+
+    // Owner `/reset` (case/whitespace-insensitive) drops the session WITHOUT an engine call.
+    push("m2", "  /RESET ", TrustTier::Owner);
+    let outs = wait_outbox(&layout, "cli", 2, Duration::from_secs(5));
+    assert!(
+        outs[1].text.contains("Session reset"),
+        "got {:?}",
+        outs[1].text
+    );
+    assert_eq!(sid(), None);
+    assert_eq!(
+        calls.lock().expect("calls").len(),
+        1,
+        "reset must not call the engine"
+    );
+
+    // Next message starts fresh: no session id, full system prompt resent.
+    push("m3", "hello again", TrustTier::Owner);
+    wait_outbox(&layout, "cli", 3, Duration::from_secs(5));
+    {
+        let c = calls.lock().expect("calls");
+        assert_eq!(c[1].0, None);
+        assert!(c[1].1, "fresh session must resend system prompt");
+    }
+
+    // External senders cannot reset.
+    push("m4", "/reset", TrustTier::External);
+    let outs = wait_outbox(&layout, "cli", 4, Duration::from_secs(5));
+    assert!(
+        outs[3].text.contains("Only an owner or lead"),
+        "got {:?}",
+        outs[3].text
+    );
+    assert_eq!(sid().as_deref(), Some("sess-1"));
+
+    // Failed turns are recorded in L2 memory, not just stderr.
+    push("m5", "BOOM please", TrustTier::Owner);
+    let outs = wait_outbox(&layout, "cli", 5, Duration::from_secs(5));
+    assert!(outs[4].text.starts_with("(turn failed:"));
+    let log = fs::read_to_string(layout.root().join("state/memory/events.jsonl")).expect("events");
+    assert!(
+        log.contains("(turn failed: upstream quota exhausted)"),
+        "failure must be logged"
+    );
+    assert!(log.contains("Session reset."), "reset ack must be logged");
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}

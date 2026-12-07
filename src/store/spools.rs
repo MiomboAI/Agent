@@ -1,8 +1,8 @@
 //! Lock-free file spools (`inbox/`, `outbox/`, `threads/`, `timers/`) and L2 `EventLog`.
 
 use super::fs::{
-    create_private_dirs, fnv1a_hex, iso_utc, list_sorted_json, next_id, next_seq, sanitize_stem,
-    write_json_atomic,
+    create_private_dirs, fnv1a_hex, iso_utc, list_sorted_json, next_id, next_seq, now_ms,
+    sanitize_stem, write_json_atomic,
 };
 use super::{Address, Event, EventKind, Outbound, TrustTier};
 use crate::error::{Error, Result};
@@ -193,6 +193,26 @@ impl ThreadStore {
     /// Returns an error if writing fails.
     pub fn save(&self, record: &ThreadRecord) -> Result<()> {
         write_json_atomic(&self.path_for(&record.addr), record)
+    }
+
+    /// Drop the engine session for `addr` so its next turn starts a fresh conversation
+    /// (re-sending `identity.md` + system prompt). Keeps `last_model`; clears usage.
+    /// Returns the previous session ID, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the existing record cannot be read or the new one cannot be written.
+    pub fn reset_session(&self, addr: &Address) -> Result<Option<String>> {
+        let prev = self.load(addr)?;
+        let previous_sid = prev.as_ref().and_then(|r| r.session_id.clone());
+        self.save(&ThreadRecord {
+            addr: addr.clone(),
+            session_id: None,
+            last_model: prev.and_then(|r| r.last_model),
+            updated_ms: now_ms(),
+            usage: None,
+        })?;
+        Ok(previous_sid)
     }
 
     /// Count stored threads on disk.

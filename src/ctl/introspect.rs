@@ -346,16 +346,7 @@ fn session_reset_value(layout: &Layout, args: &[String]) -> Result<Value> {
         return Err(Error::msg("usage: agent ctl session reset <addr>"));
     };
     let addr = Address::try_new(raw_addr)?;
-    let store = ThreadStore::new(layout.threads_dir());
-    let prev = store.load(&addr)?;
-    let previous_sid = prev.as_ref().and_then(|r| r.session_id.clone());
-    store.save(&ThreadRecord {
-        addr: addr.clone(),
-        session_id: None,
-        last_model: prev.and_then(|r| r.last_model),
-        updated_ms: now_ms(),
-        usage: None,
-    })?;
+    let previous_sid = ThreadStore::new(layout.threads_dir()).reset_session(&addr)?;
     Ok(json!({
         "reset": true,
         "addr": addr,

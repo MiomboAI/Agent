@@ -31,11 +31,16 @@ features:
   bot_user:
     display_name: Supervisor
     always_online: true
+  slash_commands:
+    - command: /reset
+      description: Start a fresh conversation with this agent in this DM or channel
+      should_escape: false
 oauth_config:
   scopes:
     bot:
       - app_mentions:read
       - chat:write
+      - commands
       - files:write
       - im:history
       - im:write

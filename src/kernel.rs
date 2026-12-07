@@ -272,6 +272,7 @@ impl KernelCore {
                     sp.event.kind == EventKind::Message
                         && !sp.event.ambient
                         && (sp.event.trust == Some(TrustTier::Owner) || !sp.event.from_bot)
+                        && !is_reset_command(&sp.event.text)
                 });
             if should_steer {
                 guard.queues.get_mut(addr).and_then(VecDeque::pop_front)
@@ -333,6 +334,10 @@ impl KernelCore {
             ts_ms: event.ts_ms,
         }) {
             eprintln!("kernel: failed appending inbound memory log: {err}");
+        }
+        if event.kind == EventKind::Message && !event.ambient && is_reset_command(&event.text) {
+            self.handle_reset_command(event, session_id);
+            return;
         }
         let (system, prompt) = self.build_turn_prompts(event, session_id.is_none());
         let env = vec![
@@ -452,12 +457,70 @@ impl KernelCore {
             }
             Err(err) => {
                 eprintln!("kernel: turn failed on {}: {err}", event.addr);
+                let failure = format!("(turn failed: {err})");
+                self.log_outbound(
+                    event,
+                    session_id,
+                    existing.as_ref().and_then(|r| r.last_model.as_deref()),
+                    &failure,
+                );
                 if (event.kind == EventKind::Message && !event.ambient) || used_stream_id.is_some()
                 {
-                    self.deliver_reply(event, &format!("(turn failed: {err})"), used_stream_id);
+                    self.deliver_reply(event, &failure, used_stream_id);
                 }
             }
         }
+    }
+
+    /// Append one outbound entry (reply, failure, or control acknowledgement) to the L2 event log.
+    fn log_outbound(
+        &self,
+        event: &Event,
+        session_id: Option<&str>,
+        model: Option<&str>,
+        text: &str,
+    ) {
+        if let Err(err) = self.event_log.append(NewMemoryEntry {
+            addr: &event.addr,
+            direction: LogDirection::Out,
+            kind: event.kind,
+            sender: "agent",
+            trust: None,
+            session_id,
+            model,
+            text,
+            ts_ms: now_ms(),
+        }) {
+            eprintln!("kernel: failed appending outbound memory log: {err}");
+        }
+    }
+
+    /// Handle a `/reset` message: drop this address's engine session without calling the engine.
+    /// Humans with no trust config, owners, and leads may reset; peers and externals may not.
+    fn handle_reset_command(&self, event: &Event, session_id: Option<&str>) {
+        let allowed = match event.trust {
+            Some(TrustTier::Owner | TrustTier::Lead) => true,
+            None => !event.from_bot,
+            Some(TrustTier::Peer | TrustTier::External) => false,
+        };
+        if !allowed {
+            if event.from_bot {
+                return; // never answer bots on control commands (no loops)
+            }
+            let msg = "Only an owner or lead can reset this conversation.";
+            self.log_outbound(event, session_id, None, msg);
+            self.deliver_reply(event, msg, None);
+            return;
+        }
+        let msg = match self.threads.reset_session(&event.addr) {
+            Ok(_) => "Session reset. Your next message starts a fresh conversation.".to_string(),
+            Err(err) => {
+                eprintln!("kernel: /reset failed on {}: {err}", event.addr);
+                format!("(reset failed: {err})")
+            }
+        };
+        self.log_outbound(event, session_id, None, &msg);
+        self.deliver_reply(event, &msg, None);
     }
 
     fn build_turn_prompts(&self, event: &Event, is_first_turn: bool) -> (Option<String>, String) {
@@ -711,6 +774,11 @@ fn push_prompt_hint(hints: &mut Vec<String>, plugin: &PluginInfo) {
     {
         hints.push(format!("- {hint}"));
     }
+}
+
+/// True when a message is the `/reset` control command (case-insensitive, surrounding whitespace ignored).
+fn is_reset_command(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("/reset")
 }
 
 /// Detect transient concurrency/burst rate limits (HTTP 429/503) while excluding permanent quota exhaustion or cancellations.

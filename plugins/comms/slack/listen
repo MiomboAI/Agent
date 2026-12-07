@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agent_plugin import WebSocketClient, agent_root, load_env, poll_outbox, push_inbox
-from inbound import SlackUserCache, enrich_inbound_event, route_slack_interaction
+from inbound import SlackUserCache, enrich_inbound_event, route_slack_interaction, route_slack_slash_command
 from slack_lib import (
     Lease,
     SlackApi,
@@ -268,6 +268,17 @@ def main() -> None:
                         if isinstance(env_id, str) and env_id:
                             ws.send_text(json.dumps({"envelope_id": env_id}))
                         envelope_payload = data.get("payload") or {}
+                        if msg_type == "slash_commands" and isinstance(envelope_payload, dict):
+                            routed_cmd = route_slack_slash_command(
+                                envelope_payload,
+                                bridge_channel,
+                                owner_ids=owner_ids,
+                                owner_only=owner_only,
+                                user_cache=user_cache,
+                            )
+                            if routed_cmd is not None:
+                                _dedup_push((f"cmd:{routed_cmd['addr']}", routed_cmd["id"]), routed_cmd)
+                            continue
                         if msg_type == "interactive" and isinstance(envelope_payload, dict):
                             routed_act = route_slack_interaction(
                                 envelope_payload,

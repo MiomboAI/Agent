@@ -382,6 +382,61 @@ def emit_progress(message: str) -> None:
     sys.stderr.flush()
 
 
+def extract_error_message(obj: Any) -> str | None:
+    """Find a human-readable upstream error in one CLI JSON event/result (any engine's shape)."""
+    if not isinstance(obj, dict):
+        return None
+    candidates: list[Any] = [obj]
+    for key in ("message", "payload", "item", "result"):
+        if isinstance(obj.get(key), dict):
+            candidates.append(obj[key])
+    for c in candidates:
+        err = c.get("error")
+        if isinstance(err, str) and err.strip():
+            return err.strip()
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("detail")
+            if isinstance(msg, str) and msg.strip():
+                name = err.get("name") or err.get("code") or err.get("type")
+                return f"{name}: {msg.strip()}" if isinstance(name, str) and name else msg.strip()
+        for key in ("errorMessage", "error_message"):
+            if isinstance(c.get(key), str) and c[key].strip():
+                return c[key].strip()
+        if str(c.get("type") or "").lower() in ("error", "turn.failed") and isinstance(c.get("message"), str):
+            return c["message"].strip()
+        if c.get("is_error") is True and isinstance(c.get("result"), str) and c["result"].strip():
+            return c["result"].strip()
+    return None
+
+
+def _error_from_text(text: str) -> str | None:
+    """Scan CLI stdout (one JSON doc or JSONL) from the end for the most recent upstream error."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    docs: list[str] = [stripped]
+    docs.extend(reversed([ln.strip() for ln in stripped.splitlines() if ln.strip().startswith("{")]))
+    for doc in docs:
+        try:
+            msg = extract_error_message(json.loads(doc))
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if msg:
+            return msg
+    return None
+
+
+def _report_cli_failure(argv: list[str], rc: int, upstream: str | None, tail: str) -> None:
+    """Write one concise, human-readable failure line LAST on stderr (the kernel keeps the stderr tail)."""
+    engine = Path(argv[0]).name
+    if upstream:
+        clean = " ".join(upstream.split())
+        sys.stderr.write(f"{engine}: {clean[:400]}\n")
+    else:
+        detail = f": {tail[-500:]}" if tail else ""
+        sys.stderr.write(f"engine exited with code {rc}: {argv[0]}{detail}\n")
+
+
 class CliStreamError(RuntimeError):
     """Raised by `run_cli_stream(..., capture_stderr=True)` when the engine CLI exits non-zero."""
 
@@ -425,6 +480,7 @@ def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator
         err_thread.start()
 
     tail_lines: list[str] = []
+    last_error: str | None = None
     assert proc.stdout is not None
     try:
         for raw_line in proc.stdout:
@@ -441,6 +497,7 @@ def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict):
+                last_error = extract_error_message(obj) or last_error
                 yield obj
     finally:
         proc.stdout.close()
@@ -451,8 +508,7 @@ def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator
         tail = "\n".join(tail_lines)[-500:]
         if capture_stderr:
             raise CliStreamError(rc or 1, "".join(err_chunks).strip(), tail)
-        detail = f": {tail}" if tail else ""
-        sys.stderr.write(f"engine exited with code {rc}: {argv[0]}{detail}\n")
+        _report_cli_failure(argv, rc, last_error, tail)
         sys.exit(rc or 1)
 
 
@@ -469,9 +525,8 @@ def run_cli(argv: list[str]) -> str:
         text=True,
     )
     if proc.returncode != 0:
-        tail = (proc.stdout or "").strip()[-500:]
-        detail = f": {tail}" if tail else ""
-        sys.stderr.write(f"engine exited with code {proc.returncode}: {argv[0]}{detail}\n")
+        out = proc.stdout or ""
+        _report_cli_failure(argv, proc.returncode, _error_from_text(out), out.strip())
         sys.exit(proc.returncode or 1)
     return proc.stdout
 

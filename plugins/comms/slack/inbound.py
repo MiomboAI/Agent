@@ -7,7 +7,6 @@ attachment/Block Kit text extraction, mid-thread context hydration, and
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -428,13 +427,15 @@ def enrich_inbound_event(
     body = "\n\n".join(s for s in sections if s.strip())
 
     # 4. Mid-thread @mention context hydration on first contact with an existing thread
+    #    (skipped for control commands such as `/reset`, which the kernel matches verbatim).
     if (
         api is not None
         and root is not None
         and thread_ts
         and thread_ts != ts
         and not normalized.get("ambient")
-        and not _thread_record_exists(root, str(normalized.get("addr") or ""))
+        and not _is_control_command(body)
+        and not _thread_has_session(root, str(normalized.get("addr") or ""))
     ):
         ctx = _fetch_thread_context(api, channel, thread_ts, exclude_ts=ts, user_cache=user_cache)
         if ctx:
@@ -444,11 +445,29 @@ def enrich_inbound_event(
     return normalized
 
 
-def _thread_record_exists(root: Path, addr: str) -> bool:
+def _is_control_command(text: str) -> bool:
+    return text.strip().lower() == "/reset"
+
+
+def _fnv1a_hex(text: str) -> str:
+    """Mirror of the kernel's `fnv1a_hex` thread-file naming (64-bit FNV-1a, 16 hex chars)."""
+    h = 0xCBF29CE484222325
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def _thread_has_session(root: Path, addr: str) -> bool:
+    """True when the kernel already holds a live engine session for `addr` (so no re-hydration)."""
     if not addr:
         return False
-    digest = hashlib.sha256(addr.encode("utf-8")).hexdigest()[:32]
-    return (root / "state" / "threads" / f"{digest}.json").is_file()
+    path = root / "state" / "threads" / f"{_fnv1a_hex(addr)}.json"
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return bool(rec.get("session_id"))
 
 
 def _fetch_thread_context(
@@ -649,3 +668,54 @@ def route_slack_interaction(
         "user_name": user_name or uid,
     }
     return normalized, meta
+
+
+def route_slack_slash_command(
+    payload: dict[str, Any],
+    bridge_channel_id: str | None,
+    *,
+    prefix: str = "slack",
+    owner_ids: set[str] | None = None,
+    owner_only: bool = False,
+    user_cache: SlackUserCache | None = None,
+) -> dict[str, Any] | None:
+    """Route a Socket Mode `slash_commands` payload (e.g. `/reset`) into a normalized inbox message.
+
+    Slash commands carry no thread, so they address the DM or the channel's top-level conversation.
+    """
+    command = str(payload.get("command") or "").strip()
+    uid = str(payload.get("user_id") or "").strip()
+    channel = str(payload.get("channel_id") or "").strip()
+    if not command.startswith("/") or not uid or not channel:
+        return None
+
+    trust: str | None = None
+    if owner_ids:
+        if uid in owner_ids:
+            trust = "owner"
+        elif owner_only:
+            return None
+        else:
+            trust = "external"
+
+    is_dm = channel.startswith("D")
+    addr = f"{prefix}:dm:{channel}" if is_dm else f"{prefix}:channel:{channel}"
+    name = str(payload.get("user_name") or "").strip() or (user_cache.resolve_name(uid) if user_cache else None)
+    sender = f"{name} ({uid})" if name and name != uid else uid
+    text = f"{command} {str(payload.get('text') or '').strip()}".strip()
+    trigger = str(payload.get("trigger_id") or f"{time.time():.6f}")
+
+    normalized: dict[str, Any] = {
+        "id": f"{prefix}-cmd-{channel}-{trigger}",
+        "addr": addr,
+        "kind": "message",
+        "sender": sender,
+        "text": text,
+        "ts_ms": int(time.time() * 1000),
+        "from_bot": False,
+        "ambient": False,
+        "addressed_to_other": False,
+    }
+    if trust is not None:
+        normalized["trust"] = trust
+    return normalized

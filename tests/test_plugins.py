@@ -2355,6 +2355,79 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_cli_plugins_surface_upstream_error_as_last_stderr_line(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-cli-err-"))
+        try:
+            # agy-style: exit 3 with a single JSON result whose `error` holds the real reason.
+            fake_agy = root / "fake_agy.py"
+            fake_agy.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "print(json.dumps({'conversation_id': 'c1', 'status': 'ERROR', 'response': '', "
+                "'error': 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h6m8s.', "
+                "'usage': {'input_tokens': 0}, 'finished_reason': 'error', 'pad': 'x' * 900}))\n"
+                "sys.exit(3)\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            # pi-style streaming: assistant message_end carrying stopReason=error + errorMessage, then exit 1.
+            fake_pi = root / "fake_pi.py"
+            fake_pi.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "print(json.dumps({'type': 'session', 'id': 's1'}))\n"
+                "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [], "
+                "'stopReason': 'error', 'errorMessage': '429: account rate limit reached'}}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_pi.chmod(0o755)
+            env = os.environ.copy()
+            env.update({"AGY_BIN": str(fake_agy), "PI_BIN": str(fake_pi), "AGENT_WORKDIR": str(root)})
+            for engine, needle in (("agy", "Individual quota reached"), ("pi", "account rate limit reached")):
+                proc = subprocess.run(
+                    [str(REPO / "plugins" / "engines" / engine / "run")],
+                    input="hello", env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, engine)
+                last = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()][-1]
+                self.assertIn(needle, last, f"{engine}: last stderr line was {last!r}")
+                self.assertLess(len(last), 520, engine)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_slack_slash_reset_routing_and_thread_session_hash(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
+        import inbound
+
+        dm = inbound.route_slack_slash_command(
+            {"command": "/reset", "text": "", "user_id": "U0OWNER", "user_name": "derek", "channel_id": "D0ABC", "trigger_id": "t1"},
+            "C0BRIDGE", owner_ids={"U0OWNER"},
+        )
+        self.assertEqual((dm["addr"], dm["text"], dm["trust"], dm["ambient"]), ("slack:dm:D0ABC", "/reset", "owner", False))
+        ch = inbound.route_slack_slash_command(
+            {"command": "/reset", "user_id": "U0RANDOM", "channel_id": "C0BRIDGE"}, "C0BRIDGE", owner_ids={"U0OWNER"},
+        )
+        self.assertEqual((ch["addr"], ch["trust"]), ("slack:channel:C0BRIDGE", "external"))
+        self.assertIsNone(inbound.route_slack_slash_command(
+            {"command": "/reset", "user_id": "U0RANDOM", "channel_id": "C0X"}, None, owner_ids={"U0OWNER"}, owner_only=True,
+        ))
+
+        # Thread-file naming must match the kernel's 64-bit FNV-1a (`fnv1a_hex`).
+        self.assertEqual(inbound._fnv1a_hex(""), "cbf29ce484222325")
+        self.assertEqual(inbound._fnv1a_hex("a"), "af63dc4c8601ec8c")
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-hash-"))
+        try:
+            addr = "slack:channel:C1:111.1"
+            tdir = root / "state" / "threads"
+            tdir.mkdir(parents=True)
+            self.assertFalse(inbound._thread_has_session(root, addr))
+            (tdir / f"{inbound._fnv1a_hex(addr)}.json").write_text(json.dumps({"addr": addr, "session_id": "s1"}))
+            self.assertTrue(inbound._thread_has_session(root, addr))
+            (tdir / f"{inbound._fnv1a_hex(addr)}.json").write_text(json.dumps({"addr": addr, "session_id": None}))
+            self.assertFalse(inbound._thread_has_session(root, addr), "after /reset the thread re-hydrates")
+            self.assertTrue(inbound._is_control_command(" /Reset "))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
