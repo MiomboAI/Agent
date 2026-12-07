@@ -3,7 +3,7 @@
 use super::Layout;
 use crate::error::{Error, Result};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -54,11 +54,24 @@ enum ManifestPolicy {
     Required,
 }
 
+fn disabled_plugins() -> HashSet<String> {
+    std::env::var("AGENT_DISABLED_PLUGINS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn scan_plugin_dirs(
     dirs: impl IntoIterator<Item = PathBuf>,
     policy: ManifestPolicy,
     exclude: &[&str],
 ) -> Vec<PluginInfo> {
+    let disabled = disabled_plugins();
     let mut found: BTreeMap<String, PluginInfo> = BTreeMap::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -78,6 +91,7 @@ fn scan_plugin_dirs(
             };
             if name.starts_with('.')
                 || exclude.contains(&name.as_str())
+                || disabled.contains(&name.to_ascii_lowercase())
                 || found.contains_key(&name)
             {
                 continue;
@@ -149,6 +163,9 @@ pub fn discover_tool_plugins(layout: &Layout) -> Vec<PluginInfo> {
 /// (e.g. `plugins/memory/ctl`).
 #[must_use]
 pub fn find_tool_plugin(layout: &Layout, subdir: &str, entrypoint: &str) -> Option<PathBuf> {
+    if disabled_plugins().contains(&subdir.to_ascii_lowercase()) {
+        return None;
+    }
     for base in layout.plugin_search_dirs() {
         let candidate = base.join(subdir).join(entrypoint);
         if is_executable_file(&candidate) {

@@ -58,6 +58,7 @@ def main() -> None:
                     "addr": addr,
                     "kind": "message",
                     "sender": "local",
+                    "trust": "owner",
                     "text": text,
                     "ts_ms": now_ms(),
                 },

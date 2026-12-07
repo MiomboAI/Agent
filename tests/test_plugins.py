@@ -101,8 +101,32 @@ class TestSlackRichFormattingAndRouting(unittest.TestCase):
         ev, ch, ts = routed
         self.assertEqual((ch, ts), ("C1", "2.0"))
         self.assertTrue(ev["from_bot"])
+        self.assertEqual(ev.get("trust"), "peer")
         self.assertEqual(ev["addr"], "slack:channel:C1:2.0")
         self.assertEqual(ev["text"], "ping")
+
+        # Unified owner/external trust tagging + optional owner_only hard gate:
+        owners = {"UDEREK"}
+        owner_dm = slack_lib.route_slack_event(
+            {"type": "message", "channel": "D1", "channel_type": "im", "user": "UDEREK", "text": "deploy", "ts": "3.0"},
+            "USELF", None, bots, owner_ids=owners, owner_only=True,
+        )
+        assert owner_dm is not None
+        self.assertEqual(owner_dm[0].get("trust"), "owner")
+
+        other_dm = slack_lib.route_slack_event(
+            {"type": "message", "channel": "D2", "channel_type": "im", "user": "UOTHER", "text": "hi", "ts": "4.0"},
+            "USELF", None, bots, owner_ids=owners, owner_only=False,
+        )
+        assert other_dm is not None
+        self.assertEqual(other_dm[0].get("trust"), "external")
+
+        self.assertIsNone(
+            slack_lib.route_slack_event(
+                {"type": "message", "channel": "D2", "channel_type": "im", "user": "UOTHER", "text": "hi", "ts": "5.0"},
+                "USELF", None, bots, owner_ids=owners, owner_only=True,
+            )
+        )
 
         guarded = slack_lib.strip_allowlisted_bot_mentions("Ask <@UBOT1|Data> and <@UHUMAN>.", bots)
         self.assertEqual(guarded, "Ask  and <@UHUMAN>.")
@@ -1506,7 +1530,7 @@ class TestBoardCommsPlugin(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(got_atlas_reply, "expected atlas to reply to @atlas mention from owner derek")
             atlas_evlog = (atlas_root / "state" / "memory" / "events.jsonl").read_text(encoding="utf-8")
-            self.assertIn('"sender":"derek (owner)"', atlas_evlog)
+            self.assertIn('"sender":"derek","trust":"owner"', atlas_evlog)
             # Confirm nova spent 0 turns on @atlas's message!
             nova_evlog = nova_root / "state" / "memory" / "events.jsonl"
             self.assertFalse(
@@ -1538,7 +1562,7 @@ class TestBoardCommsPlugin(unittest.TestCase):
             self.assertTrue(wait_out["received"])
             self.assertEqual(wait_out["message"]["sender"], "nova")
             self.assertIn("ping from lead", wait_out["message"]["text"])
-            self.assertIn('"sender":"atlas (lead)"', nova_evlog.read_text(encoding="utf-8"))
+            self.assertIn('"sender":"atlas","trust":"lead"', nova_evlog.read_text(encoding="utf-8"))
 
             # Wait briefly and confirm hop cap (max_hops=2) stopped autonomous ping-pong cleanly!
             time.sleep(0.8)
@@ -1886,8 +1910,19 @@ class TestVercelBoardCommsPlugin(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(got_reply, "expected atlas to reply in Vercel Board thread to owner derek")
             evlog = (root / "state" / "memory" / "events.jsonl").read_text(encoding="utf-8")
-            self.assertIn('"sender":"derek (owner)"', evlog)
+            self.assertIn('"sender":"derek","trust":"owner"', evlog)
             self.assertNotIn("ignore me", evlog)
+
+            # Verify AGENT_DISABLED_PLUGINS cleanly hides board + vercel-board from discovery & ctl!
+            disabled_env = dict(env)
+            disabled_env["AGENT_DISABLED_PLUGINS"] = "board,vercel-board"
+            listed_disabled = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "plugins"], env=disabled_env, text=True
+            ))
+            comms_names = [p["name"] for p in listed_disabled["comms"]]
+            self.assertNotIn("board", comms_names)
+            self.assertNotIn("vercel-board", comms_names)
+            self.assertIn("slack", comms_names)
         finally:
             for p in procs:
                 p.terminate()

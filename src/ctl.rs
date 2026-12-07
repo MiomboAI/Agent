@@ -737,6 +737,7 @@ fn event_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) ->
         addr,
         kind,
         sender,
+        trust: None,
         text,
         ts_ms: now_ms(),
         from_bot: false,

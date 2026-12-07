@@ -4,7 +4,7 @@ use super::fs::{
     create_private_dirs, fnv1a_hex, iso_utc, list_sorted_json, next_id, next_seq, sanitize_stem,
     write_json_atomic,
 };
-use super::{Address, Event, EventKind, Outbound};
+use super::{Address, Event, EventKind, Outbound, TrustTier};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -424,6 +424,9 @@ pub struct MemoryRecord {
     pub kind: EventKind,
     /// Sender identifier (`derek`, `agent`, `timer`, `boot`, etc.).
     pub sender: String,
+    /// Optional locally verified sender trust tier (`owner` > `lead` > `peer` > `external`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<TrustTier>,
     /// Engine session ID active for this turn, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -452,6 +455,8 @@ pub struct NewMemoryEntry<'a> {
     pub kind: EventKind,
     /// Sender identifier.
     pub sender: &'a str,
+    /// Optional locally verified sender trust tier.
+    pub trust: Option<TrustTier>,
     /// Active engine session ID, if known.
     pub session_id: Option<&'a str>,
     /// Model name reported by the engine, if known.
@@ -500,6 +505,7 @@ impl EventLog {
             direction: entry.direction,
             kind: entry.kind,
             sender: entry.sender.to_string(),
+            trust: entry.trust,
             session_id: entry.session_id.map(str::to_string),
             model: entry.model.map(str::to_string),
             text: entry.text.to_string(),

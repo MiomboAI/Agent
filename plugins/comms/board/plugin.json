@@ -8,6 +8,12 @@
     "ctl": "ctl"
   },
   "config_files": ["board.json"],
+  "activation_env": [
+    "AGENT_BOARD",
+    "AGENT_BOARD_OWNERS",
+    "AGENT_BOARD_LEADS",
+    "AGENT_BOARD_CHANNELS"
+  ],
   "env": [
     "AGENT_BOARD",
     "AGENT_NAME",
