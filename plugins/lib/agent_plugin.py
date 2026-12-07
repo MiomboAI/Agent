@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -175,6 +176,37 @@ def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, 
             print(f"{plugin_name}: skipping corrupt outbox {path.name}: {exc}", file=sys.stderr)
             continue
         yield path, data
+
+
+# ---------------------------------------------------------------------------
+# Shared local-first trust & @mention helpers (used across comms plugins)
+# ---------------------------------------------------------------------------
+
+_MENTION_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})")
+
+
+def extract_mentions(text: str) -> set[str]:
+    """Extract lowercase `@handle` mentions from message text (ignoring email addresses)."""
+    return {m.lower() for m in _MENTION_HANDLE_RE.findall(text)}
+
+
+def classify_trust(
+    owners: list[str] | set[str],
+    leads: list[str] | set[str],
+    peers: list[str] | set[str],
+    sender: str,
+) -> str | None:
+    """Resolve locally verified trust tier (`owner` > `lead` > `peer`) or `None` to drop."""
+    s = sender.strip().lower()
+    if not s:
+        return None
+    if s in owners:
+        return "owner"
+    if s in leads:
+        return "lead"
+    if "*" in peers or s in peers:
+        return "peer"
+    return None
 
 
 # ---------------------------------------------------------------------------

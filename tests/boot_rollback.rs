@@ -349,3 +349,125 @@ fn ctl_check_and_promote_catch_broken_python_plugin_and_invalid_mcp_json() {
 
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn layer0_supervises_daemons_restarts_on_ctl_and_reconciles_daemons_json() {
+    let layout = temp_layout("daemons");
+    let bin = agent_bin();
+    let ddir = layout.root().join("plugins").join("echod");
+    create_private_dirs(&ddir).expect("mkdir echod");
+    fs::write(
+        ddir.join("plugin.json"),
+        r#"{"name":"echod","kind":"tool","entrypoints":{"listen":"listen"}}"#,
+    )
+    .expect("manifest");
+    let listen = ddir.join("listen");
+    fs::write(
+        &listen,
+        "#!/usr/bin/env python3\nimport os, signal, sys, time\nfrom pathlib import Path\n\
+         root = Path(os.environ['AGENT_ROOT'])\n\
+         (root / 'run' / 'echod.pid').write_text(str(os.getpid()))\n\
+         print('echod started', os.getpid(), flush=True)\n\
+         stop = False\n\
+         def _h(*_a):\n    global stop\n    stop = True\n\
+         signal.signal(signal.SIGTERM, _h)\n\
+         while not stop:\n    time.sleep(0.05)\n",
+    )
+    .expect("listen");
+    fs::set_permissions(&listen, fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::write(layout.daemons_config_path(), r#"{"daemons": ["echod"]}"#).expect("daemons.json");
+
+    let boot_child = Command::new(&bin)
+        .args(["boot", "--mock"])
+        .env("AGENT_ROOT", layout.root())
+        .env("AGENT_BOOT_READY_TIMEOUT_SECS", "5")
+        .env("AGENT_BOOT_MIN_UPTIME_SECS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agent boot");
+    let _guard = ChildGuard(boot_child);
+    let _ = wait_for_pid(&layout, None, Duration::from_secs(5));
+
+    // Wait for `echod` daemon to come up under Layer 0 supervision.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut first_pid = None;
+    while Instant::now() < deadline {
+        let out = Command::new(&bin)
+            .args(["ctl", "daemons"])
+            .env("AGENT_ROOT", layout.root())
+            .output()
+            .expect("ctl daemons");
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(d) = v["daemons"].as_array().and_then(|a| a.first()) {
+                    if d["name"] == "echod" && d["status"] == "running" {
+                        first_pid = d["pid"].as_u64();
+                        if first_pid.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let pid1 = first_pid.expect("expected echod daemon running under Layer 0");
+    assert!(layout.logs_dir().join("echod.log").is_file());
+
+    // Hot-restart `echod` via `agent ctl restart echod` -> PID changes and restarts >= 1!
+    let restart_out = Command::new(&bin)
+        .args(["ctl", "restart", "echod"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("ctl restart");
+    assert!(restart_out.status.success());
+
+    let deadline2 = Instant::now() + Duration::from_secs(6);
+    let mut restarted = false;
+    while Instant::now() < deadline2 {
+        let out = Command::new(&bin)
+            .args(["ctl", "daemons"])
+            .env("AGENT_ROOT", layout.root())
+            .output()
+            .expect("ctl daemons after restart");
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            if let Some(d) = v["daemons"].as_array().and_then(|a| a.first()) {
+                if d["status"] == "running"
+                    && d["pid"].as_u64().is_some_and(|p| p != pid1)
+                    && d["restarts"].as_u64().unwrap_or(0) >= 1
+                {
+                    restarted = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(restarted, "expected echod hot-restart to spawn new PID");
+
+    // Hot-reconcile `daemons.json` removal -> Layer 0 stops echod cleanly without rebooting!
+    thread::sleep(Duration::from_millis(20));
+    fs::write(layout.daemons_config_path(), r#"{"daemons": []}"#).expect("empty daemons.json");
+    let deadline3 = Instant::now() + Duration::from_secs(6);
+    let mut emptied = false;
+    while Instant::now() < deadline3 {
+        let out = Command::new(&bin)
+            .args(["ctl", "daemons"])
+            .env("AGENT_ROOT", layout.root())
+            .output()
+            .expect("ctl daemons empty");
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            if v["count"].as_u64() == Some(0) {
+                emptied = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(emptied, "expected daemons.json edit to stop removed daemon");
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(layout.root());
+}

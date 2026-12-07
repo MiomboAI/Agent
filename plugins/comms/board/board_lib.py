@@ -30,10 +30,15 @@ from typing import Any
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import ensure_private_dir, load_env, now_ms
+from agent_plugin import (
+    classify_trust,
+    ensure_private_dir,
+    extract_mentions,
+    load_env,
+    now_ms,
+)
 
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
-MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,47})")
 ONLINE_WINDOW_MS = 90_000
 DEFAULT_MAX_HOPS = 6
 
@@ -186,14 +191,7 @@ def load_board_config(root: Path) -> dict[str, Any]:
 
 def classify_sender(cfg: dict[str, Any], sender: str) -> str | None:
     """Compute sender trust tier strictly from THIS agent's local config (never self-declared)."""
-    s = sender.strip().lower()
-    if s in cfg["owners"]:
-        return "owner"
-    if s in cfg["leads"]:
-        return "lead"
-    if "*" in cfg["peers"] or s in cfg["peers"]:
-        return "peer"
-    return None
+    return classify_trust(cfg["owners"], cfg["leads"], cfg["peers"], sender)
 
 
 def route_inbound(cfg: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -226,7 +224,7 @@ def route_inbound(cfg: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any] | 
         mode = cfg["channels"].get(channel) or cfg["channels"].get("*")
         if mode is None:
             return None
-        mentions = set(MENTION_RE.findall(text.lower()))
+        mentions = extract_mentions(text)
         direct_hit = me in mentions or "all" in mentions
         addressed_to_other = bool(mentions) and not direct_hit
         if not direct_hit and mode != "ambient":

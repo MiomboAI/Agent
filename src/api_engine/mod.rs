@@ -12,7 +12,7 @@
 mod tools;
 mod wire;
 
-use crate::engine::{Engine, TurnRequest, TurnResult};
+use crate::engine::{Engine, TurnInterrupt, TurnRequest, TurnResult};
 use crate::error::{Error, Result};
 use crate::store::{next_id, write_json_atomic, Layout};
 use serde::{Deserialize, Serialize};
@@ -25,9 +25,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tools::{execute_one_tool, truncate_chars};
-use wire::{read_anthropic_response, read_openai_response, ToolCall};
+use wire::{read_anthropic_response, read_openai_response, StepUsage, ToolCall};
 
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
@@ -315,11 +315,70 @@ impl ApiConfig {
     }
 }
 
+/// Cumulative and last-turn token & prompt-cache telemetry persisted per session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SessionUsage {
+    turns: u64,
+    api_calls: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    last_input_tokens: u64,
+    last_output_tokens: u64,
+    last_cache_read_tokens: u64,
+    last_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_hit_pct: Option<f64>,
+}
+
+impl SessionUsage {
+    fn record_turn(&mut self, turn: &TurnStepStats, duration_ms: u64) {
+        self.turns += 1;
+        self.api_calls += turn.api_calls;
+        self.input_tokens += turn.input_tokens;
+        self.output_tokens += turn.output_tokens;
+        self.cache_read_tokens += turn.cache_read_tokens;
+        self.cache_write_tokens += turn.cache_write_tokens;
+        self.last_input_tokens = turn.input_tokens;
+        self.last_output_tokens = turn.output_tokens;
+        self.last_cache_read_tokens = turn.cache_read_tokens;
+        self.last_duration_ms = duration_ms;
+        let denom = self.input_tokens + self.cache_read_tokens;
+        self.cache_hit_pct = if denom > 0 && self.cache_read_tokens > 0 {
+            Some(((self.cache_read_tokens as f64 / denom as f64) * 1000.0).round() / 10.0)
+        } else {
+            None
+        };
+    }
+}
+
+#[derive(Debug, Default)]
+struct TurnStepStats {
+    api_calls: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+}
+
+impl TurnStepStats {
+    fn add_step(&mut self, u: StepUsage) {
+        self.api_calls += 1;
+        self.input_tokens += u.input_tokens;
+        self.output_tokens += u.output_tokens;
+        self.cache_read_tokens += u.cache_read_tokens;
+        self.cache_write_tokens += u.cache_write_tokens;
+    }
+}
+
 /// Persisted conversation state for one session ID (`state/sessions/<id>.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredSession {
     system: Option<String>,
     messages: Vec<Value>,
+    #[serde(default)]
+    usage: SessionUsage,
 }
 
 /// Background write-through saver so `fsync()` of `state/sessions/*.json` never blocks replies.
@@ -514,12 +573,18 @@ impl ApiEngine {
         &self,
         session: &mut StoredSession,
         req: &TurnRequest<'_>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, TurnStepStats)> {
         let url = self.cfg.endpoint_url();
         let tools = openai_tools_schema();
 
         let mut served_model: Option<String> = None;
+        let mut stats = TurnStepStats::default();
         for _step in 0..self.cfg.max_tool_steps {
+            if let Some(poll) = req.poll_interrupt {
+                if let Some(TurnInterrupt::Cancel) = poll() {
+                    return Ok(("(turn cancelled)".to_string(), served_model, stats));
+                }
+            }
             let mut api_messages = Vec::with_capacity(session.messages.len() + 1);
             if let Some(ref sys) = session.system {
                 api_messages.push(json!({ "role": "system", "content": sys }));
@@ -556,6 +621,7 @@ impl ApiEngine {
                 Ok((step_out, outputs))
             })?;
 
+            stats.add_step(step_out.usage);
             if let Some(m) = step_out.served_model {
                 served_model = Some(m);
             }
@@ -564,7 +630,7 @@ impl ApiEngine {
                 session
                     .messages
                     .push(json!({ "role": "assistant", "content": step_out.text }));
-                return Ok((step_out.text, served_model));
+                return Ok((step_out.text, served_model, stats));
             }
 
             let raw_tool_calls: Vec<Value> = step_out
@@ -594,6 +660,25 @@ impl ApiEngine {
                     "content": output,
                 }));
             }
+
+            if let Some(poll) = req.poll_interrupt {
+                match poll() {
+                    Some(TurnInterrupt::Cancel) => {
+                        session.messages.push(json!({
+                            "role": "assistant",
+                            "content": "(turn cancelled)",
+                        }));
+                        return Ok(("(turn cancelled)".to_string(), served_model, stats));
+                    }
+                    Some(TurnInterrupt::Steer(steer_msg)) => {
+                        session.messages.push(json!({
+                            "role": "user",
+                            "content": steer_msg,
+                        }));
+                    }
+                    None => {}
+                }
+            }
         }
 
         Err(Error::msg(format!(
@@ -606,12 +691,18 @@ impl ApiEngine {
         &self,
         session: &mut StoredSession,
         req: &TurnRequest<'_>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, TurnStepStats)> {
         let url = self.cfg.endpoint_url();
         let tools = anthropic_tools_schema();
 
         let mut served_model: Option<String> = None;
+        let mut stats = TurnStepStats::default();
         for _step in 0..self.cfg.max_tool_steps {
+            if let Some(poll) = req.poll_interrupt {
+                if let Some(TurnInterrupt::Cancel) = poll() {
+                    return Ok(("(turn cancelled)".to_string(), served_model, stats));
+                }
+            }
             let cached_messages = with_anthropic_cache_breakpoint(&session.messages);
             let mut body = json!({
                 "model": self.cfg.model,
@@ -649,6 +740,7 @@ impl ApiEngine {
                 Ok((step_out, outputs))
             })?;
 
+            stats.add_step(step_out.usage);
             if let Some(m) = step_out.served_model {
                 served_model = Some(m);
             }
@@ -661,10 +753,10 @@ impl ApiEngine {
             }
 
             if step_out.tool_calls.is_empty() {
-                return Ok((step_out.text, served_model));
+                return Ok((step_out.text, served_model, stats));
             }
 
-            let result_blocks: Vec<Value> = step_out
+            let mut result_blocks: Vec<Value> = step_out
                 .tool_calls
                 .into_iter()
                 .zip(outputs)
@@ -676,6 +768,31 @@ impl ApiEngine {
                     })
                 })
                 .collect();
+
+            if let Some(poll) = req.poll_interrupt {
+                match poll() {
+                    Some(TurnInterrupt::Cancel) => {
+                        session.messages.push(json!({
+                            "role": "user",
+                            "content": result_blocks,
+                        }));
+                        session.messages.push(json!({
+                            "role": "assistant",
+                            "content": [{ "type": "text", "text": "(turn cancelled)" }],
+                        }));
+                        return Ok(("(turn cancelled)".to_string(), served_model, stats));
+                    }
+                    Some(TurnInterrupt::Steer(steer_msg)) => {
+                        // Append steering text block inside the same user message so Anthropic
+                        // alternation (assistant -> user[tool_result + text]) stays 100% valid.
+                        result_blocks.push(json!({
+                            "type": "text",
+                            "text": steer_msg,
+                        }));
+                    }
+                    None => {}
+                }
+            }
             session.messages.push(json!({
                 "role": "user",
                 "content": result_blocks,
@@ -747,10 +864,14 @@ impl Engine for ApiEngine {
             }
         }
 
-        let (response, served_model) = match self.cfg.protocol {
+        let started = Instant::now();
+        let (response, served_model, turn_stats) = match self.cfg.protocol {
             ApiProtocol::OpenAi => self.run_openai_loop(&mut session, req)?,
             ApiProtocol::Anthropic => self.run_anthropic_loop(&mut session, req)?,
         };
+        session
+            .usage
+            .record_turn(&turn_stats, started.elapsed().as_millis() as u64);
 
         trim_history(
             &mut session.messages,
@@ -1054,6 +1175,7 @@ mod tests {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            poll_interrupt: None,
         };
         let call = |name: &str, input: Value| ToolCall {
             id: "t".into(),

@@ -1935,5 +1935,113 @@ class TestVercelBoardCommsPlugin(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
 
 
+class TestClonePlugin(unittest.TestCase):
+    def test_clone_create_boot_inspect_and_ssh_transport(self) -> None:
+        import signal
+
+        self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
+        base = Path(tempfile.mkdtemp(prefix="agent-v3-clone-"))
+        boot_pid: int | None = None
+        try:
+            parent_root = base / "parent"
+            parent_root.mkdir()
+            (parent_root / ".env").write_text("SECRET_NEVER_COPY=top-secret-999\n", encoding="utf-8")
+            board_dir = base / "shared_board"
+            clone_dest = base / "scout"
+            env = os.environ.copy()
+            env.update({
+                "AGENT_ROOT": str(parent_root),
+                "AGENT_BIN": str(AGENT_BIN),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+            })
+
+            # 1) Local clone with copied plugins, board.json, daemons.json, and live Layer 0 boot!
+            created = json.loads(subprocess.check_output(
+                [
+                    str(AGENT_BIN), "ctl", "clone", "create", str(clone_dest),
+                    "--name", "scout",
+                    "--identity", "You are Scout, a specialized clone.",
+                    "--board", str(board_dir),
+                    "--owners", "derek",
+                    "--leads", "atlas",
+                    "--daemons", "board",
+                    "--copy-plugins",
+                    "--start",
+                    "--mock",
+                ],
+                env=env,
+                text=True,
+                timeout=30,
+            ))
+            self.assertTrue(created["ok"])
+            self.assertFalse(created["remote"])
+            self.assertTrue(created["started"])
+            self.assertTrue(created["ready"])
+            boot_pid = created["boot_pid"]
+            self.assertIsNotNone(boot_pid)
+            self.assertGreater(created["plugins_copied"], 10)
+            self.assertNotIn("top-secret-999", (clone_dest / ".env").read_text(encoding="utf-8"))
+
+            # Inspect cloned instance via `agent ctl clone inspect` -> running + board daemon active!
+            deadline = time.time() + 6.0
+            board_running = False
+            inspected: dict[str, Any] = {}
+            while time.time() < deadline:
+                inspected = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "clone", "inspect", str(clone_dest)],
+                    env=env,
+                    text=True,
+                    timeout=15,
+                ))
+                daemons = (inspected.get("daemons") or {}).get("daemons") or []
+                if inspected.get("running") and any(d.get("name") == "board" and d.get("status") == "running" for d in daemons):
+                    board_running = True
+                    break
+                time.sleep(0.1)
+            self.assertTrue(board_running, f"expected cloned board daemon running, got {inspected}")
+
+            # 2) SSH transport test via mock ssh wrapper (proves streaming binary + plugins + zero secrets copied!)
+            ssh_dest = base / "remote_nova"
+            ssh_shim = base / "fake_ssh.py"
+            ssh_shim.write_text(
+                "#!/usr/bin/env python3\nimport subprocess, sys\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0] == '-o':\n    args = args[2:]\n"
+                "cmd = args[1]\n"
+                "raise SystemExit(subprocess.run(['sh', '-c', cmd]).returncode)\n",
+                encoding="utf-8",
+            )
+            ssh_shim.chmod(0o755)
+            ssh_env = dict(env)
+            ssh_env["AGENT_CLONE_SSH_BIN"] = str(ssh_shim)
+            remote_out = json.loads(subprocess.check_output(
+                [
+                    str(AGENT_BIN), "ctl", "clone", "create", f"ssh://tailnet-box{ssh_dest}",
+                    "--name", "nova",
+                    "--identity", "You are Nova on tailnet-box.",
+                    "--copy-plugins",
+                ],
+                env=ssh_env,
+                text=True,
+                timeout=30,
+            ))
+            self.assertTrue(remote_out["ok"])
+            self.assertTrue(remote_out["remote"])
+            self.assertIn("secrets_note", remote_out)
+            self.assertTrue((ssh_dest / "bin" / "current").exists())
+            self.assertNotIn("top-secret-999", (ssh_dest / ".env").read_text(encoding="utf-8"))
+        finally:
+            if boot_pid:
+                try:
+                    os.killpg(boot_pid, signal.SIGTERM)
+                except OSError:
+                    try:
+                        os.kill(boot_pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                time.sleep(0.3)
+            shutil.rmtree(base, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
