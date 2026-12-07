@@ -15,5 +15,5 @@
     "send",
     "kill"
   ],
-  "prompt_hint": "Detached workers (`agent ctl workers spawn <engine|shell|pty> <prompt> [--name X] [--cwd DIR] [--model M] [--resume W] [--idle-alert S]`, `run|list|peek|read|send|kill`): run long, parallel, or interactive work detached (wakes inbox on block/done; workers push signals via `agent ctl event`)."
+  "prompt_hint": "Detached workers (`agent ctl workers spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--resume W] [--idle-alert S]`, `run|list|peek|read|send|kill`): run long, parallel, or interactive work detached (wakes inbox on block/done; workers push signals via `agent ctl event`)."
 }

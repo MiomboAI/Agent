@@ -270,7 +270,16 @@ def parse_spawn_or_run_args(args: list[str], allow_spawn_opts: bool) -> dict[str
             opts["no_notify"] = True
             i += 1
         elif tok.startswith("-"):
-            raise ValueError(f"unknown option: {tok}")
+            # Allow POSIX command flags (e.g. `python3 -c ...`) inside unquoted shell/pty commands.
+            if (
+                len(positional) >= 2
+                and positional[0].strip().lower() in ("shell", "pty")
+                and not tok.startswith("--")
+            ):
+                positional.append(tok)
+                i += 1
+            else:
+                raise ValueError(f"unknown option: {tok} (quote command flags or place them after `--`)")
         else:
             positional.append(tok)
             i += 1
@@ -279,12 +288,17 @@ def parse_spawn_or_run_args(args: list[str], allow_spawn_opts: bool) -> dict[str
     return opts
 
 
-def resolve_prompt(opts: dict[str, Any], prompt_parts: list[str]) -> str:
+def resolve_prompt(opts: dict[str, Any], prompt_parts: list[str], *, engine: str = "") -> str:
     if opts["prompt_file"]:
         return Path(opts["prompt_file"]).read_text(encoding="utf-8")
     if opts["prompt_stdin"]:
         return sys.stdin.read()
-    prompt = " ".join(prompt_parts).strip()
+    if engine in ("shell", "pty") and len(prompt_parts) > 1:
+        import shlex
+
+        prompt = shlex.join(prompt_parts).strip()
+    else:
+        prompt = " ".join(prompt_parts).strip()
     if not prompt:
         raise ValueError("prompt/command is required (pass text, --prompt-file <path>, or --prompt-stdin)")
     return prompt
@@ -321,7 +335,7 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
     import secrets
     import subprocess
 
-    prompt = resolve_prompt(opts, prompt_parts)
+    prompt = resolve_prompt(opts, prompt_parts, engine=engine)
     find_engine_entrypoint(root, engine)
 
     name = opts["name"] or f"{engine}-{now_ms() % 100000:05d}-{secrets.token_hex(2)}"
@@ -589,7 +603,7 @@ def cmd_run(root: Path, args: list[str]) -> None:
     engine = positional[0].strip().lower()
     if engine == "pty":
         raise ValueError("use `workers spawn pty ...` for interactive PTY sessions")
-    prompt = resolve_prompt(opts, positional[1:])
+    prompt = resolve_prompt(opts, positional[1:], engine=engine)
     entrypoint = find_engine_entrypoint(root, engine)
     cwd = str(Path(opts["cwd"] or os.getcwd()).resolve())
     if not Path(cwd).is_dir():

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,10 +42,10 @@ pub fn dispatch_ctl(
     default_agent_addr: Option<&str>,
 ) -> Result<CtlDispatch> {
     let Some((cmd, rest)) = args.split_first() else {
-        return Err(Error::msg(ctl_usage()));
+        return Err(Error::msg(ctl_usage(layout)));
     };
     match cmd.as_str() {
-        "-h" | "--help" | "help" => Ok(CtlDispatch::InProcess(ctl_usage().to_string())),
+        "-h" | "--help" | "help" => Ok(CtlDispatch::InProcess(ctl_usage(layout))),
         "status" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
             &status_value(layout, default_agent_addr),
         )?)),
@@ -127,10 +128,24 @@ pub fn dispatch_ctl(
                         args: rest.to_vec(),
                     });
                 }
+                if let Some(non_exec) = find_non_executable_tool_ctl(layout, other) {
+                    return Err(Error::msg(format!(
+                        "tool plugin {other:?} entrypoint {} is not executable (run: chmod +x {})",
+                        non_exec.display(),
+                        non_exec.display()
+                    )));
+                }
             }
+            let hint = suggest_tool_plugin_for_subcommand(layout, other)
+                .map(|plugin| {
+                    format!(
+                        "\nhint: `{other}` is a command of tool plugin `{plugin}` — try: `agent ctl {plugin} {other} ...`"
+                    )
+                })
+                .unwrap_or_default();
             Err(Error::msg(format!(
-                "unknown ctl subcommand: {other}\n\n{}",
-                ctl_usage()
+                "unknown ctl subcommand: {other}{hint}\n\n{}",
+                ctl_usage(layout)
             )))
         }
     }
@@ -937,7 +952,31 @@ fn collect_plugin_targets(layout: &Layout) -> (Vec<PathBuf>, Vec<Value>) {
                 .map_err(|e| e.to_string())
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))
             {
-                Ok(val) if val.is_object() => {}
+                Ok(val) if val.is_object() => {
+                    if let Some(eps) = val.get("entrypoints").and_then(Value::as_object) {
+                        for (ep_name, rel_val) in eps {
+                            if let Some(rel) =
+                                rel_val.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                let ep_path = plugin.dir.join(rel);
+                                match fs::metadata(&ep_path) {
+                                    Ok(meta) if meta.is_file() => {
+                                        if meta.permissions().mode() & 0o111 == 0 {
+                                            config_errors.push(json!({
+                                                "file": ep_path,
+                                                "error": format!("entrypoint `{ep_name}` is not executable (chmod +x)"),
+                                            }));
+                                        }
+                                    }
+                                    _ => config_errors.push(json!({
+                                        "file": ep_path,
+                                        "error": format!("declared entrypoint `{ep_name}` not found"),
+                                    })),
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok(_) => config_errors.push(json!({
                     "file": manifest_path,
                     "error": "plugin.json must be a JSON object",
@@ -1134,22 +1173,70 @@ fn default_addr(fallback_scope: &str, explicit_addr: Option<&str>) -> Result<Add
     Ok(Address::system(fallback_scope))
 }
 
-fn ctl_usage() -> &'static str {
-    "Usage: agent ctl <command>\n\
-     Commands:\n  \
-       status                                            Show live self-introspection, active turns & plugins\n  \
-       sessions [--active] [--limit N]                   List all active & recent sessions across all threads\n  \
-       session <addr|session_id> [--tail N]              Inspect any session's live state, transcript & events\n  \
-       check [--binary <path>] [--skip-plugins]          Verify binary selftest, Python plugins & JSON configs\n  \
-       send <addr> <text...>                             Send via comms plugin ctl\n  \
-       read <addr> [--limit N] [--cursor C]              Read history via comms plugin ctl\n  \
-       who <plugin>                                      List contacts/peers via comms plugin ctl\n  \
-       comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
-       <tool> <args...>                                  Invoke any discovered tool plugin (`agent plugins`)\n  \
-       wake <delay_secs> <prompt...> [--addr A] [--every S]  Schedule one-shot or recurring wake-up\n  \
-       timers                                            List pending wake-ups\n  \
-       cancel-timer <id>                                 Cancel a pending wake-up\n  \
-       event --text <text> [--addr <addr>] [--sender S]  Drop an event directly into state/inbox/\n  \
-       reload                                            Trigger graceful kernel reload\n  \
-       promote <bin> [--addr A] [--note N] [--no-reload] Verify, stage binary and reload under Layer 0"
+fn find_non_executable_tool_ctl(layout: &Layout, name: &str) -> Option<PathBuf> {
+    for base in layout.plugin_search_dirs() {
+        let candidate = base.join(name).join("ctl");
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 == 0) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn suggest_tool_plugin_for_subcommand(layout: &Layout, subcmd: &str) -> Option<String> {
+    for plugin in discover_tool_plugins(layout) {
+        if let Some(cmds) = plugin.manifest.get("commands").and_then(Value::as_array) {
+            if cmds.iter().any(|c| c.as_str() == Some(subcmd)) {
+                return Some(plugin.name);
+            }
+        }
+    }
+    None
+}
+
+fn ctl_usage(layout: &Layout) -> String {
+    let mut out = String::from(
+        "Usage: agent ctl <command>\n\
+         Commands:\n  \
+           status                                            Show live self-introspection, active turns & plugins\n  \
+           sessions [--active] [--limit N]                   List all active & recent sessions across all threads\n  \
+           session <addr|session_id> [--tail N]              Inspect any session's live state, transcript & events\n  \
+           check [--binary <path>] [--skip-plugins]          Verify binary selftest, Python plugins & JSON configs\n  \
+           send <addr> <text...>                             Send via comms plugin ctl\n  \
+           read <addr> [--limit N] [--cursor C]              Read history via comms plugin ctl\n  \
+           who <plugin>                                      List contacts/peers via comms plugin ctl\n  \
+           comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
+           <tool> <args...>                                  Invoke any discovered tool plugin (`agent plugins`)\n  \
+           wake <delay_secs> <prompt...> [--addr A] [--every S]  Schedule one-shot or recurring wake-up\n  \
+           timers                                            List pending wake-ups\n  \
+           cancel-timer <id>                                 Cancel a pending wake-up\n  \
+           event --text <text> [--addr <addr>] [--sender S]  Drop an event directly into state/inbox/\n  \
+           reload                                            Trigger graceful kernel reload\n  \
+           promote <bin> [--addr A] [--note N] [--no-reload] Verify, stage binary and reload under Layer 0",
+    );
+    let tools = discover_tool_plugins(layout);
+    if !tools.is_empty() {
+        out.push_str("\nTool plugins (`agent ctl <tool> <cmd>`):");
+        for plugin in tools {
+            let cmds: Vec<&str> = plugin
+                .manifest
+                .get("commands")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if cmds.is_empty() {
+                let desc = plugin
+                    .manifest
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool plugin");
+                out.push_str(&format!("\n  {:<16} {desc}", plugin.name));
+            } else {
+                out.push_str(&format!("\n  {:<16} {}", plugin.name, cmds.join(" | ")));
+            }
+        }
+    }
+    out
 }

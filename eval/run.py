@@ -142,7 +142,7 @@ class IsolatedTaskHarness:
         p = wire_in / f"{int(time.time()*1000):013d}-{self._seq:04d}.json"
         p.write_text(json.dumps(ev), encoding="utf-8")
 
-    def send_dm(self, channel: str, text: str) -> dict[str, Any]:
+    def send_dm_async(self, channel: str, text: str) -> tuple[int, float]:
         prev_count = len(self.channel_outs(channel))
         t0 = time.perf_counter()
         self.inject_raw({
@@ -153,8 +153,12 @@ class IsolatedTaskHarness:
             "text": text,
             "ts": f"{time.time():.6f}",
         })
+        return prev_count, t0
+
+    def wait_dm_reply(self, channel: str, prev_count: int, t0: float, timeout: float | None = None) -> dict[str, Any]:
+        limit = self.timeout_secs if timeout is None else timeout
         first_partial_ms: float | None = None
-        while time.perf_counter() - t0 < self.timeout_secs:
+        while time.perf_counter() - t0 < limit:
             self.sample_rss()
             outs = self.channel_outs(channel)
             if len(outs) > prev_count:
@@ -170,7 +174,11 @@ class IsolatedTaskHarness:
                         "first_partial_ms": round(first_partial_ms, 1) if first_partial_ms is not None else None,
                     }
             time.sleep(0.005)
-        raise TimeoutError(f"timeout ({self.timeout_secs}s) waiting for reply on {channel}")
+        raise TimeoutError(f"timeout ({limit}s) waiting for reply on {channel}")
+
+    def send_dm(self, channel: str, text: str) -> dict[str, Any]:
+        prev_count, t0 = self.send_dm_async(channel, text)
+        return self.wait_dm_reply(channel, prev_count, t0)
 
 
 def run_one_task(
@@ -179,15 +187,23 @@ def run_one_task(
     base_env: dict[str, str],
     use_mock: bool,
     timeout_scale: float = 1.0,
+    keep_failed_dir: Path | None = None,
 ) -> dict[str, Any]:
     root = Path(tempfile.mkdtemp(prefix=f"agent_eval_{task.id}_"))
     kernel = None
     sim = None
+    passed_ok = False
     try:
         ctx = task.setup(root)
         env = dict(base_env)
         env["AGENT_ROOT"] = str(root)
-        env["AGENT_PLUGINS_DIR"] = str(REPO_ROOT / "plugins")
+        # Only set AGENT_PLUGINS_DIR when binary lives outside the repo; otherwise let
+        # `$AGENT_ROOT/plugins` take priority ahead of bundled `<repo>/plugins` naturally!
+        try:
+            binary.resolve().relative_to(REPO_ROOT.resolve())
+            env.pop("AGENT_PLUGINS_DIR", None)
+        except ValueError:
+            env["AGENT_PLUGINS_DIR"] = str(REPO_ROOT / "plugins")
         env["AGENT_BIN"] = str(binary)
         for k, v in task.extra_env:
             env[k] = v
@@ -228,10 +244,11 @@ def run_one_task(
                 p.kill()
         sim = kernel = None
 
+        passed_ok = bool(outcome.get("passed")) and error is None
         return {
             "id": task.id,
             "category": task.category,
-            "passed": bool(outcome.get("passed")) and error is None,
+            "passed": passed_ok,
             "elapsed_ms": round(elapsed_ms, 1),
             "first_partial_ms": outcome.get("first_partial_ms"),
             "tool_steps": count_session_tool_steps(root),
@@ -249,13 +266,19 @@ def run_one_task(
                     p.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     p.kill()
-        shutil.rmtree(root, ignore_errors=True)
+        if keep_failed_dir is not None and not passed_ok:
+            keep_failed_dir.mkdir(parents=True, exist_ok=True)
+            dest = keep_failed_dir / task.id
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.move(str(root), str(dest))
+        else:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def print_summary(report: dict[str, Any], baseline: dict[str, Any] | None = None) -> None:
     base_by_id = {t["id"]: t for t in (baseline or {}).get("tasks", [])}
     print(f"\n=== AGENT ISOLATED EVAL ({report['engine']} / {report['model'] or 'default'}) ===")
-    header = f"{'Task':22s} {'Status':6s} {'Time(ms)':>10s} {'TTFT(ms)':>10s} {'Steps':>6s} {'PeakMB':>8s}"
+    header = f"{'Task':32s} {'Status':6s} {'Time(ms)':>10s} {'TTFT(ms)':>10s} {'Steps':>6s} {'PeakMB':>8s}"
     if baseline:
         header += f" {'Delta(ms)':>11s}"
     print(header)
@@ -264,7 +287,7 @@ def print_summary(report: dict[str, Any], baseline: dict[str, Any] | None = None
         st = "PASS" if t["passed"] else "FAIL"
         ttft = f"{t['first_partial_ms']:.1f}" if t["first_partial_ms"] is not None else "-"
         steps = str(t["tool_steps"]) if t["tool_steps"] is not None else "-"
-        line = f"{t['id']:22s} {st:6s} {t['elapsed_ms']:10.1f} {ttft:>10s} {steps:>6s} {t['peak_rss_mb']:8.2f}"
+        line = f"{t['id']:32s} {st:6s} {t['elapsed_ms']:10.1f} {ttft:>10s} {steps:>6s} {t['peak_rss_mb']:8.2f}"
         if baseline and t["id"] in base_by_id:
             diff = t["elapsed_ms"] - base_by_id[t["id"]]["elapsed_ms"]
             line += f" {diff:+10.1f}"
@@ -291,12 +314,13 @@ def main() -> int:
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="Multiplier for per-task timeouts (e.g. 2.5 for slow thinking models)")
     ap.add_argument("--out", default="", help="Write JSON report to this path")
     ap.add_argument("--compare", default="", help="Compare against a baseline JSON report")
+    ap.add_argument("--keep-failed-dir", default="", help="Preserve failed task workspaces under this directory for debugging")
     ap.add_argument("--list", action="store_true", help="List available eval tasks and exit")
     args = ap.parse_args()
 
     if args.list:
         for t in ALL_TASKS:
-            print(f"{t.id:22s} [{t.category:12s}] {t.description}")
+            print(f"{t.id:32s} [{t.category:12s}] {t.description}")
         return 0
 
     binary = Path(args.binary)
@@ -333,12 +357,20 @@ def main() -> int:
             return 2
         env["AGENT_API_KEY"] = val
 
+    keep_failed = Path(args.keep_failed_dir) if args.keep_failed_dir else None
     task_results = []
     for task in selected:
-        res = run_one_task(task, binary, env, use_mock=use_mock, timeout_scale=args.timeout_scale)
+        res = run_one_task(
+            task,
+            binary,
+            env,
+            use_mock=use_mock,
+            timeout_scale=args.timeout_scale,
+            keep_failed_dir=keep_failed,
+        )
         task_results.append(res)
         st = "PASS" if res["passed"] else "FAIL"
-        print(f"[{st}] {res['id']:22s} {res['elapsed_ms']:7.1f}ms  peak={res['peak_rss_mb']:.2f}MB  steps={res['tool_steps']}", flush=True)
+        print(f"[{st}] {res['id']:32s} {res['elapsed_ms']:7.1f}ms  peak={res['peak_rss_mb']:.2f}MB  steps={res['tool_steps']}", flush=True)
 
     passed = sum(1 for t in task_results if t["passed"])
     total = len(task_results)

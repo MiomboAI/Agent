@@ -302,5 +302,50 @@ fn ctl_check_and_promote_catch_broken_python_plugin_and_invalid_mcp_json() {
         "expected plugin-declared badtool.json in status workspace.files, got {status_json}"
     );
 
+    // 4. Non-executable declared entrypoint must fail `ctl check` and give a chmod hint on `ctl <tool>`,
+    //    and omitting a tool plugin prefix must suggest the owning plugin from plugin.json `commands`!
+    fs::write(
+        bad_plugin_dir.join("plugin.json"),
+        r#"{"name": "badtool", "kind": "tool", "entrypoints": {"ctl": "ctl"}, "commands": ["frobnicate"], "config_files": ["badtool.json"]}"#,
+    )
+    .expect("manifest with entrypoints+commands");
+    fs::set_permissions(&bad_ctl, fs::Permissions::from_mode(0o644)).expect("non-exec");
+
+    let non_exec_check = Command::new(&bin)
+        .args(["ctl", "check"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("non-exec ctl check");
+    assert!(!non_exec_check.status.success());
+    assert!(
+        String::from_utf8_lossy(&non_exec_check.stderr).contains("not executable"),
+        "expected non-executable error from ctl check, got: {}",
+        String::from_utf8_lossy(&non_exec_check.stderr)
+    );
+
+    let non_exec_call = Command::new(&bin)
+        .args(["ctl", "badtool", "frobnicate"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("non-exec call");
+    assert!(!non_exec_call.status.success());
+    assert!(
+        String::from_utf8_lossy(&non_exec_call.stderr).contains("chmod +x"),
+        "expected chmod +x hint, got: {}",
+        String::from_utf8_lossy(&non_exec_call.stderr)
+    );
+
+    let hint_out = Command::new(&bin)
+        .args(["ctl", "frobnicate"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("subcmd hint");
+    assert!(!hint_out.status.success());
+    let hint_err = String::from_utf8_lossy(&hint_out.stderr);
+    assert!(
+        hint_err.contains("agent ctl badtool frobnicate") && hint_err.contains("Tool plugins"),
+        "expected plugin-agnostic subcommand hint + tool listing, got: {hint_err}"
+    );
+
     let _ = fs::remove_dir_all(layout.root());
 }
