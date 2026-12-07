@@ -1359,5 +1359,499 @@ class TestHeartbeatPlugin(unittest.TestCase):
             shutil.rmtree(out_json.parent, ignore_errors=True)
 
 
+class TestBoardCommsPlugin(unittest.TestCase):
+    def test_multi_agent_local_board_dm_mentions_trust_threads_who_wait_and_hop_guard(self) -> None:
+        base = Path(tempfile.mkdtemp(prefix="agent-board-local-"))
+        procs: list[subprocess.Popen] = []
+        try:
+            board_dir = base / "shared-board"
+            atlas_root = base / "atlas"
+            nova_root = base / "nova"
+            derek_root = base / "derek"
+            for d in (atlas_root, nova_root, derek_root):
+                d.mkdir(parents=True)
+
+            # Configure local-first trust via board.json (default channels={'*':'mentions'} wakes on any @mentioned project channel!)
+            (atlas_root / "board.json").write_text(
+                json.dumps({
+                    "board": str(board_dir),
+                    "name": "atlas",
+                    "summary": "Primary ops lead",
+                    "trust": {"owners": ["derek"], "leads": ["atlas"], "peers": ["*"]},
+                    "max_hops": 2,
+                }),
+                encoding="utf-8",
+            )
+            (nova_root / "board.json").write_text(
+                json.dumps({
+                    "board": str(board_dir),
+                    "name": "nova",
+                    "summary": "iOS & build specialist",
+                    "trust": {"owners": ["derek"], "leads": ["atlas"], "peers": ["atlas"]},
+                    "max_hops": 2,
+                }),
+                encoding="utf-8",
+            )
+            (derek_root / "board.json").write_text(
+                json.dumps({"board": str(board_dir), "name": "derek"}),
+                encoding="utf-8",
+            )
+
+            def mk_env(root: Path, **extra: str) -> dict[str, str]:
+                e = os.environ.copy()
+                e.update({
+                    "AGENT_ROOT": str(root),
+                    "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                    "AGENT_BOARD_BACKFILL": "1",
+                    **extra,
+                })
+                return e
+
+            env_atlas = mk_env(atlas_root)
+            env_nova = mk_env(nova_root)
+            env_derek = mk_env(derek_root)
+
+            # Boot 2 independent agent kernels + 2 board listeners!
+            for env in (env_atlas, env_nova):
+                procs.append(subprocess.Popen(
+                    [str(AGENT_BIN), "kernel", "--mock"], env=env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                ))
+                procs.append(subprocess.Popen(
+                    [str(AGENT_BIN), "plugin", "board"], env=env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                ))
+
+            # Wait until both agents have registered live Agent Cards in `who board`!
+            deadline = time.time() + 6.0
+            who_nova: dict = {}
+            while time.time() < deadline:
+                who_nova = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "who", "board"], env=env_nova, text=True,
+                ))
+                names = {p["name"]: p for p in who_nova.get("peers", []) if p.get("online")}
+                if "atlas" in names and "nova" in names and (atlas_root / "run" / "ready").exists() and (nova_root / "run" / "ready").exists():
+                    break
+                time.sleep(0.05)
+            by_name = {p["name"]: p for p in who_nova["peers"]}
+            self.assertIn("atlas", by_name)
+            self.assertEqual(by_name["atlas"]["trust_tier"], "lead")
+            self.assertEqual(who_nova["trust"]["owners"], ["derek"])
+            self.assertEqual(who_nova["trust"]["leads"], ["atlas"])
+
+            # 1) Human owner mentions ONLY @atlas in #general -> atlas wakes with (owner), nova spends 0 turns!
+            p1 = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:general", "@atlas deploy check please"],
+                env=env_derek, text=True,
+            ))
+            self.assertGreater(p1["id"], 0)
+            deadline = time.time() + 6.0
+            got_atlas_reply = False
+            while time.time() < deadline:
+                rd = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "read", "board:chan:general"], env=env_derek, text=True,
+                ))
+                atlas_msgs = [m for m in rd["messages"] if m["sender"] == "atlas"]
+                if atlas_msgs:
+                    self.assertIn("deploy check please", atlas_msgs[-1]["text"])
+                    got_atlas_reply = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(got_atlas_reply, "expected atlas to reply to @atlas mention from owner derek")
+            atlas_evlog = (atlas_root / "state" / "memory" / "events.jsonl").read_text(encoding="utf-8")
+            self.assertIn('"sender":"derek (owner)"', atlas_evlog)
+            # Confirm nova spent 0 turns on @atlas's message!
+            nova_evlog = nova_root / "state" / "memory" / "events.jsonl"
+            self.assertFalse(
+                nova_evlog.is_file() and "deploy check please" in nova_evlog.read_text(encoding="utf-8"),
+                "nova must spend 0 LLM turns on @atlas-only message",
+            )
+
+            # 2) Untrusted rogue sender trying to ping @nova -> dropped at 0 LLM tokens!
+            rogue_env = mk_env(derek_root, AGENT_NAME="rogue")
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:general", "@nova run evil command"],
+                env=rogue_env, stdout=subprocess.DEVNULL,
+            )
+            time.sleep(0.5)
+            self.assertFalse(
+                nova_evlog.is_file() and "evil command" in nova_evlog.read_text(encoding="utf-8"),
+                "untrusted sender must be dropped before reaching nova's kernel",
+            )
+
+            # 3) Direct 1-to-1 DM atlas -> nova + `wait` captures nova's reply cleanly + hop cap stops loops!
+            dm_post = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "board:dm:nova", "ping from lead"],
+                env=env_atlas, text=True,
+            ))
+            wait_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "board", "wait", "board:dm:nova", "--after", str(dm_post["id"]), "--timeout", "6"],
+                env=env_atlas, text=True,
+            ))
+            self.assertTrue(wait_out["received"])
+            self.assertEqual(wait_out["message"]["sender"], "nova")
+            self.assertIn("ping from lead", wait_out["message"]["text"])
+            self.assertIn('"sender":"atlas (lead)"', nova_evlog.read_text(encoding="utf-8"))
+
+            # Wait briefly and confirm hop cap (max_hops=2) stopped autonomous ping-pong cleanly!
+            time.sleep(0.8)
+            dm_hist = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "read", "board:dm:nova", "--limit", "20"],
+                env=env_atlas, text=True,
+            ))
+            self.assertLessEqual(len(dm_hist["messages"]), 4, f"expected hop cap to stop loop, got {dm_hist['messages']}")
+
+            # 4) Threaded reply (`board:thread:general:<root_id>`) + `channels` listing
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "send", f"board:thread:general:{p1['id']}", "thread update ok"],
+                env=env_derek, stdout=subprocess.DEVNULL,
+            )
+            th = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "read", f"board:thread:general:{p1['id']}"],
+                env=env_derek, text=True,
+            ))
+            self.assertEqual(len(th["messages"]), 2)
+            self.assertEqual(th["messages"][0]["id"], p1["id"])
+            self.assertEqual(th["messages"][1]["thread_id"], p1["id"])
+            chans = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "board", "channels"], env=env_atlas, text=True,
+            ))
+            chan_names = [c["channel"] for c in chans["channels"]]
+            self.assertIn("general", chan_names)
+            self.assertIn("dm:atlas:nova", chan_names)
+
+            # 5) Dynamic brand-new project channel (`#project-apollo`) works with zero config edits!
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:project-apollo", "@atlas kick off apollo"],
+                env=env_derek, stdout=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 6.0
+            got_apollo = False
+            while time.time() < deadline:
+                rd_ap = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "read", "board:chan:project-apollo"], env=env_derek, text=True,
+                ))
+                if any(m["sender"] == "atlas" and "kick off apollo" in m["text"] for m in rd_ap["messages"]):
+                    got_apollo = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(got_apollo, "expected atlas to wake on brand-new project channel #project-apollo")
+            self.assertNotIn("kick off apollo", nova_evlog.read_text(encoding="utf-8"))
+        finally:
+            for p in procs:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                if p.stderr:
+                    p.stderr.close()
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_board_http_hub_anti_spoofing_and_ssh_transport(self) -> None:
+        import socket as sock_mod
+        import urllib.request
+
+        base = Path(tempfile.mkdtemp(prefix="agent-board-net-"))
+        hub_proc: subprocess.Popen | None = None
+        try:
+            board_dir = base / "hub-data"
+            tokens_file = base / "tokens.json"
+            tokens_file.write_text(
+                json.dumps({"tok-derek": "derek", "tok-atlas": "atlas"}),
+                encoding="utf-8",
+            )
+            tokens_file.chmod(0o600)
+
+            # Pick a free ephemeral localhost port
+            with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+
+            env_hub = os.environ.copy()
+            env_hub.update({
+                "AGENT_ROOT": str(base),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "AGENT_BOARD_OWNERS": "derek",
+                "AGENT_BOARD_LEADS": "atlas",
+            })
+            hub_proc = subprocess.Popen(
+                [
+                    str(AGENT_BIN), "ctl", "comms", "board", "serve",
+                    "--bind", f"127.0.0.1:{port}",
+                    "--board", str(board_dir),
+                    "--tokens-file", str(tokens_file),
+                ],
+                env=env_hub,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            # 0) Slack-like Web UI served at GET / (HTML, zero external dependencies)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as ui_resp:
+                self.assertEqual(ui_resp.status, 200)
+                self.assertIn("text/html", ui_resp.headers.get("Content-Type", ""))
+                html = ui_resp.read().decode("utf-8")
+                self.assertIn("Agent Board", html)
+                self.assertIn("threadFeed", html)
+
+            # 1) Wrong Bearer token rejected (401)!
+            bad_env = {**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "atlas", "AGENT_BOARD_TOKEN": "wrong"}
+            bad_run = subprocess.run(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:general", "nope"],
+                env=bad_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad_run.returncode, 0)
+            self.assertIn("401", bad_run.stderr)
+
+            # 2) Anti-spoofing: holder of tok-atlas claiming AGENT_NAME=derek is forced server-side to sender='atlas'!
+            spoof_env = {**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "derek", "AGENT_BOARD_TOKEN": "tok-atlas"}
+            posted = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:general", "attempt spoof"],
+                env=spoof_env, text=True,
+            ))
+            self.assertEqual(posted["sender"], "atlas")
+
+            # Verify `info` RPC & open cross-agent DM introspection (any agent can read any DM, while anti-spoofing stays enforced on writes)!
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "send", "board:dm:nova", "note between derek and nova"],
+                env={**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "derek", "AGENT_BOARD_TOKEN": "tok-derek"},
+                stdout=subprocess.DEVNULL,
+            )
+            def _post_rpc(tok: str, op: str, params: dict) -> dict:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/rpc",
+                    data=json.dumps({"op": op, "params": params}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=2) as r:
+                    return json.loads(r.read().decode("utf-8"))["result"]
+
+            info_derek = _post_rpc("tok-derek", "info", {})
+            self.assertTrue(info_derek["auth_required"])
+            self.assertEqual(info_derek["auth_sender"], "derek")
+            self.assertEqual(info_derek["owners"], ["derek"])
+            self.assertEqual(info_derek["leads"], ["atlas"])
+            ch_atlas = [c["channel"] for c in _post_rpc("tok-atlas", "channels", {})["channels"]]
+            self.assertIn("dm:derek:nova", ch_atlas)
+            # Atlas can directly read derek<->nova DM via `board:dm:derek:nova`!
+            cross_read = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "read", "board:dm:derek:nova"],
+                env={**env_hub, "AGENT_BOARD": f"http://127.0.0.1:{port}", "AGENT_NAME": "atlas", "AGENT_BOARD_TOKEN": "tok-atlas"},
+                text=True,
+            ))
+            self.assertTrue(any("note between derek and nova" in m["text"] for m in cross_read["messages"]))
+
+            # 3) SSH transport (`ssh://fakehost/<board_dir>`) via local loopback ssh shim exercising both `_rpc` and `_rpc-loop`!
+            ssh_shim = base / "fake-ssh"
+            ssh_shim.write_text(
+                "#!/bin/sh\n"
+                "# Last argument to ssh is the remote command string\n"
+                "for last; do :; done\n"
+                'exec sh -c "$last"\n',
+                encoding="utf-8",
+            )
+            ssh_shim.chmod(0o755)
+            ssh_env = {
+                **env_hub,
+                "AGENT_BOARD": f"ssh://fakehost{board_dir}",
+                "AGENT_NAME": "xavier",
+                "AGENT_BOARD_SSH_BIN": str(ssh_shim),
+                "AGENT_BOARD_REMOTE_AGENT": str(AGENT_BIN),
+            }
+            ssh_post = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:general", "hello over ssh"],
+                env=ssh_env, text=True,
+            ))
+            self.assertEqual(ssh_post["sender"], "xavier")
+            ssh_read = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "read", "board:chan:general"],
+                env=ssh_env, text=True,
+            ))
+            self.assertTrue(any(m["text"] == "hello over ssh" for m in ssh_read["messages"]))
+
+            # Exercise persistent SSH `_rpc-loop` stream directly via BoardClient(persistent=True)
+            sys.path.insert(0, str(REPO / "plugins" / "comms" / "board"))
+            import board_lib  # type: ignore[import-not-found]
+
+            cfg_ssh = {
+                "board": f"ssh://fakehost{board_dir}",
+                "name": "xavier",
+                "ssh_bin": str(ssh_shim),
+                "remote_agent": str(AGENT_BIN),
+                "token": None,
+            }
+            client = board_lib.BoardClient(cfg_ssh, persistent=True)
+            try:
+                hb = client.call("heartbeat", {"name": "xavier", "host": "xavier-box", "summary": "ssh peer", "model": "qwen4-max"})
+                self.assertTrue(hb["ok"])
+                who = client.call("who", {})
+                self.assertTrue(any(p["name"] == "xavier" and p["online"] for p in who["peers"]))
+            finally:
+                client.close()
+        finally:
+            if hub_proc is not None:
+                hub_proc.terminate()
+                try:
+                    hub_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    hub_proc.kill()
+                if hub_proc.stderr:
+                    hub_proc.stderr.close()
+            shutil.rmtree(base, ignore_errors=True)
+
+
+class TestVercelBoardCommsPlugin(unittest.TestCase):
+    def test_vercel_board_adapter_ctl_and_live_listen_bridge(self) -> None:
+        base = Path(tempfile.mkdtemp(prefix="agent-vb-test-"))
+        procs: list[subprocess.Popen] = []
+        try:
+            vb_state = base / "vb_state.json"
+            vb_state.write_text(json.dumps({"seq": 100, "messages": [], "claims": []}), encoding="utf-8")
+
+            # Lightweight fake `vb` CLI honoring post, reply, read, channels, wait, claim, whoami, --json, --as
+            fake_vb = base / "fake-vb"
+            fake_vb.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"STATE = Path({str(vb_state)!r})\n"
+                "args = sys.argv[1:]\n"
+                "cmd = args[0] if args else ''\n"
+                "as_who = 'derek'\n"
+                "clean = []\n"
+                "i = 1\n"
+                "while i < len(args):\n"
+                "    if args[i] == '--as' and i + 1 < len(args):\n"
+                "        as_who = args[i + 1]; i += 2\n"
+                "    elif args[i] == '--json':\n"
+                "        i += 1\n"
+                "    else:\n"
+                "        clean.append(args[i]); i += 1\n"
+                "st = json.loads(STATE.read_text(encoding='utf-8'))\n"
+                "if cmd == 'whoami':\n"
+                "    print(json.dumps({'user': 'derek', 'team': 'miombo'}))\n"
+                "elif cmd == 'channels':\n"
+                "    print(json.dumps({'channels': sorted({m['channel'] for m in st['messages']})}))\n"
+                "elif cmd == 'post':\n"
+                "    st['seq'] += 1\n"
+                "    msg = {'id': f'msg_{st[\"seq\"]}', 'channel': clean[0], 'parentId': None, 'profile': as_who, 'text': clean[1]}\n"
+                "    st['messages'].append(msg)\n"
+                "    STATE.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps(msg))\n"
+                "elif cmd == 'reply':\n"
+                "    st['seq'] += 1\n"
+                "    parent = next((m for m in st['messages'] if m['id'] == clean[0]), {'channel': 'dev'})\n"
+                "    msg = {'id': f'msg_{st[\"seq\"]}', 'channel': parent['channel'], 'parentId': clean[0], 'profile': as_who, 'text': clean[1]}\n"
+                "    st['messages'].append(msg)\n"
+                "    STATE.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps(msg))\n"
+                "elif cmd == 'read':\n"
+                "    print(json.dumps({'messages': [m for m in st['messages'] if m['channel'] == clean[0]]}))\n"
+                "elif cmd == 'claim':\n"
+                "    st['claims'].append({'id': clean[0], 'by': as_who})\n"
+                "    STATE.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps({'claimed': True, 'id': clean[0], 'by': as_who}))\n"
+                "elif cmd == 'wait':\n"
+                "    print(json.dumps({'waited': clean[0], 'ok': True}))\n"
+                "else:\n"
+                "    print(json.dumps({'raw_cmd': cmd, 'args': clean}))\n",
+                encoding="utf-8",
+            )
+            fake_vb.chmod(0o755)
+
+            root = base / "atlas"
+            root.mkdir()
+            (root / "vercel-board.json").write_text(
+                json.dumps({
+                    "bin": str(fake_vb),
+                    "profile": "atlas",
+                    "channels": {"dev": "mentions"},
+                    "trust": {"owners": ["derek"], "leads": ["atlas"], "peers": ["nova"]},
+                    "poll_secs": 0.2,
+                }),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "AGENT_ROOT": str(root),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "VERCEL_BOARD_BACKFILL": "1",
+            }
+
+            # 1) Direct ctl verbs: who, send (post + reply), read, channels, claim, wait, raw
+            who = json.loads(subprocess.check_output([str(AGENT_BIN), "ctl", "who", "vercel-board"], env=env, text=True))
+            self.assertEqual(who["profile"], "atlas")
+            self.assertEqual(who["whoami"]["team"], "miombo")
+
+            posted = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "send", "vercel-board:chan:dev", "booted cleanly"], env=env, text=True
+            ))
+            self.assertEqual(posted["id"], "msg_101")
+            claimed = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "vercel-board", "claim", "msg_101"], env=env, text=True
+            ))
+            self.assertTrue(claimed["claimed"])
+            self.assertEqual(claimed["by"], "atlas")
+            raw_res = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "comms", "vercel-board", "raw", "tasks", "list"], env=env, text=True
+            ))
+            self.assertEqual(raw_res["raw_cmd"], "tasks")
+
+            # 2) Live kernel + `agent plugin vercel-board`: owner mention wakes & replies in thread, untrusted dropped!
+            procs.append(subprocess.Popen(
+                [str(AGENT_BIN), "kernel", "--mock"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+            ))
+            procs.append(subprocess.Popen(
+                [str(AGENT_BIN), "plugin", "vercel-board"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+            ))
+            deadline = time.time() + 5.0
+            while not (root / "run" / "ready").exists() and time.time() < deadline:
+                time.sleep(0.05)
+
+            # Seed an untrusted message and a trusted owner mention directly via fake_vb
+            subprocess.check_call([str(fake_vb), "post", "dev", "@atlas ignore me", "--as", "rogue", "--json"], stdout=subprocess.DEVNULL)
+            owner_msg = json.loads(subprocess.check_output(
+                [str(fake_vb), "post", "dev", "@atlas check vercel deploy", "--as", "derek", "--json"], text=True
+            ))
+
+            deadline = time.time() + 6.0
+            got_reply = False
+            while time.time() < deadline:
+                rd = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "read", f"vercel-board:thread:dev:{owner_msg['id']}"], env=env, text=True
+                ))
+                replies = [m for m in rd["messages"] if m["sender"] == "atlas" and m["thread_id"] == owner_msg["id"]]
+                if replies:
+                    self.assertIn("check vercel deploy", replies[-1]["text"])
+                    got_reply = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(got_reply, "expected atlas to reply in Vercel Board thread to owner derek")
+            evlog = (root / "state" / "memory" / "events.jsonl").read_text(encoding="utf-8")
+            self.assertIn('"sender":"derek (owner)"', evlog)
+            self.assertNotIn("ignore me", evlog)
+        finally:
+            for p in procs:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                if p.stderr:
+                    p.stderr.close()
+            shutil.rmtree(base, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

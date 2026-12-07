@@ -7,9 +7,10 @@
 use crate::engine::{Engine, TurnRequest};
 use crate::error::Result;
 use crate::store::{
-    create_private_dirs, iso_utc, next_id, now_ms, replace_symlink_atomic, write_json_atomic,
-    write_private_atomic, Address, Event, EventKind, EventLog, InboxSpool, Layout, LogDirection,
-    NewMemoryEntry, Outbound, OutboxSpool, SpooledEvent, ThreadRecord, ThreadStore, TimerStore,
+    create_private_dirs, discover_plugins, discover_tool_plugins, iso_utc, next_id, now_ms,
+    replace_symlink_atomic, write_json_atomic, write_private_atomic, Address, Event, EventKind,
+    EventLog, InboxSpool, Layout, LogDirection, NewMemoryEntry, Outbound, OutboxSpool, PluginKind,
+    SpooledEvent, ThreadRecord, ThreadStore, TimerStore,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -34,17 +35,14 @@ const STREAM_MIN_CHARS: usize = 40;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`; `agent` is on `PATH`).
-- Direct work & detached workers: handle quick reads/edits/commands directly (`read`/`edit`/`write`/`bash`); run long, parallel, or interactive work via `agent ctl workers`:
-  - `spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--idle-alert SECS]` — runs any CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached; alerts when blocked and wakes your inbox on completion (no polling; workers can push mid-run signals via `agent ctl event`)
-  - `run | list [--running|--blocked|--done] | peek | read | send <name> <text> | kill`
-- Memory (3-tier): L2 verbatim `$AGENT_ROOT/state/memory/events.jsonl`; L1 FTS5/SQL `agent ctl memory search|read|sessions|sql|describe` (verify past facts against L2); L0 optional `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`).
-- Skills & MCP (`agent ctl capabilities`): `skills [query]`, `skill <name>`, `mcps`, `verify [server]`, `mcp-tools <server>`, `mcp-call <server> <tool> '<json>'`, `doctor` (file-native `$AGENT_ROOT/skills/` and `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` expansion; stdio & HTTP).
-- Control, Heartbeat & Self-Modification (`agent ctl`):
-  - `status` (live self-introspection: engine, model, binary, `source_dir`, rollback state, workspace files, env key names, worker counts; zero secrets)
-  - `send <other-addr> <text>` (for OTHER channels only; your final reply posts directly to `AGENT_ADDR`) / `read <addr>` / `who <plugin>` / `event --text <msg>`
+- Direct tools: handle quick reads/edits/commands directly (`read`/`edit`/`write`/`bash`).
+- Memory: every turn is logged verbatim to `$AGENT_ROOT/state/memory/events.jsonl`; optional tiny L0 cache in `$AGENT_ROOT/memory.md` (cite `[seq N]`).
+- Microkernel control & open introspection (`agent ctl`):
+  - `status` (live engine, model, binary, `source_dir`, active turns, rollback state, workspace files, env key names; zero secrets)
+  - `sessions [--active]` / `session <addr|session_id> [--tail N]` (open cross-session visibility across all threads, transcripts & tool history)
+  - `send <other-addr> <text>` (for OTHER channels only; your final reply posts directly to `AGENT_ADDR`) / `read <addr>` / `who <plugin>` / `comms <plugin> ...` / `event --text <msg>`
   - `wake <secs> <prompt> [--addr A] [--every S]` / `timers` / `cancel-timer <id>`
-  - `heartbeat status|check|pause|resume` (unified diff-gated worker watchdog + zero-LLM `when:`/`watch:` probes in `HEARTBEAT.md`)
-  - `check` (verify binary selftest + all Python plugins + MCP JSON) / `promote <bin> [--addr A] [--note N]` (safe reload with automatic Layer 0 rollback)
+  - `check` (verify binary selftest + all Python plugins + declared JSON configs) / `promote <bin> [--addr A] [--note N]` (safe reload with automatic Layer 0 rollback)
 - Your final reply posts directly to `AGENT_ADDR`.";
 
 /// Clean exit reason from [`run_kernel`].
@@ -56,9 +54,20 @@ pub enum KernelExit {
     Reload,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct ActiveTurn {
+    addr: Address,
+    sender: String,
+    kind: EventKind,
+    started_ms: u64,
+    queued: usize,
+    prompt_preview: String,
+}
+
 struct QueueState {
     queues: HashMap<Address, VecDeque<SpooledEvent>>,
     active: HashSet<Address>,
+    running: HashMap<Address, ActiveTurn>,
     in_flight_files: HashSet<PathBuf>,
     accepting: bool,
 }
@@ -72,6 +81,7 @@ struct KernelCore {
     timers: TimerStore,
     event_log: EventLog,
     state: Mutex<QueueState>,
+    active_file_lock: Mutex<()>,
     drained: Condvar,
     current_exe: String,
     path_with_shim: String,
@@ -107,7 +117,39 @@ impl KernelCore {
                 thread::spawn(move || core.run_address_worker(addr));
             }
         }
+        if enqueued {
+            self.write_active_snapshot();
+        }
         enqueued
+    }
+
+    fn write_active_snapshot(&self) {
+        // Serialize (snapshot -> atomic rename) so an older snapshot can never overwrite a newer one.
+        let _file_guard = self
+            .active_file_lock
+            .lock()
+            .expect("active file lock poisoned");
+        let mut turns: Vec<ActiveTurn> = {
+            let guard = self.state.lock().expect("queue lock poisoned");
+            guard
+                .running
+                .iter()
+                .map(|(addr, info)| {
+                    let mut snap = info.clone();
+                    snap.queued = guard.queues.get(addr).map_or(0, VecDeque::len);
+                    snap
+                })
+                .collect()
+        };
+        turns.sort_by_key(|t| (t.started_ms, t.addr.clone()));
+        let _ = write_json_atomic(
+            &self.layout.active_turns_path(),
+            &json!({
+                "pid": std::process::id(),
+                "updated_ms": now_ms(),
+                "active": turns,
+            }),
+        );
     }
 
     fn fire_due_timers(&self) -> bool {
@@ -169,13 +211,31 @@ impl KernelCore {
                 item
             };
             if let Some(spooled) = next {
+                {
+                    let mut guard = self.state.lock().expect("queue lock poisoned");
+                    let preview: String = spooled.event.text.chars().take(160).collect();
+                    let queued = guard.queues.get(&addr).map_or(0, VecDeque::len);
+                    guard.running.insert(
+                        addr.clone(),
+                        ActiveTurn {
+                            addr: addr.clone(),
+                            sender: spooled.event.sender.clone(),
+                            kind: spooled.event.kind,
+                            started_ms: now_ms(),
+                            queued,
+                            prompt_preview: preview,
+                        },
+                    );
+                }
+                self.write_active_snapshot();
                 self.process_one(&spooled);
                 self.inbox.complete(&spooled.path);
-                self.state
-                    .lock()
-                    .expect("queue lock poisoned")
-                    .in_flight_files
-                    .remove(&spooled.path);
+                {
+                    let mut guard = self.state.lock().expect("queue lock poisoned");
+                    guard.running.remove(&addr);
+                    guard.in_flight_files.remove(&spooled.path);
+                }
+                self.write_active_snapshot();
             }
         }
     }
@@ -317,7 +377,7 @@ impl KernelCore {
             let system = fs::read_to_string(self.layout.system_path())
                 .ok()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
+                .unwrap_or_else(|| compose_default_system_prompt(&self.layout));
             sys_sections.push(system.trim().to_string());
             if let Ok(hot_cache) = fs::read_to_string(self.layout.memory_cache_path()) {
                 let trimmed = hot_cache.trim();
@@ -452,9 +512,11 @@ pub fn run_kernel(
         state: Mutex::new(QueueState {
             queues: HashMap::new(),
             active: HashSet::new(),
+            running: HashMap::new(),
             in_flight_files: HashSet::new(),
             accepting: true,
         }),
+        active_file_lock: Mutex::new(()),
         drained: Condvar::new(),
         current_exe,
         path_with_shim,
@@ -515,7 +577,34 @@ pub fn run_kernel(
 
     let _ = fs::remove_file(layout.ready_path());
     core.wait_for_drain(DRAIN_TIMEOUT);
+    let _ = fs::remove_file(layout.active_turns_path());
     Ok(exit)
+}
+
+/// Compose the default system prompt from microkernel primitives plus any `prompt_hint`
+/// strings declared by discovered tool and comms plugins in their `plugin.json` manifests.
+fn compose_default_system_prompt(layout: &Layout) -> String {
+    let mut hints: Vec<String> = Vec::new();
+    let mut plugins = discover_tool_plugins(layout);
+    plugins.extend(discover_plugins(layout, PluginKind::Comms));
+    for plugin in plugins {
+        if let Some(hint) = plugin
+            .manifest
+            .get("prompt_hint")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            hints.push(format!("- {hint}"));
+        }
+    }
+    if hints.is_empty() {
+        return DEFAULT_SYSTEM_PROMPT.to_string();
+    }
+    format!(
+        "{DEFAULT_SYSTEM_PROMPT}\n\n[Discovered Plugins]\n{}",
+        hints.join("\n")
+    )
 }
 
 /// Strip `<think>...</think>` reasoning blocks (case-insensitive) from model output.

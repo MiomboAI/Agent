@@ -197,6 +197,28 @@ impl ThreadStore {
     pub fn count(&self) -> usize {
         list_sorted_json(&self.dir).map(|v| v.len()).unwrap_or(0)
     }
+
+    /// List all stored thread records sorted by most recently updated first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be read.
+    pub fn list(&self) -> Result<Vec<ThreadRecord>> {
+        let mut out = Vec::new();
+        for path in list_sorted_json(&self.dir)? {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(rec) = serde_json::from_str::<ThreadRecord>(&raw) {
+                    out.push(rec);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.updated_ms
+                .cmp(&a.updated_ms)
+                .then_with(|| a.addr.cmp(&b.addr))
+        });
+        Ok(out)
+    }
 }
 
 /// One durable wake-up timer stored as its own file in `state/timers/`.

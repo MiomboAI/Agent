@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Hosted Vercel Board control CLI (`agent ctl send|read|who|comms vercel-board ...`)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+sys.path.insert(0, str(_HERE.parents[1] / "lib"))
+
+from agent_plugin import agent_root
+from vb_lib import classify_sender, extract_messages, load_vb_config, parse_vb_addr, run_vb
+
+
+def emit(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(
+            "Usage: agent ctl comms vercel-board <send|read|who|channels|wait|claim|raw> [args]\n"
+            "  send <vercel-board:chan:C|vercel-board:thread:C:ID> <text...>\n"
+            "  read <addr> [--limit N]\n"
+            "  who\n"
+            "  channels\n"
+            "  wait <channel-or-id> [--after ID] [--timeout 30m]\n"
+            "  claim <task-id> [args...]\n"
+            "  raw <vb-args...>"
+        )
+        return 0
+    cmd, rest = args[0], args[1:]
+    try:
+        cfg = load_vb_config(agent_root())
+        if cmd == "send":
+            if len(rest) < 2:
+                raise ValueError("usage: agent ctl send vercel-board:<chan:C|thread:C:ID> <text...>")
+            ch, thread_id = parse_vb_addr(rest[0])
+            text = " ".join(rest[1:]).strip()
+            argv = (
+                ["reply", thread_id, text, "--json", "--as", cfg["profile"]]
+                if thread_id
+                else ["post", ch, text, "--json", "--as", cfg["profile"]]
+            )
+            emit(run_vb(cfg, argv))
+        elif cmd == "read":
+            if not rest:
+                raise ValueError("usage: agent ctl read vercel-board:<chan:C|thread:C:ID> [--limit N]")
+            ch, thread_id = parse_vb_addr(rest[0])
+            limit = 30
+            if len(rest) >= 3 and rest[1] == "--limit":
+                limit = max(1, int(rest[2]))
+            msgs = extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch)
+            if thread_id:
+                msgs = [m for m in msgs if m["id"] == thread_id or m.get("thread_id") == thread_id]
+            msgs = msgs[-limit:]
+            for m in msgs:
+                m["trust_tier"] = classify_sender(cfg, m["sender"]) or "untrusted"
+            emit({"channel": ch, "thread_id": thread_id, "messages": msgs})
+        elif cmd == "who":
+            whoami = run_vb(cfg, ["whoami", "--json"])
+            emit({
+                "profile": cfg["profile"],
+                "bin": cfg["bin"],
+                "whoami": whoami,
+                "trust": {"owners": cfg["owners"], "leads": cfg["leads"], "peers": cfg["peers"]},
+                "channels": cfg["channels"],
+            })
+        elif cmd == "channels":
+            emit(run_vb(cfg, ["channels", "--json"]))
+        elif cmd == "wait":
+            if not rest:
+                raise ValueError("usage: agent ctl comms vercel-board wait <channel-or-id> [--after ID] [--timeout 30m]")
+            emit(run_vb(cfg, ["wait", *rest, "--json"], timeout=None))
+        elif cmd == "claim":
+            if not rest:
+                raise ValueError("usage: agent ctl comms vercel-board claim <task-id> [args...]")
+            emit(run_vb(cfg, ["claim", *rest, "--json", "--as", cfg["profile"]]))
+        elif cmd == "raw":
+            if not rest:
+                raise ValueError("usage: agent ctl comms vercel-board raw <vb-args...>")
+            emit(run_vb(cfg, rest))
+        else:
+            raise ValueError(f"unknown vercel-board command: {cmd}")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"vercel-board: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

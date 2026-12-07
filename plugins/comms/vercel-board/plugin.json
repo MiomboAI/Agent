@@ -1,0 +1,22 @@
+{
+  "name": "vercel-board",
+  "kind": "comms",
+  "runtime": "python3",
+  "description": "Hosted Vercel Board (@vercel/board / `vb`) comms adapter bridging channels, threads, wait, claim, and raw `vb` commands with local-first trust tiers (owner/lead/peer) and zero-token @mention gating",
+  "entrypoints": {
+    "listen": "listen",
+    "ctl": "ctl"
+  },
+  "config_files": ["vercel-board.json"],
+  "env": [
+    "VERCEL_BOARD_BIN",
+    "VERCEL_BOARD_PROFILE",
+    "VERCEL_BOARD_CHANNELS",
+    "VERCEL_BOARD_OWNERS",
+    "VERCEL_BOARD_LEADS",
+    "VERCEL_BOARD_PEERS",
+    "VERCEL_BOARD_CWD",
+    "VERCEL_BOARD_POLL_SECS"
+  ],
+  "prompt_hint": "Hosted Vercel Board (`vercel-board` comms plugin wrapping `vb`): `send vercel-board:chan:<ch>|vercel-board:thread:<ch>:<id> <text>`, `read <addr>`, `who vercel-board`, `comms vercel-board channels|wait|claim|raw ...`."
+}

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Board comms control CLI (`agent ctl send|read|who|comms board ...`).
+
+Standard comms verbs:
+  - send <board:dm:P|board:chan:C|board:thread:C:ID> <text...>
+  - read <addr> [--limit N] [--after ID]
+  - who
+
+Board verbs (`agent ctl comms board ...`):
+  - channels
+  - wait <addr> [--after ID] [--timeout SECS]
+  - serve [--bind HOST:PORT] [--board DIR] [--token TOK] [--tokens-file PATH]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+sys.path.insert(0, str(_HERE.parents[1] / "lib"))
+
+from agent_plugin import agent_root
+from board_lib import (
+    BoardClient,
+    LocalBoardStore,
+    classify_sender,
+    load_board_config,
+    parse_board_addr,
+    serve_http,
+)
+
+
+def emit(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def _run_rpc_once(board_dir: Path) -> int:
+    store = LocalBoardStore(board_dir)
+    raw = sys.stdin.readline()
+    try:
+        req = json.loads(raw)
+        res = store.dispatch(str(req.get("op") or ""), dict(req.get("params") or {}))
+        print(json.dumps({"ok": True, "result": res}, ensure_ascii=False), flush=True)
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+        return 0
+
+
+def _run_rpc_loop(board_dir: Path) -> int:
+    store = LocalBoardStore(board_dir)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            res = store.dispatch(str(req.get("op") or ""), dict(req.get("params") or {}))
+            print(json.dumps({"ok": True, "result": res}, ensure_ascii=False), flush=True)
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+    return 0
+
+
+def cmd_send(cfg: dict[str, Any], args: list[str]) -> None:
+    if len(args) < 2:
+        raise ValueError("usage: agent ctl send board:<dm:peer|chan:name|thread:name:id> <text...>")
+    channel, thread_id = parse_board_addr(args[0], cfg["name"])
+    text = " ".join(args[1:]).strip()
+    client = BoardClient(cfg)
+    try:
+        msg = client.call("post", {"channel": channel, "thread_id": thread_id, "sender": cfg["name"], "text": text})
+    finally:
+        client.close()
+    emit(msg)
+
+
+def cmd_read(cfg: dict[str, Any], args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: agent ctl read board:<dm:peer|chan:name|thread:name:id> [--limit N] [--after ID]")
+    channel, thread_id = parse_board_addr(args[0], cfg["name"])
+    limit, after_id, i = 30, 0, 1
+    while i < len(args):
+        if args[i] == "--limit" and i + 1 < len(args):
+            limit = int(args[i + 1])
+            i += 2
+        elif args[i] in ("--after", "--cursor") and i + 1 < len(args):
+            after_id = int(args[i + 1])
+            i += 2
+        else:
+            raise ValueError(f"unknown read option: {args[i]}")
+    client = BoardClient(cfg)
+    try:
+        res = client.call("read", {"channel": channel, "thread_id": thread_id, "after_id": after_id, "limit": limit})
+    finally:
+        client.close()
+    for m in res.get("messages") or []:
+        m["trust_tier"] = classify_sender(cfg, str(m.get("sender") or "")) or "untrusted"
+    emit(res)
+
+
+def cmd_who(cfg: dict[str, Any]) -> None:
+    client = BoardClient(cfg)
+    try:
+        res = client.call("who", {})
+    finally:
+        client.close()
+    peers = res.get("peers") or []
+    for p in peers:
+        p["trust_tier"] = classify_sender(cfg, str(p.get("name") or "")) or "untrusted"
+    emit({
+        "me": cfg["name"],
+        "board": cfg["board"],
+        "trust": {"owners": cfg["owners"], "leads": cfg["leads"], "peers": cfg["peers"]},
+        "channels": cfg["channels"],
+        "peers": peers,
+    })
+
+
+def cmd_channels(cfg: dict[str, Any]) -> None:
+    client = BoardClient(cfg)
+    try:
+        res = client.call("channels", {"me": cfg["name"]})
+    finally:
+        client.close()
+    emit(res)
+
+
+def cmd_wait(cfg: dict[str, Any], args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: agent ctl comms board wait <addr> [--after ID] [--timeout SECS]")
+    channel, thread_id = parse_board_addr(args[0], cfg["name"])
+    after_id: int | None = None
+    timeout_secs, i = 60.0, 1
+    while i < len(args):
+        if args[i] == "--after" and i + 1 < len(args):
+            after_id = int(args[i + 1])
+            i += 2
+        elif args[i] == "--timeout" and i + 1 < len(args):
+            timeout_secs = max(0.2, float(args[i + 1]))
+            i += 2
+        else:
+            raise ValueError(f"unknown wait option: {args[i]}")
+
+    client = BoardClient(cfg, persistent=True)
+    try:
+        if after_id is None:
+            after_id = int(client.call("read", {"channel": channel, "thread_id": thread_id, "limit": 1}).get("last_id") or 0)
+        deadline = time.monotonic() + timeout_secs
+        while time.monotonic() < deadline:
+            res = client.call("read", {"channel": channel, "thread_id": thread_id, "after_id": after_id, "limit": 20})
+            for m in res.get("messages") or []:
+                after_id = max(after_id, int(m.get("id") or 0))
+                if str(m.get("sender") or "").lower() != cfg["name"]:
+                    m["trust_tier"] = classify_sender(cfg, str(m.get("sender") or "")) or "untrusted"
+                    emit({"received": True, "message": m})
+                    return
+            time.sleep(0.25)
+        emit({"received": False, "timed_out": True, "last_id": after_id})
+        sys.exit(124)
+    finally:
+        client.close()
+
+
+def cmd_serve(root: Path, cfg: dict[str, Any], args: list[str]) -> int:
+    bind = os.environ.get("AGENT_BOARD_BIND", "127.0.0.1:7331")
+    board_dir = Path(cfg["board"]) if not cfg["board"].startswith(("http://", "https://", "ssh://")) else (root / "state" / "board")
+    token = cfg.get("token")
+    tokens_file = Path(os.environ["AGENT_BOARD_TOKENS_FILE"]) if os.environ.get("AGENT_BOARD_TOKENS_FILE") else None
+    i = 0
+    while i < len(args):
+        if args[i] == "--bind" and i + 1 < len(args):
+            bind = args[i + 1]
+            i += 2
+        elif args[i] == "--board" and i + 1 < len(args):
+            board_dir = Path(args[i + 1]).expanduser()
+            i += 2
+        elif args[i] == "--token" and i + 1 < len(args):
+            token = args[i + 1]
+            i += 2
+        elif args[i] == "--tokens-file" and i + 1 < len(args):
+            tokens_file = Path(args[i + 1]).expanduser()
+            i += 2
+        else:
+            raise ValueError(f"unknown serve option: {args[i]}")
+    return serve_http(
+        board_dir,
+        bind,
+        token=token,
+        tokens_file=tokens_file,
+        owners=cfg.get("owners"),
+        leads=cfg.get("leads"),
+    )
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(
+            "Usage: agent ctl comms board <send|read|who|channels|wait|serve> [args]\n"
+            "  send <board:dm:P|board:chan:C|board:thread:C:ID> <text...>\n"
+            "  read <addr> [--limit N] [--after ID]\n"
+            "  who\n"
+            "  channels\n"
+            "  wait <addr> [--after ID] [--timeout SECS]\n"
+            "  serve [--bind HOST:PORT] [--board DIR] [--token TOK] [--tokens-file PATH]"
+        )
+        return 0
+    cmd, rest = args[0], args[1:]
+    try:
+        if cmd == "_rpc":
+            if not rest:
+                raise ValueError("_rpc requires <board_dir>")
+            return _run_rpc_once(Path(rest[0]).expanduser())
+        if cmd == "_rpc-loop":
+            if not rest:
+                raise ValueError("_rpc-loop requires <board_dir>")
+            return _run_rpc_loop(Path(rest[0]).expanduser())
+
+        root = agent_root()
+        cfg = load_board_config(root)
+        if cmd == "send":
+            cmd_send(cfg, rest)
+        elif cmd == "read":
+            cmd_read(cfg, rest)
+        elif cmd == "who":
+            cmd_who(cfg)
+        elif cmd == "channels":
+            cmd_channels(cfg)
+        elif cmd == "wait":
+            cmd_wait(cfg, rest)
+        elif cmd == "serve":
+            return cmd_serve(root, cfg, rest)
+        else:
+            raise ValueError(f"unknown board command: {cmd}")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"board: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

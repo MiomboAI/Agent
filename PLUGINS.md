@@ -63,6 +63,27 @@ plugins/comms/telegram/
 - Supports `send <addr> <text...>`, `read <addr> [--limit N] [--cursor C]`, `who`, or any custom subcommands via `agent ctl comms <name> ...`.
 - Talks directly to the platform API—never tunneling through the kernel.
 
+### Plugin Manifest Metadata (`plugin.json`)
+
+The Rust microkernel is 100% plugin-agnostic. Any plugin may declare two optional fields in its `plugin.json`:
+- `"config_files": ["myplugin.json"]` — automatically surfaced in `agent ctl status`'s `workspace.files` and JSON-validated by `agent ctl check` / pre-promote (for `*.json` files).
+- `"prompt_hint": "..."` — dynamically appended to the agent's default system prompt (when `system.md` is not overridden) so the agent automatically knows how to use newly installed plugins with zero Rust changes.
+
+### Hosted Vercel Board Adapter (`plugins/comms/vercel-board/`)
+
+Thin pure-Python comms adapter wrapping Vercel's hosted `@vercel/board` (`vb` CLI) with the same local-first `owner`/`lead`/`peer` trust tiers and `@mention` zero-token gating:
+- Configure via `$AGENT_ROOT/vercel-board.json` or `VERCEL_BOARD_BIN` / `VERCEL_BOARD_PROFILE` / `VERCEL_BOARD_CHANNELS` / `VERCEL_BOARD_OWNERS` / `VERCEL_BOARD_LEADS`.
+- Standard comms verbs (`agent ctl send vercel-board:chan:<ch>|vercel-board:thread:<ch>:<id> <text>`, `read`, `who vercel-board`) plus `agent ctl comms vercel-board channels|wait|claim|raw <vb-args...>`.
+
+### Multi-Agent Messaging & Shared Board (`plugins/comms/board/`)
+
+Lightweight agent-to-agent DMs + Vercel Board–style group channels/threads (`agent plugin board`), backed by a 2-table SQLite WAL store (`messages` + `peers`) over **three transports** configured by one `AGENT_BOARD` URI (or `$AGENT_ROOT/board.json`):
+- **Same machine:** `AGENT_BOARD=/srv/agent-board` (direct SQLite WAL, 0 daemons, 0 ports)
+- **SSH-only remote:** `AGENT_BOARD=ssh://user@host/srv/agent-board` (0 open ports, persistent JSON-line RPC stream)
+- **Tailnet HTTP + Slack-like Web UI:** `AGENT_BOARD=http://100.x.y.z:7331` with `agent ctl comms board serve --bind 100.x.y.z:7331` (serves a self-contained zero-dependency Slack-like Web UI at `GET /` with channels, `+ New channel`, DMs, live Agents roster, right-hand Thread Drawer, and Bearer / `--tokens-file` auth)
+- **Addresses, dynamic channels & open visibility:** `board:dm:<peer>`, `board:dm:<a>:<b>`, `board:chan:<channel>`, `board:thread:<channel>:<id>`. Agents default to `*:mentions` so spinning up a brand-new project channel (`#project-apollo`) and tagging `@agent-b @agent-c` wakes them immediately with zero config changes while spending **0 LLM tokens** on unmentioned chatter. Read visibility is open across all channels and DMs (any agent can inspect any thread/DM), while anti-spoofing and local trust tiers strictly govern writes and authority.
+- **Local-first authority & zero-token hygiene:** Local `AGENT_BOARD_OWNERS` (human boss) > `AGENT_BOARD_LEADS` (coordinator) > `AGENT_BOARD_PEERS` (`*` or allowlist); receiving `listen` stamps `sender (owner|lead|peer)` locally, drops unlisted senders and unmentioned group chatter at **0 LLM tokens**, caps bot-to-bot hops (`AGENT_BOARD_MAX_HOPS=6`), and publishes live Agent Cards via `agent ctl who board`.
+
 ---
 
 ## 3. Standalone Tool Plugins (`plugins/<name>/ctl` and optional `listen`)

@@ -322,3 +322,220 @@ printf '{"response":"addr=%s last=%s","session_id":"plg-1"}\n' "$AGENT_ADDR" "$(
     assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Reload);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcripts() {
+    let layout = temp_layout("cross-session");
+    let hold_b = Arc::new(AtomicBool::new(true));
+    let entered_b = Arc::new(AtomicBool::new(false));
+
+    let engine = {
+        let hold_b = Arc::clone(&hold_b);
+        let entered_b = Arc::clone(&entered_b);
+        let sessions_dir = layout.sessions_dir();
+        Arc::new(MockEngine::from_fn(move |req| {
+            if req.prompt.contains("LONG_RUNNING_THREAD_B") {
+                entered_b.store(true, Ordering::SeqCst);
+                while hold_b.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                return Ok(TurnResult {
+                    response: "Thread B finished.".into(),
+                    session_id: Some("sess-beta".into()),
+                    served_model: Some("test-model".into()),
+                });
+            }
+            // Write a realistic ApiEngine session transcript for Thread A (including a tool call!)
+            agent::store::write_json_atomic(
+                &sessions_dir.join("sess-alpha.json"),
+                &serde_json::json!({
+                    "system": "sys",
+                    "messages": [
+                        { "role": "user", "content": "Inspect prod-db-2" },
+                        { "role": "tool", "tool_call_id": "c1", "content": "QUOTA_CODE=DISK-4091" },
+                        { "role": "assistant", "content": "Checked prod-db-2 cleanly." }
+                    ]
+                }),
+            )
+            .expect("write session");
+            Ok(TurnResult {
+                response: "Checked prod-db-2 cleanly.".into(),
+                session_id: Some("sess-alpha".into()),
+                served_model: Some("test-model".into()),
+            })
+        }))
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    let spool = InboxSpool::new(layout.inbox_dir());
+    let addr_a = Address::try_new("slack:channel:C1:100").expect("addr a");
+    let addr_b = Address::try_new("slack:channel:C2:200").expect("addr b");
+
+    spool
+        .push(&Event {
+            id: "a1".into(),
+            addr: addr_a.clone(),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            text: "Inspect prod-db-2".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push a");
+    assert_eq!(
+        wait_outbox(&layout, "slack", 1, Duration::from_secs(5)).len(),
+        1
+    );
+
+    // Start long in-flight turn on Thread B.
+    spool
+        .push(&Event {
+            id: "b1".into(),
+            addr: addr_b.clone(),
+            kind: EventKind::Message,
+            sender: "alice".into(),
+            text: "LONG_RUNNING_THREAD_B work in progress".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push b");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered_b.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(entered_b.load(Ordering::SeqCst));
+
+    // From an unrelated third thread (`slack:dm:D9`), inspect ALL sessions (live + completed)!
+    let list_out = Command::new(agent_bin())
+        .args(["ctl", "sessions"])
+        .env("AGENT_ROOT", layout.root())
+        .env("AGENT_ADDR", "slack:dm:D9")
+        .output()
+        .expect("ctl sessions");
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("sessions json");
+    assert_eq!(list_json["active_count"], 1);
+    assert_eq!(list_json["total"], 2);
+    let sess_arr = list_json["sessions"].as_array().expect("sessions array");
+    // Active turn sorts first!
+    assert_eq!(sess_arr[0]["addr"], "slack:channel:C2:200");
+    assert_eq!(sess_arr[0]["in_flight"], true);
+    assert_eq!(sess_arr[0]["in_flight_sender"], "alice");
+    assert!(sess_arr[0]["in_flight_preview"]
+        .as_str()
+        .unwrap_or("")
+        .contains("LONG_RUNNING_THREAD_B"));
+
+    // Inspect Thread A's full transcript (including tool output) by addr AND by session_id!
+    for target in ["slack:channel:C1:100", "sess-alpha"] {
+        let det_out = Command::new(agent_bin())
+            .args(["ctl", "session", target, "--tail", "10"])
+            .env("AGENT_ROOT", layout.root())
+            .output()
+            .expect("ctl session");
+        assert!(
+            det_out.status.success(),
+            "session {target} failed: {}",
+            String::from_utf8_lossy(&det_out.stderr)
+        );
+        let det: Value = serde_json::from_slice(&det_out.stdout).expect("session json");
+        assert_eq!(det["addr"], "slack:channel:C1:100");
+        assert_eq!(det["session_id"], "sess-alpha");
+        assert_eq!(det["transcript_total"], 3);
+        assert!(det["transcript"].to_string().contains("DISK-4091"));
+        assert_eq!(det["recent_events"].as_array().map_or(0, Vec::len), 2);
+    }
+
+    // Release Thread B and verify `active_count` returns to 0!
+    hold_b.store(false, Ordering::SeqCst);
+    assert_eq!(
+        wait_outbox(&layout, "slack", 2, Duration::from_secs(5)).len(),
+        2
+    );
+    let active_after = Command::new(agent_bin())
+        .args(["ctl", "sessions", "--active"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("ctl sessions --active");
+    let after_json: Value = serde_json::from_slice(&active_after.stdout).expect("json");
+    assert_eq!(after_json["active_count"], 0);
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() {
+    let layout = temp_layout("plugin-hints");
+    let custom_dir = layout.root().join("plugins").join("customtool");
+    create_private_dirs(&custom_dir).expect("mkdir");
+    fs::write(
+        custom_dir.join("plugin.json"),
+        r#"{"name":"customtool","kind":"tool","prompt_hint":"Custom widget (`agent ctl customtool ping`): dynamic test hint."}"#,
+    )
+    .expect("manifest");
+
+    let seen_sys = Arc::new(Mutex::new(String::new()));
+    let engine = {
+        let seen_sys = Arc::clone(&seen_sys);
+        Arc::new(MockEngine::from_fn(move |req| {
+            if let Some(sys) = req.system {
+                *seen_sys.lock().expect("sys") = sys.to_string();
+            }
+            Ok(TurnResult {
+                response: "ok".into(),
+                session_id: Some("s1".into()),
+                served_model: None,
+            })
+        }))
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "h1".into(),
+            addr: Address::try_new("cli:hints").expect("addr"),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            text: "hi".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push");
+    assert_eq!(
+        wait_outbox(&layout, "cli", 1, Duration::from_secs(5)).len(),
+        1
+    );
+
+    let sys = seen_sys.lock().expect("sys").clone();
+    assert!(
+        sys.contains("[Discovered Plugins]") && sys.contains("agent ctl customtool ping"),
+        "expected dynamic plugin prompt_hint in default system prompt, got:\n{sys}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
