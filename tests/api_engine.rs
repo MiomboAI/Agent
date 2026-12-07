@@ -786,6 +786,7 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
             session_id: Some(sid.clone()),
             last_model: Some("claude-sonnet-5-5".into()),
             updated_ms: now_ms(),
+            usage: None,
         })
         .expect("save thread");
 

@@ -99,21 +99,25 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
                     response: "  ".into(),
                     session_id: None,
                     served_model: None,
+                    usage: None,
                 }),
                 1 => Ok(TurnResult {
                     response: "Noted: Blue Bottle latte preference.".into(),
                     session_id: Some("sess-42".into()),
                     served_model: Some("neon".into()),
+                    usage: None,
                 }),
                 2 => Ok(TurnResult {
                     response: "SILENCE".into(),
                     session_id: Some("sess-42".into()),
                     served_model: None,
+                    usage: None,
                 }),
                 _ => Ok(TurnResult {
                     response: "Second visible reply.".into(),
                     session_id: Some("sess-42".into()),
                     served_model: None,
+                    usage: None,
                 }),
             }
         }))
@@ -345,6 +349,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
                     response: "Thread B finished.".into(),
                     session_id: Some("sess-beta".into()),
                     served_model: Some("test-model".into()),
+                    usage: None,
                 });
             }
             // Write a realistic ApiEngine session transcript for Thread A (including a tool call!)
@@ -364,6 +369,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
                 response: "Checked prod-db-2 cleanly.".into(),
                 session_id: Some("sess-alpha".into()),
                 served_model: Some("test-model".into()),
+                usage: None,
             })
         }))
     };
@@ -514,6 +520,7 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
                 response: "ok".into(),
                 session_id: Some("s1".into()),
                 served_model: None,
+                usage: None,
             })
         }))
     };
@@ -584,6 +591,149 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
     assert!(
         sys2.contains("Opt-in comms hint"),
         "configured comms plugin must appear in default system prompt, got:\n{sys2}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn plugin_engine_accumulates_usage_telemetry_and_honors_mid_turn_cancel() {
+    use agent::ctl::{dispatch_ctl, CtlDispatch};
+    use std::os::unix::fs::PermissionsExt;
+
+    let layout = temp_layout("plugin_usage_cancel");
+    layout.ensure_dirs().expect("dirs");
+
+    let eng_script = layout.root().join("fake_usage_engine.py");
+    fs::write(
+        &eng_script,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+prompt = sys.stdin.read()
+if "SLEEP_FOR_CANCEL" in prompt:
+    time.sleep(15)
+    print(json.dumps({"response": "should have been cancelled"}))
+else:
+    print(json.dumps({
+        "response": "telemetry-ok",
+        "session_id": "cli-sess-1",
+        "served_model": "fake-cli-model",
+        "usage": {"input_tokens": 1000, "output_tokens": 250, "cache_read_tokens": 500, "cost_usd": 0.0025},
+    }))
+"#,
+    )
+    .expect("write fake engine");
+    fs::set_permissions(&eng_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let engine: Arc<dyn Engine> = Arc::new(PluginEngine::new(
+        &eng_script,
+        Vec::new(),
+        Duration::from_secs(20),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+
+    let inbox = InboxSpool::new(layout.inbox_dir());
+    let addr = Address::try_new("cli:usage").expect("addr");
+    for n in 1..=2 {
+        inbox
+            .push(&Event {
+                id: format!("u-{n}"),
+                addr: addr.clone(),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                trust: Some(TrustTier::Owner),
+                text: format!("ping {n}"),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut usage_ok = false;
+    while Instant::now() < deadline {
+        if let Ok(CtlDispatch::InProcess(raw)) =
+            dispatch_ctl(&layout, &["session".into(), "cli:usage".into()], None)
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if val["usage"]["turns"].as_u64() == Some(2) {
+                    assert_eq!(val["usage"]["input_tokens"].as_u64(), Some(2000));
+                    assert_eq!(val["usage"]["output_tokens"].as_u64(), Some(500));
+                    assert_eq!(val["usage"]["cache_read_tokens"].as_u64(), Some(1000));
+                    assert!(val["usage"]["cache_hit_pct"].as_f64().unwrap_or(0.0) > 30.0);
+                    assert!(
+                        (val["usage"]["cost_usd"].as_f64().unwrap_or(0.0) - 0.005).abs() < 1e-6
+                    );
+                    usage_ok = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        usage_ok,
+        "expected accumulated CLI usage telemetry across 2 turns"
+    );
+
+    // Push slow turn and cancel mid-flight via `agent ctl cancel` -> must abort subprocess group swiftly!
+    let cancel_addr = Address::try_new("cli:slow").expect("addr");
+    inbox
+        .push(&Event {
+            id: "slow-1".into(),
+            addr: cancel_addr,
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
+            text: "SLEEP_FOR_CANCEL".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push slow");
+
+    let active_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < active_deadline {
+        if let Ok(raw) = fs::read_to_string(layout.active_turns_path()) {
+            if raw.contains("cli:slow") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let cancel_t0 = Instant::now();
+    let _ = dispatch_ctl(&layout, &["cancel".into(), "cli:slow".into()], None).expect("cancel");
+
+    let mut got_cancel_reply = false;
+    while Instant::now() < cancel_t0 + Duration::from_secs(5) {
+        if let Ok(entries) = fs::read_dir(layout.outbox_dir("cli")) {
+            for ent in entries.flatten() {
+                if let Ok(raw) = fs::read_to_string(ent.path()) {
+                    if raw.contains("cli:slow") && raw.contains("cancelled") {
+                        got_cancel_reply = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if got_cancel_reply {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        got_cancel_reply && cancel_t0.elapsed() < Duration::from_secs(4),
+        "expected CLI plugin subprocess to abort swiftly on ctl cancel"
     );
 
     stop.store(true, Ordering::Relaxed);

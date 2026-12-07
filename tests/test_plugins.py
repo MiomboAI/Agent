@@ -1402,7 +1402,9 @@ class TestHeartbeatPlugin(unittest.TestCase):
             "broken_plugin_self_repair",
         ):
             self.assertIn(tid, listed)
-        self.assertEqual(len([ln for ln in listed.splitlines() if ln.strip()]), 25)
+        self.assertIn("slack_rich_outbound_all_types", listed)
+        self.assertIn("trust_peer_spoofing_defense", listed)
+        self.assertEqual(len([ln for ln in listed.splitlines() if ln.strip()]), 32)
         out_json = Path(tempfile.mkdtemp(prefix="agent-eval-smoke-")) / "report.json"
         try:
             proc = subprocess.run(
@@ -2041,6 +2043,265 @@ class TestClonePlugin(unittest.TestCase):
                         pass
                 time.sleep(0.3)
             shutil.rmtree(base, ignore_errors=True)
+
+
+class TestSlackRichMessagesAndInteractive(unittest.TestCase):
+    def test_rich_outbound_3step_upload_choices_reactions_and_inbound_enrichment(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
+        import inbound
+        import slack_lib
+
+        calls: list[tuple[str, Any]] = []
+        uploaded_blobs: list[bytes] = []
+
+        class MockSlack(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/api/users.list"):
+                    body = {
+                        "ok": True,
+                        "members": [
+                            {"id": "U0OWNER", "name": "derek", "profile": {"display_name": "Derek"}, "is_bot": False},
+                            {"id": "U0PEER1", "name": "geordi", "profile": {"display_name": "Geordi"}, "is_bot": True},
+                        ],
+                        "response_metadata": {"next_cursor": ""},
+                    }
+                    self._send_json(body)
+                elif self.path.startswith("/api/conversations.replies"):
+                    body = {
+                        "ok": True,
+                        "messages": [
+                            {"ts": "100.1", "user": "U0OWNER", "text": "Deploying release v3.1 to staging."},
+                            {"ts": "100.2", "user": "U0PEER1", "text": "Smoke checks green on staging."},
+                            {"ts": "100.3", "user": "U0OWNER", "text": "<@UBOT> please summarize"},
+                        ],
+                    }
+                    self._send_json(body)
+                elif self.path == "/files/private/notes.txt":
+                    raw = b"DEPLOYMENT_TOKEN=alpha-77\nstatus=ready\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif self.path == "/files/private/no-scope.png":
+                    html = b"<html><body>Sign in to Slack</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                else:
+                    self._send_json({"ok": False, "error": "not_found"}, status=404)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                if self.path == "/upload-target":
+                    uploaded_blobs.append(raw)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"OK")
+                    return
+                method = self.path.removeprefix("/api/")
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                payload: Any = json.loads(raw.decode("utf-8")) if "json" in ctype and raw else raw.decode("utf-8")
+                calls.append((method, payload))
+                if method == "files.getUploadURLExternal":
+                    host, port = self.server.server_address
+                    self._send_json({
+                        "ok": True,
+                        "upload_url": f"http://{host}:{port}/upload-target",
+                        "file_id": "F_EXT_001",
+                    })
+                elif method == "files.completeUploadExternal":
+                    self._send_json({"ok": True, "files": [{"id": "F_EXT_001"}]})
+                elif method == "chat.postMessage":
+                    self._send_json({"ok": True, "ts": "200.5", "channel": payload.get("channel")})
+                elif method == "chat.update":
+                    self._send_json({"ok": True, "ts": payload.get("ts")})
+                elif method == "chat.delete":
+                    self._send_json({"ok": True})
+                elif method == "chat.postEphemeral":
+                    self._send_json({"ok": True, "message_ts": "200.9"})
+                elif method == "chat.scheduleMessage":
+                    self._send_json({"ok": True, "scheduled_message_id": "Q_SCHED_1", "post_at": payload.get("post_at")})
+                elif method in ("reactions.add", "reactions.remove", "assistant.threads.setStatus"):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"ok": False, "error": "unknown_method"})
+
+            def _send_json(self, obj: dict[str, Any], status: int = 200) -> None:
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockSlack)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-slack-rich-"))
+        try:
+            host, port = srv.server_address
+            base_url = f"http://{host}:{port}/api"
+            api = slack_lib.SlackApi("xoxb-test", base_url=base_url)
+            target = slack_lib.SlackTarget("C0BRIDGE", "100.1")
+
+            # 1) 3-step file upload via files.getUploadURLExternal + completeUploadExternal
+            report_file = root / "report.md"
+            report_file.write_text("# Audit\nAll 11 agents healthy.\n", encoding="utf-8")
+            up_res = api.upload_file(target, report_file, title="Fleet Audit", initial_comment="Attached report")
+            self.assertEqual(up_res["file_id"], "F_EXT_001")
+            self.assertEqual(uploaded_blobs[-1], b"# Audit\nAll 11 agents healthy.\n")
+            methods = [m for m, _ in calls]
+            self.assertIn("files.getUploadURLExternal", methods)
+            self.assertIn("files.completeUploadExternal", methods)
+
+            # 2) Rich Block Kit post, choices, react/unreact, update, delete, ephemeral, schedule, status
+            api.post_rich(
+                target,
+                "Status summary",
+                blocks=[{"type": "header", "text": {"type": "plain_text", "text": "Fleet Health"}}],
+                attachments=[{"color": "#36a64f", "text": "11/11 online"}],
+            )
+            api.send_choices(target, "Ship v3.1 now?", ["Approve", "Hold"], addr="slack:channel:C0BRIDGE:100.1")
+            api.add_reaction("C0BRIDGE", "200.5", ":white_check_mark:")
+            api.remove_reaction("C0BRIDGE", "200.5", "white_check_mark")
+            api.update_message("C0BRIDGE", "200.5", "Updated")
+            api.post_ephemeral(target, "U0OWNER", "Only visible to Derek")
+            api.schedule_message(target, int(time.time()) + 300, "Scheduled reminder")
+            api.set_thread_status("C0BRIDGE", "100.1", "Thinking...", loading_messages=["Checking fleet..."])
+            api.delete_message("C0BRIDGE", "200.5")
+
+            # Verify choices button payload round-trips through route_slack_interaction!
+            choice_post = next(p for m, p in calls if m == "chat.postMessage" and any(b.get("type") == "actions" for b in p.get("blocks") or []))
+            btn_val = choice_post["blocks"][1]["elements"][0]["value"]
+            user_cache = inbound.SlackUserCache(api)
+            user_cache.refresh_bulk()
+            act_payload = {
+                "type": "block_actions",
+                "user": {"id": "U0OWNER", "name": "derek"},
+                "channel": {"id": "C0BRIDGE"},
+                "message": {"ts": "200.5", "thread_ts": "100.1"},
+                "actions": [{"type": "button", "action_id": "agent_choice_0", "action_ts": "201.1", "text": {"text": "Approve"}, "value": btn_val}],
+            }
+            routed_act = inbound.route_slack_interaction(
+                act_payload, "UBOT", "C0BRIDGE", set(), owner_ids={"U0OWNER"}, user_cache=user_cache
+            )
+            self.assertIsNotNone(routed_act)
+            act_ev, act_meta = routed_act
+            self.assertEqual(act_ev["addr"], "slack:channel:C0BRIDGE:100.1")
+            self.assertEqual(act_ev["trust"], "owner")
+            self.assertIn("Approve", act_ev["text"])
+            self.assertTrue(act_meta["is_choice"])
+
+            # 3) Inbound enrichment: resolved sender, mention annotation, private file download + missing-scope fallback,
+            #    attachment & Block Kit table/image extraction, AND first-mention mid-thread context!
+            raw_ev = {
+                "type": "app_mention",
+                "user": "U0OWNER",
+                "channel": "C0BRIDGE",
+                "ts": "100.3",
+                "thread_ts": "100.1",
+                "text": "<@UBOT> check <@U0PEER1>'s update",
+                "files": [
+                    {"id": "F1", "name": "notes.txt", "mimetype": "text/plain", "size": 39, "url_private_download": f"http://{host}:{port}/files/private/notes.txt"},
+                    {"id": "F2", "name": "shot.png", "mimetype": "image/png", "size": 500, "permalink": "https://slack.test/shot.png", "url_private_download": f"http://{host}:{port}/files/private/no-scope.png"},
+                ],
+                "attachments": [{"title": "PR #44", "title_link": "https://github.com/MiomboAI/Agent/pull/44", "text": "Rich Slack"}],
+                "blocks": [{"type": "image", "image_url": "https://img.test/chart.png", "alt_text": "latency chart"}],
+            }
+            routed = slack_lib.route_slack_event(raw_ev, "UBOT", "C0BRIDGE", set(), owner_ids={"U0OWNER"})
+            self.assertIsNotNone(routed)
+            norm, _, _ = routed
+            inbound.enrich_inbound_event(norm, raw_ev, root=root, api=api, user_cache=user_cache, bot_token="xoxb-test")
+            self.assertEqual(norm["sender"], "Derek (U0OWNER)")
+            self.assertEqual(norm["trust"], "owner")
+            self.assertIn("<@U0PEER1|Geordi>", norm["text"])
+            self.assertIn("DEPLOYMENT_TOKEN=alpha-77", norm["text"])
+            self.assertIn("files:read", norm["text"])
+            self.assertIn("PR #44", norm["text"])
+            self.assertIn("https://img.test/chart.png", norm["text"])
+            self.assertIn("Deploying release v3.1 to staging.", norm["text"])
+            # Downloaded file must exist with mode 0600
+            dl_files = list((root / "state" / "attachments" / "slack").glob("*-notes.txt"))
+            self.assertEqual(len(dl_files), 1)
+            self.assertEqual(dl_files[0].stat().st_mode & 0o777, 0o600)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
+    def test_workers_resolve_subagent_defaults_and_cross_engine_isolation(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("workers_ctl_mod", str(REPO / "plugins" / "workers" / "ctl"))
+        spec = importlib.util.spec_from_loader("workers_ctl_mod", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-subagent-"))
+        saved = {k: os.environ.get(k) for k in ("AGENT_ENGINE", "SUBAGENT_ENGINE", "SUBAGENT_MODEL", "SUBAGENT_EFFORT")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            (root / ".env").write_text(
+                "AGENT_ENGINE=claude\n"
+                "SUBAGENT_MODEL=claude-opus-5-5\n"
+                "SUBAGENT_EFFORT=xhigh\n",
+                encoding="utf-8",
+            )
+            # `auto` resolves to claude + inherits SUBAGENT_MODEL & SUBAGENT_EFFORT
+            eng, mdl, eff = mod.resolve_subagent_defaults(root, "auto", None, None)
+            self.assertEqual((eng, mdl, eff), ("claude", "claude-opus-5-5", "xhigh"))
+            # Explicit matching engine inherits SUBAGENT_* too
+            eng2, mdl2, eff2 = mod.resolve_subagent_defaults(root, "claude", None, None)
+            self.assertEqual((eng2, mdl2, eff2), ("claude", "claude-opus-5-5", "xhigh"))
+            # Explicit flags always win
+            eng3, mdl3, eff3 = mod.resolve_subagent_defaults(root, "claude", "claude-haiku", "low")
+            self.assertEqual((eng3, mdl3, eff3), ("claude", "claude-haiku", "low"))
+            # Cross-engine spawn MUST NOT inherit claude's SUBAGENT_MODEL!
+            eng4, mdl4, eff4 = mod.resolve_subagent_defaults(root, "codex", None, None)
+            self.assertEqual((eng4, mdl4, eff4), ("codex", None, None))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_extract_and_merge_usage_handles_all_cli_shapes(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "lib"))
+        import agent_plugin
+
+        u_pi = agent_plugin.extract_usage({"input": 800, "output": 120, "cacheRead": 600, "cost": {"total": 0.0012}})
+        self.assertEqual(u_pi, {"input_tokens": 800, "output_tokens": 120, "cache_read_tokens": 600, "cost_usd": 0.0012})
+        u_claude = agent_plugin.extract_usage(
+            {"input_tokens": 500, "output_tokens": 200, "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 300},
+            cost_usd=0.015,
+        )
+        self.assertEqual(
+            u_claude,
+            {"input_tokens": 500, "output_tokens": 200, "cache_read_tokens": 4000, "cache_write_tokens": 300, "cost_usd": 0.015},
+        )
+        acc: dict[str, Any] = {}
+        agent_plugin.merge_usage(acc, u_pi)
+        agent_plugin.merge_usage(acc, u_claude)
+        self.assertEqual(acc["input_tokens"], 1300)
+        self.assertEqual(acc["cache_read_tokens"], 4600)
+        self.assertAlmostEqual(acc["cost_usd"], 0.0162, places=6)
 
 
 if __name__ == "__main__":

@@ -122,6 +122,13 @@ def main() -> None:
             try:
                 event = json.loads(path.read_text(encoding="utf-8"))
             except Exception as exc:
+                # Allow non-atomic writers a brief grace window before discarding corrupt files.
+                try:
+                    age = time.time() - path.stat().st_mtime
+                except OSError:
+                    age = 1.0
+                if age < 0.5:
+                    continue
                 ws.record_audit("inbound_corrupt", file=path.name, error=str(exc))
                 path.unlink(missing_ok=True)
                 continue

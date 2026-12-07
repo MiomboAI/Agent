@@ -70,6 +70,36 @@ def read_rss_tree_kb(pid: int) -> int:
     return total
 
 
+def collect_usage_summary(root: Path) -> dict[str, Any] | None:
+    """Aggregate token/cache/cost usage persisted across `state/threads/*.json` or `state/sessions/*.json`."""
+    acc: dict[str, float] = {}
+    found = False
+    for folder in (root / "state" / "threads", root / "state" / "sessions"):
+        if not folder.is_dir():
+            continue
+        for f in folder.glob("*.json"):
+            try:
+                u = (json.loads(f.read_text(encoding="utf-8")) or {}).get("usage")
+            except Exception:
+                continue
+            if not isinstance(u, dict) or not u:
+                continue
+            found = True
+            for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+                if isinstance(u.get(k), (int, float)):
+                    acc[k] = acc.get(k, 0.0) + float(u[k])
+            if isinstance(u.get("cost_usd"), (int, float)):
+                acc["cost_usd"] = acc.get("cost_usd", 0.0) + float(u["cost_usd"])
+        if found:
+            break
+    if not found:
+        return None
+    out: dict[str, Any] = {k: int(v) for k, v in acc.items() if k != "cost_usd" and v > 0}
+    if acc.get("cost_usd", 0.0) > 0:
+        out["cost_usd"] = round(acc["cost_usd"], 6)
+    return out or None
+
+
 def count_session_tool_steps(root: Path) -> int | None:
     """Count total assistant tool-call turns persisted in `state/sessions/*.json` (direct-API engine)."""
     sdir = root / "state" / "sessions"
@@ -139,8 +169,11 @@ class IsolatedTaskHarness:
         wire_in = self.root / "state" / "sim" / "wire_in"
         wire_in.mkdir(parents=True, exist_ok=True)
         self._seq += 1
-        p = wire_in / f"{int(time.time()*1000):013d}-{self._seq:04d}.json"
-        p.write_text(json.dumps(ev), encoding="utf-8")
+        stem = f"{int(time.time()*1000):013d}-{self._seq:04d}"
+        tmp = wire_in / f".{stem}.{os.getpid()}.tmp"
+        p = wire_in / f"{stem}.json"
+        tmp.write_text(json.dumps(ev), encoding="utf-8")
+        os.replace(tmp, p)
 
     def send_dm_async(self, channel: str, text: str) -> tuple[int, float]:
         prev_count = len(self.channel_outs(channel))
@@ -254,6 +287,7 @@ def run_one_task(
             "tool_steps": count_session_tool_steps(root),
             "idle_rss_mb": round(idle_rss_kb / 1024.0, 2),
             "peak_rss_mb": round(harness.peak_rss_kb / 1024.0, 2),
+            "usage": collect_usage_summary(root),
             "checks": outcome.get("checks", {}),
             "metrics": outcome.get("metrics", {}),
             "error": error,
@@ -311,6 +345,7 @@ def main() -> int:
     ap.add_argument("--api-url", default="", help="Optional AGENT_API_URL override")
     ap.add_argument("--api-key-env", default="", help="Env var holding API key (e.g. CEREBRAS_API_KEY)")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs (default: all)")
+    ap.add_argument("--parallel", type=int, default=1, help="Number of isolated tasks to run in parallel (default: 1)")
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="Multiplier for per-task timeouts (e.g. 2.5 for slow thinking models)")
     ap.add_argument("--out", default="", help="Write JSON report to this path")
     ap.add_argument("--compare", default="", help="Compare against a baseline JSON report")
@@ -358,19 +393,45 @@ def main() -> int:
         env["AGENT_API_KEY"] = val
 
     keep_failed = Path(args.keep_failed_dir) if args.keep_failed_dir else None
-    task_results = []
-    for task in selected:
-        res = run_one_task(
-            task,
-            binary,
-            env,
-            use_mock=use_mock,
-            timeout_scale=args.timeout_scale,
-            keep_failed_dir=keep_failed,
-        )
-        task_results.append(res)
-        st = "PASS" if res["passed"] else "FAIL"
-        print(f"[{st}] {res['id']:32s} {res['elapsed_ms']:7.1f}ms  peak={res['peak_rss_mb']:.2f}MB  steps={res['tool_steps']}", flush=True)
+    workers = max(1, int(args.parallel))
+    if workers == 1 or len(selected) <= 1:
+        task_results = []
+        for task in selected:
+            res = run_one_task(
+                task,
+                binary,
+                env,
+                use_mock=use_mock,
+                timeout_scale=args.timeout_scale,
+                keep_failed_dir=keep_failed,
+            )
+            task_results.append(res)
+            st = "PASS" if res["passed"] else "FAIL"
+            print(f"[{st}] {res['id']:32s} {res['elapsed_ms']:7.1f}ms  peak={res['peak_rss_mb']:.2f}MB  steps={res['tool_steps']}", flush=True)
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        by_idx: dict[int, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(
+                    run_one_task,
+                    task,
+                    binary,
+                    env,
+                    use_mock,
+                    args.timeout_scale,
+                    keep_failed,
+                ): idx
+                for idx, task in enumerate(selected)
+            }
+            for fut in as_completed(futs):
+                idx = futs[fut]
+                res = fut.result()
+                by_idx[idx] = res
+                st = "PASS" if res["passed"] else "FAIL"
+                print(f"[{st}] {res['id']:32s} {res['elapsed_ms']:7.1f}ms  peak={res['peak_rss_mb']:.2f}MB  steps={res['tool_steps']}", flush=True)
+        task_results = [by_idx[i] for i in range(len(selected))]
 
     passed = sum(1 for t in task_results if t["passed"])
     total = len(task_results)

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Direct Slack control CLI (`agent ctl send|read|who` → Slack Web API directly)."""
+"""Direct Slack control CLI (`agent ctl send|read|who` & `agent ctl comms slack <subcmd>`)."""
 
 from __future__ import annotations
 
 import json
 import os
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,12 +17,53 @@ from agent_plugin import agent_root, load_env
 from slack_lib import SlackApi, parse_slack_addr
 
 
+def _load_json_arg(raw: str, label: str) -> Any:
+    text = Path(raw[1:]).expanduser().read_text(encoding="utf-8") if raw.startswith("@") else raw
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON for {label}: {exc}") from exc
+    if not isinstance(parsed, list):
+        raise ValueError(f"{label} must be a JSON array")
+    return parsed
+
+
+def _parse_post_at(raw: str) -> int:
+    s = raw.strip()
+    if s.startswith("+") and s[1:].isdigit():
+        return int(time.time()) + int(s[1:])
+    if s.isdigit():
+        return int(s)
+    raise ValueError(f"invalid schedule time {raw!r} (expected unix seconds or +<seconds>)")
+
+
+def _usage() -> str:
+    return (
+        "usage: slack ctl <command> ...\n"
+        "  send <addr> <text...>                                       Auto-rendered mrkdwn / markdown tables / file upload\n"
+        "  post <addr> [text...] [--blocks-json JSON|@file]\n"
+        "                        [--attachments-json JSON|@file]\n"
+        "                        [--unfurl-links]                      Post rich Block Kit / attachment message\n"
+        "  choices <addr> <question> <opt1> <opt2> [...] [--id PFX]    Post interactive Block Kit choice buttons\n"
+        "  upload <addr> <file_path> [--filename F] [--title T] [--comment C]\n"
+        "                                                              Upload any file/image/PDF/report via external upload API\n"
+        "  react <addr> <ts> <emoji> | unreact <addr> <ts> <emoji>     Add or remove an emoji reaction\n"
+        "  update <addr> <ts> [text...] [--blocks-json JSON|@file]     Edit an existing message\n"
+        "  delete <addr> <ts>                                          Delete a message\n"
+        "  ephemeral <addr> <user_id> [text...] [--blocks-json ...]    Post user-private ephemeral message\n"
+        "  schedule <addr> <unix_ts|+secs> <text...> [--blocks-json ..] Schedule a future message\n"
+        "  status <channel> <thread_ts> [status_text]                  Set/clear AI thread thinking status\n"
+        "  read <addr> [--limit N] [--cursor C]                        Read channel or thread history\n"
+        "  who                                                         List Slack workspace users & bots\n"
+    )
+
+
 def main() -> None:
     root = agent_root()
     load_env(root)
-    if len(sys.argv) < 2:
-        sys.stderr.write("usage: ctl <send|read|who> ...\n")
-        sys.exit(1)
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(_usage(), end="")
+        sys.exit(0 if len(sys.argv) >= 2 else 1)
 
     api = SlackApi.from_env()
     bridge = os.environ.get("BRIDGE_CHANNEL_ID", "").strip() or None
@@ -32,7 +75,161 @@ def main() -> None:
                 raise ValueError("usage: send <slack:addr> <text...>")
             target = parse_slack_addr(rest[0], bridge)
             res = api.send_rendered(target, " ".join(rest[1:]))
-            print(json.dumps(res, indent=2))
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "post":
+            if not rest:
+                raise ValueError("usage: post <slack:addr> [text...] [--blocks-json JSON|@file] [--attachments-json JSON|@file] [--unfurl-links]")
+            target = parse_slack_addr(rest[0], bridge)
+            blocks = None
+            attachments = None
+            unfurl_links = False
+            text_parts: list[str] = []
+            i = 1
+            while i < len(rest):
+                if rest[i] == "--blocks-json" and i + 1 < len(rest):
+                    blocks = _load_json_arg(rest[i + 1], "--blocks-json")
+                    i += 2
+                elif rest[i] == "--attachments-json" and i + 1 < len(rest):
+                    attachments = _load_json_arg(rest[i + 1], "--attachments-json")
+                    i += 2
+                elif rest[i] == "--unfurl-links":
+                    unfurl_links = True
+                    i += 1
+                else:
+                    text_parts.append(rest[i])
+                    i += 1
+            text = " ".join(text_parts)
+            if not text.strip() and blocks is None and attachments is None:
+                raise ValueError("post requires text, --blocks-json, or --attachments-json")
+            res = api.post_rich(target, text, blocks=blocks, attachments=attachments, unfurl_links=unfurl_links)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "choices":
+            if len(rest) < 4:
+                raise ValueError("usage: choices <slack:addr> <question> <opt1> <opt2> [...] [--id prefix]")
+            addr_raw = rest[0]
+            target = parse_slack_addr(addr_raw, bridge)
+            prefix = "agent_choice"
+            positional: list[str] = []
+            i = 1
+            while i < len(rest):
+                if rest[i] == "--id" and i + 1 < len(rest):
+                    prefix = rest[i + 1]
+                    i += 2
+                else:
+                    positional.append(rest[i])
+                    i += 1
+            if len(positional) < 3:
+                raise ValueError("choices requires a question and at least 2 options")
+            res = api.send_choices(target, positional[0], positional[1:], addr=addr_raw, action_prefix=prefix)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "upload":
+            if len(rest) < 2:
+                raise ValueError("usage: upload <slack:addr> <file_path> [--filename F] [--title T] [--comment C]")
+            target = parse_slack_addr(rest[0], bridge)
+            file_path = Path(os.path.expandvars(rest[1])).expanduser()
+            if not file_path.is_file():
+                raise ValueError(f"file not found: {file_path}")
+            filename = None
+            title = None
+            comment = None
+            i = 2
+            while i < len(rest):
+                if rest[i] == "--filename" and i + 1 < len(rest):
+                    filename = rest[i + 1]
+                    i += 2
+                elif rest[i] == "--title" and i + 1 < len(rest):
+                    title = rest[i + 1]
+                    i += 2
+                elif rest[i] == "--comment" and i + 1 < len(rest):
+                    comment = rest[i + 1]
+                    i += 2
+                else:
+                    raise ValueError(f"unknown upload option: {rest[i]}")
+            res = api.upload_file(target, file_path, filename=filename, title=title, initial_comment=comment)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd in ("react", "unreact"):
+            if len(rest) != 3:
+                raise ValueError(f"usage: {cmd} <slack:addr> <message_ts> <emoji>")
+            target = parse_slack_addr(rest[0], bridge)
+            res = api.add_reaction(target.channel, rest[1], rest[2]) if cmd == "react" else api.remove_reaction(target.channel, rest[1], rest[2])
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "update":
+            if len(rest) < 3:
+                raise ValueError("usage: update <slack:addr> <ts> [text...] [--blocks-json JSON|@file]")
+            target = parse_slack_addr(rest[0], bridge)
+            ts = rest[1]
+            blocks = None
+            attachments = None
+            text_parts = []
+            i = 2
+            while i < len(rest):
+                if rest[i] == "--blocks-json" and i + 1 < len(rest):
+                    blocks = _load_json_arg(rest[i + 1], "--blocks-json")
+                    i += 2
+                elif rest[i] == "--attachments-json" and i + 1 < len(rest):
+                    attachments = _load_json_arg(rest[i + 1], "--attachments-json")
+                    i += 2
+                else:
+                    text_parts.append(rest[i])
+                    i += 1
+            res = api.update_message(target.channel, ts, " ".join(text_parts), blocks=blocks, attachments=attachments)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "delete":
+            if len(rest) != 2:
+                raise ValueError("usage: delete <slack:addr> <ts>")
+            target = parse_slack_addr(rest[0], bridge)
+            res = api.delete_message(target.channel, rest[1])
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "ephemeral":
+            if len(rest) < 3:
+                raise ValueError("usage: ephemeral <slack:addr> <user_id> [text...] [--blocks-json JSON|@file]")
+            target = parse_slack_addr(rest[0], bridge)
+            uid = rest[1]
+            blocks = None
+            text_parts = []
+            i = 2
+            while i < len(rest):
+                if rest[i] == "--blocks-json" and i + 1 < len(rest):
+                    blocks = _load_json_arg(rest[i + 1], "--blocks-json")
+                    i += 2
+                else:
+                    text_parts.append(rest[i])
+                    i += 1
+            res = api.post_ephemeral(target, uid, " ".join(text_parts), blocks=blocks)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "schedule":
+            if len(rest) < 3:
+                raise ValueError("usage: schedule <slack:addr> <unix_ts|+secs> <text...> [--blocks-json JSON|@file]")
+            target = parse_slack_addr(rest[0], bridge)
+            post_at = _parse_post_at(rest[1])
+            blocks = None
+            text_parts = []
+            i = 2
+            while i < len(rest):
+                if rest[i] == "--blocks-json" and i + 1 < len(rest):
+                    blocks = _load_json_arg(rest[i + 1], "--blocks-json")
+                    i += 2
+                else:
+                    text_parts.append(rest[i])
+                    i += 1
+            res = api.schedule_message(target, post_at, " ".join(text_parts), blocks=blocks)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+        elif cmd == "status":
+            if len(rest) < 2:
+                raise ValueError("usage: status <channel_or_addr> <thread_ts> [status_text...]")
+            ch = parse_slack_addr(rest[0], bridge).channel if rest[0].startswith("slack:") else rest[0]
+            res = api.set_thread_status(ch, rest[1], " ".join(rest[2:]))
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
         elif cmd == "read":
             if not rest:
                 raise ValueError("usage: read <slack:addr> [--limit N] [--cursor C]")
@@ -51,11 +248,13 @@ def main() -> None:
                     raise ValueError(f"unknown read option: {rest[i]}")
             res = api.read_history(target, limit=limit, cursor=cursor)
             print(json.dumps(res, indent=2, ensure_ascii=False))
+
         elif cmd == "who":
             people = api.list_people()
             print(json.dumps({"people": people}, indent=2, ensure_ascii=False))
+
         else:
-            raise ValueError(f"unknown slack ctl command: {cmd}")
+            raise ValueError(f"unknown slack ctl command: {cmd}\n{_usage()}")
     except Exception as exc:
         sys.stderr.write(f"slack ctl: {exc}\n")
         sys.exit(1)

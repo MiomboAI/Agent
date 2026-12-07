@@ -43,6 +43,9 @@ oauth_config:
       - channels:history
       - groups:history
       - mpim:history
+      - files:read
+      - reactions:write
+      - assistant:write
 settings:
   interactivity:
     is_enabled: true

@@ -284,7 +284,7 @@ pub(super) fn sessions_value(
                 "queued": active.and_then(|a| a.get("queued").and_then(Value::as_u64)).unwrap_or(0),
                 "message_count": stats.as_ref().map(|s| s.msgs),
                 "history_chars": stats.as_ref().map(|s| s.chars),
-                "usage": stats.and_then(|s| s.usage),
+                "usage": stats.and_then(|s| s.usage).or_else(|| rec.usage.clone()),
             }),
         ));
     }
@@ -354,6 +354,7 @@ fn session_reset_value(layout: &Layout, args: &[String]) -> Result<Value> {
         session_id: None,
         last_model: prev.and_then(|r| r.last_model),
         updated_ms: now_ms(),
+        usage: None,
     })?;
     Ok(json!({
         "reset": true,
@@ -423,8 +424,9 @@ fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
     store.save(&ThreadRecord {
         addr: addr.clone(),
         session_id: Some(new_sid.clone()),
-        last_model: prev.and_then(|r| r.last_model),
+        last_model: prev.as_ref().and_then(|r| r.last_model.clone()),
         updated_ms: now_ms(),
+        usage: prev.and_then(|r| r.usage),
     })?;
     Ok(json!({
         "compacted": true,
@@ -473,6 +475,7 @@ fn session_fork_value(layout: &Layout, args: &[String]) -> Result<Value> {
         session_id: Some(new_sid.clone()),
         last_model: src_rec.last_model,
         updated_ms: now_ms(),
+        usage: src_rec.usage,
     })?;
     Ok(json!({
         "forked": true,
@@ -565,7 +568,8 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
     let history_chars = session_json.as_ref().map(|(len, _)| *len);
     let usage = session_json
         .as_ref()
-        .and_then(|(_, v)| v.get("usage").filter(|u| !u.is_null()).cloned());
+        .and_then(|(_, v)| v.get("usage").filter(|u| !u.is_null()).cloned())
+        .or_else(|| matched_thread.as_ref().and_then(|t| t.usage.clone()));
     let (transcript_total, transcript) = session_json
         .as_ref()
         .and_then(|(_, v)| v.get("messages").and_then(Value::as_array).cloned())

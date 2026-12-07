@@ -69,7 +69,7 @@ impl fmt::Debug for TurnRequest<'_> {
 }
 
 /// Output parsed from one engine plugin turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnResult {
     /// Assistant reply text.
     pub response: String,
@@ -77,6 +77,8 @@ pub struct TurnResult {
     pub session_id: Option<String>,
     /// Optional model name reported by the plugin.
     pub served_model: Option<String>,
+    /// Optional per-turn token/cache/cost telemetry reported by the engine plugin.
+    pub usage: Option<Value>,
 }
 
 /// Uniform backend interface turning `(session_id, prompt)` into `(session_id, reply)`.
@@ -91,6 +93,13 @@ pub trait Engine: Send + Sync {
     /// Secret-safe runtime metadata for self-introspection (`run/ready` & `agent ctl status`).
     fn info(&self) -> Value {
         json!({ "kind": "unknown" })
+    }
+
+    /// Whether this engine can inject mid-turn `TurnInterrupt::Steer` messages live.
+    /// Engines returning `false` only consume `TurnInterrupt::Cancel`, leaving queued
+    /// follow-up messages intact for strict FIFO execution on the next turn.
+    fn supports_steer(&self) -> bool {
+        false
     }
 }
 
@@ -225,6 +234,7 @@ impl Engine for PluginEngine {
             &env,
             stdin_bytes,
             self.timeout,
+            req.poll_interrupt,
         )?;
         Ok(parse_plugin_output(&stdout, req.session_id))
     }
@@ -260,6 +270,7 @@ impl MockEngine {
                     .map(str::to_string)
                     .or_else(|| Some("mock-session-1".into())),
                 served_model: Some("mock".into()),
+                usage: None,
             })
         })
     }
@@ -319,6 +330,7 @@ pub fn resolve_engine(layout: &Layout, mode: EngineMode) -> Result<Arc<dyn Engin
                     .map(str::to_string)
                     .or_else(|| Some("mock-session-1".into())),
                 served_model: Some("mock".into()),
+                usage: None,
             })
         })));
     }
@@ -355,6 +367,7 @@ pub fn parse_plugin_output(stdout: &str, fallback_session_id: Option<&str>) -> T
                         .get("served_model")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    usage: val.get("usage").filter(|u| u.is_object()).cloned(),
                 };
             }
         }
@@ -363,7 +376,33 @@ pub fn parse_plugin_output(stdout: &str, fallback_session_id: Option<&str>) -> T
         response: stdout.to_string(),
         session_id: fallback_session_id.map(str::to_string),
         served_model: None,
+        usage: None,
     }
+}
+
+fn terminate_process_group(child: &mut std::process::Child) {
+    let pgid = child.id();
+    let _ = Command::new("kill")
+        .args(["-TERM", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let grace = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < grace {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn run_subprocess(
@@ -373,6 +412,7 @@ fn run_subprocess(
     env: &[(String, String)],
     stdin_bytes: &[u8],
     timeout: Duration,
+    poll_interrupt: Option<InterruptCallback<'_>>,
 ) -> Result<String> {
     std::fs::create_dir_all(workdir)
         .map_err(|err| Error::io(format!("creating workdir {}", workdir.display()), err))?;
@@ -417,16 +457,14 @@ fn run_subprocess(
         {
             Some(status) => break status,
             None => {
+                if let Some(poll) = poll_interrupt {
+                    if matches!(poll(), Some(TurnInterrupt::Cancel)) {
+                        terminate_process_group(&mut child);
+                        return Err(Error::msg("turn cancelled by operator"));
+                    }
+                }
                 if Instant::now() >= deadline {
-                    let pgid = child.id();
-                    let _ = Command::new("kill")
-                        .args(["-KILL", &format!("-{pgid}")])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_process_group(&mut child);
                     let tail = tail_chars(read_buf(&err_buf).trim(), 500);
                     return Err(Error::msg(if tail.is_empty() {
                         format!("engine timed out: {}", program.display())

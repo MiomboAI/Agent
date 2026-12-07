@@ -269,16 +269,103 @@ def read_prompt() -> str:
     return sys.stdin.read()
 
 
+def normalize_usage(
+    *,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    cache_read_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+    cost_usd: float | None = None,
+) -> dict[str, Any] | None:
+    """Build a compact normalized per-turn usage dictionary, or None when empty."""
+    out: dict[str, Any] = {}
+    for key, val in (
+        ("input_tokens", input_tokens),
+        ("output_tokens", output_tokens),
+        ("cache_read_tokens", cache_read_tokens),
+        ("cache_write_tokens", cache_write_tokens),
+    ):
+        if isinstance(val, (int, float)) and val > 0:
+            out[key] = int(val)
+    if isinstance(cost_usd, (int, float)) and cost_usd > 0:
+        out["cost_usd"] = round(float(cost_usd), 6)
+    return out or None
+
+
+def extract_usage(raw: Any, *, cost_usd: float | None = None) -> dict[str, Any] | None:
+    """Extract normalized usage fields defensively from any CLI engine's JSON usage payload."""
+    if not isinstance(raw, dict):
+        return normalize_usage(cost_usd=cost_usd)
+
+    def _first_num(obj: dict[str, Any], *keys: str) -> float | None:
+        for k in keys:
+            v = obj.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return float(v)
+        return None
+
+    inp = _first_num(raw, "input_tokens", "inputTokens", "input", "prompt_tokens", "promptTokens")
+    outp = _first_num(raw, "output_tokens", "outputTokens", "output", "completion_tokens", "completionTokens")
+    cr = _first_num(
+        raw,
+        "cache_read_tokens",
+        "cache_read_input_tokens",
+        "cacheReadInputTokens",
+        "cacheRead",
+        "cached_input_tokens",
+        "cached_tokens",
+        "cachedTokens",
+    )
+    cw = _first_num(
+        raw,
+        "cache_write_tokens",
+        "cache_creation_input_tokens",
+        "cacheCreationInputTokens",
+        "cacheWrite",
+    )
+    if cr is None and isinstance(raw.get("prompt_tokens_details"), dict):
+        cr = _first_num(raw["prompt_tokens_details"], "cached_tokens")
+    if cr is None and isinstance(raw.get("input_tokens_details"), dict):
+        cr = _first_num(raw["input_tokens_details"], "cached_tokens")
+    cost = cost_usd
+    if cost is None:
+        cost = _first_num(raw, "cost_usd", "total_cost_usd", "costUSD", "totalCostUSD")
+    if cost is None and isinstance(raw.get("cost"), dict):
+        cost = _first_num(raw["cost"], "total", "total_usd", "usd")
+    return normalize_usage(
+        input_tokens=int(inp) if inp is not None else None,
+        output_tokens=int(outp) if outp is not None else None,
+        cache_read_tokens=int(cr) if cr is not None else None,
+        cache_write_tokens=int(cw) if cw is not None else None,
+        cost_usd=cost,
+    )
+
+
+def merge_usage(acc: dict[str, Any], delta: dict[str, Any] | None) -> dict[str, Any]:
+    """Accumulate per-step usage dicts within a single multi-step CLI turn."""
+    if not delta:
+        return acc
+    for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+        if k in delta:
+            acc[k] = int(acc.get(k, 0)) + int(delta[k])
+    if "cost_usd" in delta:
+        acc["cost_usd"] = round(float(acc.get("cost_usd", 0.0)) + float(delta["cost_usd"]), 6)
+    return acc
+
+
 def emit_turn(
     response: str,
     session_id: str | None = None,
     served_model: str | None = None,
+    usage: dict[str, Any] | None = None,
 ) -> None:
     payload: dict[str, Any] = {"response": response}
     if session_id:
         payload["session_id"] = session_id
     if served_model:
         payload["served_model"] = served_model
+    if isinstance(usage, dict) and usage:
+        payload["usage"] = usage
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 

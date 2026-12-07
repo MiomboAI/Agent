@@ -885,7 +885,12 @@ impl Engine for ApiEngine {
             response,
             session_id: Some(session_id),
             served_model: served_model.or_else(|| Some(self.cfg.model.clone())),
+            usage: None,
         })
+    }
+
+    fn supports_steer(&self) -> bool {
+        true
     }
 
     fn info(&self) -> Value {

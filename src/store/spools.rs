@@ -141,6 +141,9 @@ pub struct ThreadRecord {
     pub last_model: Option<String>,
     /// Unix milliseconds of the last completed turn.
     pub updated_ms: u64,
+    /// Optional cumulative + last-turn token/cache/cost telemetry (populated for CLI & API engines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
 }
 
 /// Per-address conversation store (`state/threads/`).

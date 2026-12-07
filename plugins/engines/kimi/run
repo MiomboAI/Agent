@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_progress, emit_turn, engine_config, read_prompt, run_cli_stream
+from agent_plugin import emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
 
 cfg = engine_config(__file__)
 prompt = read_prompt()
@@ -17,6 +17,7 @@ if session_id:
 sid = session_id
 final_reply = ""
 last_text = ""
+usage_acc: dict = {}
 for ev in run_cli_stream(argv):
     role = ev.get("role")
     if role == "assistant":
@@ -32,9 +33,13 @@ for ev in run_cli_stream(argv):
                 emit_progress(f"tool: {fn['name']} {str(fn.get('arguments') or '')[:120]}")
     elif ev.get("type") == "session.resume_hint" and isinstance(ev.get("session_id"), str):
         sid = ev["session_id"]
+    if isinstance(ev.get("usage"), dict):
+        merge_usage(usage_acc, extract_usage(ev["usage"]))
+    elif isinstance(ev.get("token_usage"), dict):
+        merge_usage(usage_acc, extract_usage(ev["token_usage"]))
 
 response = final_reply or last_text
 if not response:
     sys.stderr.write("no assistant content in kimi output\n")
     sys.exit(1)
-emit_turn(response=response, session_id=sid, served_model=model)
+emit_turn(response=response, session_id=sid, served_model=model, usage=usage_acc or None)
