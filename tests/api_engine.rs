@@ -2,13 +2,15 @@
 //! and in-process `agent ctl` fast-path.
 
 use agent::api_engine::{ApiConfig, ApiEngine, ApiProtocol};
-use agent::engine::{Engine, StreamCallback, TurnRequest};
-use agent::store::{create_private_dirs, now_ms, Layout};
+use agent::ctl::{dispatch_ctl, CtlDispatch};
+use agent::engine::{Engine, InterruptCallback, StreamCallback, TurnInterrupt, TurnRequest};
+use agent::store::{create_private_dirs, now_ms, Address, Layout, ThreadRecord, ThreadStore};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -282,6 +284,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
             workdir: &dir,
             env: &[("AGENT_ADDR".into(), "sim:dm:D1".into())],
             on_delta: Some(&cb as StreamCallback<'_>),
+            poll_interrupt: None,
         })
         .expect("turn 1");
     let dt = t0.elapsed();
@@ -305,6 +308,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            poll_interrupt: None,
         })
         .expect("turn 2");
     assert_eq!(r2.response, "RESUMED_OK");
@@ -426,6 +430,7 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
             workdir: &dir,
             env: &[],
             on_delta: Some(&cb as StreamCallback<'_>),
+            poll_interrupt: None,
         })
         .expect("anthropic turn");
     assert_eq!(res.response, "ANTHROPIC_SSE_DONE");
@@ -581,6 +586,7 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            poll_interrupt: None,
         })
         .expect("turn with 429 retry + pipelining + malformed json recovery");
     let elapsed = t0.elapsed();
@@ -600,6 +606,7 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            poll_interrupt: None,
         })
         .expect_err("inline SSE error must return Err");
     assert!(
@@ -609,5 +616,254 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
 
     drop(engine);
     server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
+    let dir = temp_dir("steer-usage");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step_idx = Arc::new(AtomicUsize::new(0));
+    let step_idx_bg = Arc::clone(&step_idx);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        3,
+        Box::new(move |_path, _headers, _body| {
+            match step_idx_bg.fetch_add(1, Ordering::SeqCst) {
+                // Turn 1 Step 1 (Anthropic SSE with usage + 1 tool call)
+                0 => MockReply::Sse(vec![
+                    sse(json!({
+                        "type": "message_start",
+                        "message": {
+                            "model": "claude-sonnet-5-5",
+                            "usage": {
+                                "input_tokens": 1200,
+                                "cache_read_input_tokens": 900,
+                                "cache_creation_input_tokens": 100
+                            }
+                        }
+                    })),
+                    sse(json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": { "type": "tool_use", "id": "tu_steer_1", "name": "bash", "input": {} }
+                    })),
+                    sse(json!({
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": { "type": "input_json_delta", "partial_json": r#"{"command":"echo step1"}"# }
+                    })),
+                    sse(json!({ "type": "content_block_stop", "index": 0 })),
+                    sse(json!({ "type": "message_delta", "usage": { "output_tokens": 45 } })),
+                    sse(json!({ "type": "message_stop" })),
+                ]),
+                // Turn 1 Step 2 (after live Steer injection -> final reply with usage)
+                1 => MockReply::Sse(vec![
+                    sse(json!({
+                        "type": "message_start",
+                        "message": {
+                            "model": "claude-sonnet-5-5",
+                            "usage": { "input_tokens": 200, "cache_read_input_tokens": 1800 }
+                        }
+                    })),
+                    sse(
+                        json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+                    ),
+                    sse(
+                        json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "PIVOTED_TO_POSTGRES" } }),
+                    ),
+                    sse(json!({ "type": "message_delta", "usage": { "output_tokens": 35 } })),
+                    sse(json!({ "type": "message_stop" })),
+                ]),
+                // Turn 2 Step 1 (tool call -> immediately cancelled mid-turn via TurnInterrupt::Cancel)
+                _ => MockReply::Sse(vec![
+                    sse(json!({
+                        "type": "message_start",
+                        "message": { "model": "claude-sonnet-5-5", "usage": { "input_tokens": 100 } }
+                    })),
+                    sse(json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": { "type": "tool_use", "id": "tu_cancel_1", "name": "bash", "input": {} }
+                    })),
+                    sse(json!({
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": { "type": "input_json_delta", "partial_json": r#"{"command":"echo cancelling"}"# }
+                    })),
+                    sse(json!({ "type": "content_block_stop", "index": 0 })),
+                    sse(json!({ "type": "message_delta", "usage": { "output_tokens": 20 } })),
+                    sse(json!({ "type": "message_stop" })),
+                ]),
+            }
+        }),
+    );
+
+    let engine = ApiEngine::new(ApiConfig {
+        protocol: ApiProtocol::Anthropic,
+        base_url,
+        api_key: "sk-ant-test".into(),
+        model: "claude-sonnet-5-5".into(),
+        effort: None,
+        max_tokens: 512,
+        max_tool_steps: 5,
+        max_history_chars: 400_000,
+        max_history_msgs: None,
+        http_timeout: Duration::from_secs(10),
+        layout: layout.clone(),
+    });
+
+    // 1) Mid-turn steer: poll_interrupt returns None before step 1, then Steer after tool step 1!
+    let steer_polls = AtomicUsize::new(0);
+    let steer_cb = || {
+        if steer_polls.fetch_add(1, Ordering::SeqCst) == 1 {
+            Some(TurnInterrupt::Steer("Use Postgres instead".into()))
+        } else {
+            None
+        }
+    };
+    let r1 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Build DB layer",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&steer_cb as InterruptCallback<'_>),
+        })
+        .expect("steered turn");
+    assert_eq!(r1.response, "PIVOTED_TO_POSTGRES");
+    let sid = r1.session_id.clone().expect("session_id");
+
+    // Verify step 2 request actually contained BOTH tool_result AND the injected steer text block!
+    let reqs = recorded.lock().expect("reqs");
+    assert_eq!(reqs.len(), 2);
+    let last_user = reqs[1]["messages"]
+        .as_array()
+        .and_then(|a| a.last())
+        .expect("step 2 last user msg");
+    let blocks_str = last_user.to_string();
+    assert!(
+        blocks_str.contains("tool_result") && blocks_str.contains("Use Postgres instead"),
+        "expected tool_result + live steer text block, got {blocks_str}"
+    );
+    drop(reqs);
+
+    // 2) Mid-turn cancel: poll_interrupt cancels right after tool execution, preserving valid history!
+    let cancel_polls = AtomicUsize::new(0);
+    let cancel_cb = || {
+        if cancel_polls.fetch_add(1, Ordering::SeqCst) == 1 {
+            Some(TurnInterrupt::Cancel)
+        } else {
+            None
+        }
+    };
+    let r2 = engine
+        .run_turn(&TurnRequest {
+            system: None,
+            prompt: "Long job",
+            session_id: Some(&sid),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&cancel_cb as InterruptCallback<'_>),
+        })
+        .expect("cancelled turn");
+    assert_eq!(r2.response, "(turn cancelled)");
+
+    // Drop engine so async SessionSaver flushes telemetry to disk.
+    drop(engine);
+    server.join().expect("server");
+
+    // Bind thread record and inspect via `agent ctl session` -> verify SSE usage + cache_hit_pct!
+    let addr = Address::try_new("cli:telemetry").expect("addr");
+    ThreadStore::new(layout.threads_dir())
+        .save(&ThreadRecord {
+            addr: addr.clone(),
+            session_id: Some(sid.clone()),
+            last_model: Some("claude-sonnet-5-5".into()),
+            updated_ms: now_ms(),
+        })
+        .expect("save thread");
+
+    let CtlDispatch::InProcess(det_raw) =
+        dispatch_ctl(&layout, &["session".into(), "cli:telemetry".into()], None).expect("detail")
+    else {
+        panic!("expected in-process session");
+    };
+    let det: Value = serde_json::from_str(&det_raw).expect("detail json");
+    assert_eq!(det["usage"]["turns"], 2);
+    assert_eq!(det["usage"]["api_calls"], 3);
+    assert_eq!(det["usage"]["input_tokens"], 1500);
+    assert_eq!(det["usage"]["cache_read_tokens"], 2700);
+    assert_eq!(det["usage"]["output_tokens"], 100);
+    assert_eq!(det["usage"]["cache_hit_pct"], 64.3);
+
+    // 3) Session surgery: fork -> compact -> reset!
+    let CtlDispatch::InProcess(fork_raw) = dispatch_ctl(
+        &layout,
+        &[
+            "session".into(),
+            "fork".into(),
+            "cli:telemetry".into(),
+            "cli:forked".into(),
+        ],
+        None,
+    )
+    .expect("fork") else {
+        panic!("expected in-process fork");
+    };
+    let fork_json: Value = serde_json::from_str(&fork_raw).expect("fork json");
+    assert_eq!(fork_json["forked"], true);
+    assert_ne!(fork_json["session_id"], sid);
+
+    let CtlDispatch::InProcess(cmp_raw) = dispatch_ctl(
+        &layout,
+        &[
+            "session".into(),
+            "compact".into(),
+            "cli:telemetry".into(),
+            "Distilled summary [seq 1]".into(),
+        ],
+        None,
+    )
+    .expect("compact") else {
+        panic!("expected in-process compact");
+    };
+    let cmp_json: Value = serde_json::from_str(&cmp_raw).expect("compact json");
+    assert_eq!(cmp_json["compacted"], true);
+    let new_sid = cmp_json["session_id"].as_str().expect("new sid");
+    assert_ne!(new_sid, sid);
+    let CtlDispatch::InProcess(after_cmp) =
+        dispatch_ctl(&layout, &["session".into(), "cli:telemetry".into()], None)
+            .expect("after cmp")
+    else {
+        panic!("expected detail");
+    };
+    let after_cmp_json: Value = serde_json::from_str(&after_cmp).expect("json");
+    assert_eq!(after_cmp_json["transcript_total"], 2);
+    assert!(after_cmp.contains("Distilled summary [seq 1]"));
+
+    let CtlDispatch::InProcess(rst_raw) = dispatch_ctl(
+        &layout,
+        &["session".into(), "reset".into(), "cli:telemetry".into()],
+        None,
+    )
+    .expect("reset") else {
+        panic!("expected reset");
+    };
+    let rst_json: Value = serde_json::from_str(&rst_raw).expect("rst json");
+    assert_eq!(rst_json["reset"], true);
+    assert_eq!(
+        ThreadStore::new(layout.threads_dir())
+            .load(&addr)
+            .expect("load")
+            .and_then(|r| r.session_id),
+        None
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

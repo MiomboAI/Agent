@@ -1,0 +1,11 @@
+{
+  "name": "clone",
+  "kind": "tool",
+  "runtime": "python3",
+  "description": "Self-replication & fork tool: create, configure, verify, and boot sibling or modified-source agent instances locally or over SSH/Tailscale",
+  "entrypoints": {
+    "ctl": "ctl"
+  },
+  "commands": ["create", "inspect"],
+  "prompt_hint": "Self-cloning (`agent ctl clone create <dest|ssh://host/path> --name N [--binary BIN] [--identity TEXT] [--board URI] [--daemons LIST] [--copy-plugins] [--start]`, `inspect <dest>`): spawn/fork specialized agent instances locally or over SSH/Tailscale (never copies secrets across hosts)."
+}

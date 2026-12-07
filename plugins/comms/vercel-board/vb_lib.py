@@ -17,11 +17,10 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import load_env, now_ms
+from agent_plugin import classify_trust, extract_mentions, load_env, now_ms
 
 CHAN_RE = re.compile(r"^[a-z0-9][a-z0-9_./-]{0,63}$")
 MSG_ID_RE = re.compile(r"^#?[A-Za-z0-9_-]{1,80}$")
-MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-z0-9][a-z0-9_-]{0,47})")
 
 
 def _split_csv(raw: str) -> list[str]:
@@ -204,14 +203,7 @@ def extract_messages(payload: Any, default_channel: str) -> list[dict[str, Any]]
 
 
 def classify_sender(cfg: dict[str, Any], sender: str) -> str | None:
-    s = sender.strip().lower()
-    if s in cfg["owners"]:
-        return "owner"
-    if s in cfg["leads"]:
-        return "lead"
-    if "*" in cfg["peers"] or s in cfg["peers"]:
-        return "peer"
-    return None
+    return classify_trust(cfg["owners"], cfg["leads"], cfg["peers"], sender)
 
 
 def route_inbound(cfg: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -230,7 +222,7 @@ def route_inbound(cfg: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any] | 
     if not text:
         return None
 
-    mentions = set(MENTION_RE.findall(text.lower()))
+    mentions = extract_mentions(text)
     direct_hit = me in mentions or "all" in mentions
     addressed_to_other = bool(mentions) and not direct_hit
     if not direct_hit and mode != "ambient":

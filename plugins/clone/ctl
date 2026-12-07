@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Self-replication & fork plugin (`agent ctl clone`).
+
+Creates, configures, verifies, and optionally boots a sibling or modified-source
+agent instance at a local path or over SSH/Tailscale (`ssh://[user@]host/path`).
+Never transfers API keys or `.env` secrets across machines.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from agent_plugin import agent_root, atomic_write_json, atomic_write_text, ensure_private_dir, load_env, now_ms
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def usage() -> str:
+    return (
+        "Usage: agent ctl clone <command> [args]\n"
+        "Commands:\n"
+        "  create <dest|ssh://host/path> --name <name> [options]\n"
+        "      --binary <path>          Binary to install (default: current agent binary)\n"
+        "      --identity <text>        Write identity.md with inline text\n"
+        "      --identity-file <path>   Copy identity.md from file\n"
+        "      --board <uri>            Write board.json pointing to shared board URI\n"
+        "      --owners <csv>           board.json trust.owners (default: empty)\n"
+        "      --leads <csv>            board.json trust.leads (default: empty)\n"
+        "      --peers <csv>            board.json trust.peers (default: '*')\n"
+        "      --daemons <csv>          Write daemons.json for Layer 0 supervision (e.g. board,heartbeat)\n"
+        "      --engine <name>          Set AGENT_ENGINE in target .env (non-secret)\n"
+        "      --model <name>           Set AGENT_MODEL in target .env (non-secret)\n"
+        "      --copy-plugins           Copy bundled + instance plugins into target/plugins\n"
+        "      --start                  Boot target under Layer 0 (`bin/current boot`) and wait for READY\n"
+        "      --mock                   Pass `--mock` when booting with `--start`\n"
+        "  inspect <dest|ssh://host/path>\n"
+        "      Query `agent ctl status` for a local or SSH/Tailscale clone\n"
+    )
+
+
+def _parse_dest(raw: str) -> tuple[str, str | None, str]:
+    s = raw.strip()
+    if s.startswith("ssh://"):
+        u = urlparse(s)
+        if not u.hostname or not u.path:
+            raise ValueError(f"invalid ssh destination {raw!r} (expected ssh://[user@]host/abs/path)")
+        target = f"{u.username}@{u.hostname}" if u.username else u.hostname
+        return "ssh", target, u.path
+    return "local", None, str(Path(s).expanduser().resolve())
+
+
+def _resolve_source_binary(root: Path, explicit: str | None) -> Path:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    if os.environ.get("AGENT_BIN"):
+        candidates.append(Path(os.environ["AGENT_BIN"]))
+    cur = root / "bin" / "current"
+    if cur.exists():
+        candidates.append(cur.resolve())
+    which = shutil.which("agent")
+    if which:
+        candidates.append(Path(which))
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p.resolve()
+    raise ValueError("could not locate an executable agent binary; pass --binary <path>")
+
+
+def _verify_binary(binary: Path) -> None:
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("AGENT_ROOT", "AGENT_ENV_FILE", "AGENT_PLUGINS_DIR")}
+    proc = subprocess.run([str(binary), "selftest"], env=clean_env, capture_output=True, text=True, timeout=20)
+    if proc.returncode != 0 or "SELFTEST_OK" not in proc.stdout:
+        raise RuntimeError(f"source binary failed selftest ({binary}): {proc.stderr.strip()}")
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [x.strip().lower() for x in raw.split(",") if x.strip()]
+
+
+def _copy_plugins_tree(src_root: Path, dst_plugins: Path) -> int:
+    copied = 0
+    bundled = Path(__file__).resolve().parents[1]
+    sources = [bundled]
+    local_plugins = src_root / "plugins"
+    if local_plugins.is_dir() and local_plugins.resolve() != bundled.resolve():
+        sources.append(local_plugins)
+    ensure_private_dir(dst_plugins)
+    for base in sources:
+        for item in base.rglob("*"):
+            if "__pycache__" in item.parts or item.suffix == ".pyc":
+                continue
+            rel = item.relative_to(base)
+            target = dst_plugins / rel
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif item.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+                copied += 1
+    return copied
+
+
+def _build_config_files(opts: dict[str, Any]) -> dict[str, str]:
+    files: dict[str, str] = {}
+    if opts["identity"] is not None:
+        files["identity.md"] = opts["identity"].rstrip() + "\n"
+    if opts["board"]:
+        peers = _split_csv(opts["peers"]) if opts["peers"] is not None else ["*"]
+        board_cfg = {
+            "board": opts["board"],
+            "name": opts["name"],
+            "trust": {
+                "owners": _split_csv(opts["owners"]),
+                "leads": _split_csv(opts["leads"]),
+                "peers": peers,
+            },
+        }
+        files["board.json"] = json.dumps(board_cfg, indent=2) + "\n"
+    daemons = _split_csv(opts["daemons"])
+    if daemons:
+        files["daemons.json"] = json.dumps({"daemons": daemons}, indent=2) + "\n"
+    env_lines = [f"AGENT_NAME={opts['name']}"]
+    if opts["engine"]:
+        env_lines.append(f"AGENT_ENGINE={opts['engine']}")
+    if opts["model"]:
+        env_lines.append(f"AGENT_MODEL={opts['model']}")
+    files[".env"] = "\n".join(env_lines) + "\n"
+    return files
+
+
+def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any], cfg_files: dict[str, str]) -> dict[str, Any]:
+    dest = Path(dest_str)
+    for sub in ("bin/releases", "run/logs", "state/inbox", "state/outbox", "state/threads", "state/sessions", "state/timers", "state/memory"):
+        ensure_private_dir(dest / sub)
+
+    rel_name = f"agent-clone-{now_ms()}-{os.getpid()}"
+    rel_bin = dest / "bin" / "releases" / rel_name
+    shutil.copy2(binary, rel_bin)
+    rel_bin.chmod(0o700)
+    cur_link = dest / "bin" / "current"
+    tmp_link = dest / "bin" / f".current.{os.getpid()}.tmp"
+    if tmp_link.exists() or tmp_link.is_symlink():
+        tmp_link.unlink()
+    tmp_link.symlink_to(rel_bin)
+    tmp_link.replace(cur_link)
+
+    plugins_copied = _copy_plugins_tree(root, dest / "plugins") if opts["copy_plugins"] else 0
+    for name, content in cfg_files.items():
+        if name == ".env" and (dest / ".env").exists():
+            continue
+        atomic_write_text(dest / name, content)
+
+    check_env = os.environ.copy()
+    check_env["AGENT_ROOT"] = str(dest)
+    check_env.pop("AGENT_ENV_FILE", None)
+    if opts["copy_plugins"]:
+        check_env["AGENT_PLUGINS_DIR"] = str(dest / "plugins")
+    chk = subprocess.run([str(cur_link), "ctl", "check"], env=check_env, capture_output=True, text=True, timeout=30)
+    if chk.returncode != 0:
+        raise RuntimeError(f"cloned instance failed `ctl check`: {chk.stderr.strip()}")
+
+    started = False
+    ready = False
+    boot_pid = None
+    kernel_pid = None
+    if opts["start"]:
+        boot_cmd = [str(cur_link), "boot"]
+        if opts["mock"]:
+            boot_cmd.append("--mock")
+        log_fh = (dest / "run" / "logs" / "boot.log").open("ab")
+        try:
+            proc = subprocess.Popen(
+                boot_cmd,
+                env=check_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+                start_new_session=True,
+            )
+            boot_pid = proc.pid
+            started = True
+        finally:
+            log_fh.close()
+        deadline = time.monotonic() + 10.0
+        ready_path = dest / "run" / "ready"
+        while time.monotonic() < deadline:
+            if ready_path.is_file():
+                try:
+                    rd = json.loads(ready_path.read_text(encoding="utf-8"))
+                    kernel_pid = rd.get("pid")
+                    ready = True
+                    break
+                except Exception:
+                    pass
+            time.sleep(0.05)
+
+    return {
+        "ok": True,
+        "remote": False,
+        "dest": str(dest),
+        "name": opts["name"],
+        "binary": str(rel_bin),
+        "plugins_copied": plugins_copied,
+        "board": opts["board"],
+        "daemons": _split_csv(opts["daemons"]),
+        "started": started,
+        "ready": ready,
+        "boot_pid": boot_pid,
+        "kernel_pid": kernel_pid,
+    }
+
+
+def _ssh_run(host: str, script: str, *, stdin_bytes: bytes | None = None, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+    ssh_bin = os.environ.get("AGENT_CLONE_SSH_BIN", "ssh").strip() or "ssh"
+    return subprocess.run(
+        [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, script],
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+
+
+def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dict[str, Any], cfg_files: dict[str, str]) -> dict[str, Any]:
+    q = shlex.quote
+    rel_name = f"agent-clone-{now_ms()}-{os.getpid()}"
+    rel_bin = f"{remote_path.rstrip('/')}/bin/releases/{rel_name}"
+    cur_bin = f"{remote_path.rstrip('/')}/bin/current"
+
+    mkdir_cmd = (
+        f"mkdir -p {q(remote_path + '/bin/releases')} {q(remote_path + '/run/logs')} "
+        f"{q(remote_path + '/state/inbox')} {q(remote_path + '/state/outbox')} "
+        f"{q(remote_path + '/state/threads')} {q(remote_path + '/state/sessions')} "
+        f"{q(remote_path + '/state/timers')} {q(remote_path + '/state/memory')} && "
+        f"chmod 700 {q(remote_path)}"
+    )
+    res = _ssh_run(host, mkdir_cmd)
+    if res.returncode != 0:
+        raise RuntimeError(f"ssh mkdir failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+
+    # Stream binary directly over SSH stdin (no scp dependency, atomic rename).
+    bin_bytes = binary.read_bytes()
+    upload_cmd = f"cat > {q(rel_bin + '.tmp')} && chmod 700 {q(rel_bin + '.tmp')} && mv {q(rel_bin + '.tmp')} {q(rel_bin)} && ln -sfn {q(rel_bin)} {q(cur_bin)}"
+    res = _ssh_run(host, upload_cmd, stdin_bytes=bin_bytes, timeout=60.0)
+    if res.returncode != 0:
+        raise RuntimeError(f"ssh binary upload failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+
+    plugins_copied = 0
+    if opts["copy_plugins"]:
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        bundled = Path(__file__).resolve().parents[1]
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for item in bundled.rglob("*"):
+                if "__pycache__" in item.parts or item.suffix == ".pyc" or not item.is_file():
+                    continue
+                tf.add(item, arcname=str(item.relative_to(bundled)))
+                plugins_copied += 1
+        res = _ssh_run(
+            host,
+            f"mkdir -p {q(remote_path + '/plugins')} && tar -xzf - -C {q(remote_path + '/plugins')}",
+            stdin_bytes=buf.getvalue(),
+            timeout=60.0,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"ssh plugin upload failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+
+    # Write non-secret config files atomically (never copy local API keys across hosts!).
+    for name, content in cfg_files.items():
+        dst_file = f"{remote_path.rstrip('/')}/{name}"
+        if name == ".env":
+            write_cmd = f"if [ ! -f {q(dst_file)} ]; then cat > {q(dst_file)} && chmod 600 {q(dst_file)}; else cat >/dev/null; fi"
+        else:
+            write_cmd = f"cat > {q(dst_file + '.tmp')} && chmod 600 {q(dst_file + '.tmp')} && mv {q(dst_file + '.tmp')} {q(dst_file)}"
+        res = _ssh_run(host, write_cmd, stdin_bytes=content.encode("utf-8"))
+        if res.returncode != 0:
+            raise RuntimeError(f"ssh write {name} failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+
+    chk_cmd = f"AGENT_ROOT={q(remote_path)} {q(cur_bin)} ctl check"
+    res = _ssh_run(host, chk_cmd)
+    if res.returncode != 0:
+        raise RuntimeError(f"remote `ctl check` failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+
+    started = False
+    if opts["start"]:
+        mock_flag = " --mock" if opts["mock"] else ""
+        boot_log = f"{remote_path.rstrip('/')}/run/logs/boot.log"
+        start_cmd = f"nohup env AGENT_ROOT={q(remote_path)} {q(cur_bin)} boot{mock_flag} >> {q(boot_log)} 2>&1 </dev/null &"
+        res = _ssh_run(host, start_cmd)
+        if res.returncode != 0:
+            raise RuntimeError(f"remote boot start failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+        started = True
+
+    return {
+        "ok": True,
+        "remote": True,
+        "host": host,
+        "dest": remote_path,
+        "name": opts["name"],
+        "binary": rel_bin,
+        "plugins_copied": plugins_copied,
+        "board": opts["board"],
+        "daemons": _split_csv(opts["daemons"]),
+        "started": started,
+        "secrets_note": "No API keys or secrets were copied across machines; set credentials locally in remote .env.",
+    }
+
+
+def cmd_create(root: Path, args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: agent ctl clone create <dest|ssh://host/path> --name <name> [options]")
+    dest_raw = args[0]
+    opts: dict[str, Any] = {
+        "name": None,
+        "binary": None,
+        "identity": None,
+        "board": None,
+        "owners": None,
+        "leads": None,
+        "peers": None,
+        "daemons": None,
+        "engine": None,
+        "model": None,
+        "copy_plugins": False,
+        "start": False,
+        "mock": False,
+    }
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok in ("--name", "--binary", "--identity", "--identity-file", "--board", "--owners", "--leads", "--peers", "--daemons", "--engine", "--model"):
+            if i + 1 >= len(args):
+                raise ValueError(f"missing value for {tok}")
+            val = args[i + 1]
+            if tok == "--identity-file":
+                opts["identity"] = Path(val).expanduser().read_text(encoding="utf-8")
+            else:
+                opts[tok[2:].replace("-", "_")] = val
+            i += 2
+        elif tok == "--copy-plugins":
+            opts["copy_plugins"] = True
+            i += 1
+        elif tok == "--start":
+            opts["start"] = True
+            i += 1
+        elif tok == "--mock":
+            opts["mock"] = True
+            i += 1
+        else:
+            raise ValueError(f"unknown option: {tok}")
+
+    if not opts["name"] or not NAME_RE.match(opts["name"].strip().lower()):
+        raise ValueError("--name is required and must be lowercase [a-z0-9][a-z0-9_-]*")
+    opts["name"] = opts["name"].strip().lower()
+
+    binary = _resolve_source_binary(root, opts["binary"])
+    _verify_binary(binary)
+    cfg_files = _build_config_files(opts)
+    kind, host, path = _parse_dest(dest_raw)
+    if kind == "ssh":
+        assert host is not None
+        out = _create_ssh(root, host, path, binary, opts, cfg_files)
+    else:
+        out = _create_local(root, path, binary, opts, cfg_files)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+def cmd_inspect(args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: agent ctl clone inspect <dest|ssh://host/path>")
+    kind, host, path = _parse_dest(args[0])
+    if kind == "ssh":
+        assert host is not None
+        q = shlex.quote
+        cur_bin = f"{path.rstrip('/')}/bin/current"
+        res = _ssh_run(host, f"AGENT_ROOT={q(path)} {q(cur_bin)} ctl status")
+        if res.returncode != 0:
+            raise RuntimeError(f"remote inspect failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+        sys.stdout.write(res.stdout.decode("utf-8", "replace"))
+    else:
+        dest = Path(path)
+        cur_bin = dest / "bin" / "current"
+        if not cur_bin.exists():
+            raise ValueError(f"no cloned agent binary at {cur_bin}")
+        env = os.environ.copy()
+        env["AGENT_ROOT"] = str(dest)
+        env.pop("AGENT_ENV_FILE", None)
+        proc = subprocess.run([str(cur_bin), "ctl", "status"], env=env, capture_output=True, text=True, timeout=15)
+        if proc.returncode != 0:
+            raise RuntimeError(f"inspect failed: {proc.stderr.strip()}")
+        sys.stdout.write(proc.stdout)
+
+
+def main() -> int:
+    root = agent_root()
+    load_env(root)
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(usage(), end="")
+        return 0
+    cmd, rest = args[0], args[1:]
+    try:
+        if cmd == "create":
+            cmd_create(root, rest)
+        elif cmd == "inspect":
+            cmd_inspect(rest)
+        else:
+            sys.stderr.write(f"clone: unknown command {cmd!r}\n{usage()}")
+            return 1
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"clone: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

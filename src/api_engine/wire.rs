@@ -22,11 +22,63 @@ pub(super) struct ToolCall {
     pub(super) parse_error: Option<String>,
 }
 
+/// Token & prompt-cache telemetry extracted from one LLM API step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct StepUsage {
+    pub(super) input_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) cache_read_tokens: u64,
+    pub(super) cache_write_tokens: u64,
+}
+
+impl StepUsage {
+    fn merge_openai(&mut self, u: &Value) {
+        if let Some(n) = u
+            .get("prompt_tokens")
+            .or_else(|| u.get("input_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.input_tokens = n;
+        }
+        if let Some(n) = u
+            .get("completion_tokens")
+            .or_else(|| u.get("output_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.output_tokens = n;
+        }
+        if let Some(n) = u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .or_else(|| u.get("cached_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.cache_read_tokens = n;
+        }
+    }
+
+    fn merge_anthropic(&mut self, u: &Value) {
+        if let Some(n) = u.get("input_tokens").and_then(Value::as_u64) {
+            self.input_tokens = n;
+        }
+        if let Some(n) = u.get("output_tokens").and_then(Value::as_u64) {
+            self.output_tokens = n;
+        }
+        if let Some(n) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cache_read_tokens = n;
+        }
+        if let Some(n) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+            self.cache_write_tokens = n;
+        }
+    }
+}
+
 /// Output of one OpenAI Chat Completions step.
 pub(super) struct OpenAiStepOutput {
     pub(super) text: String,
     pub(super) tool_calls: Vec<ToolCall>,
     pub(super) served_model: Option<String>,
+    pub(super) usage: StepUsage,
 }
 
 /// Output of one Anthropic Messages step.
@@ -35,6 +87,7 @@ pub(super) struct AnthropicStepOutput {
     pub(super) tool_calls: Vec<ToolCall>,
     pub(super) assistant_blocks: Vec<Value>,
     pub(super) served_model: Option<String>,
+    pub(super) usage: StepUsage,
 }
 
 /// Callback invoked as soon as tool call `idx` has complete, valid arguments mid-stream.
@@ -81,6 +134,7 @@ pub(super) fn read_openai_response(
     let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
     let mut text = String::new();
     let mut served_model: Option<String> = None;
+    let mut usage = StepUsage::default();
     // Map tool call stream index -> (id, name, arguments_buf)
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut dispatched: HashSet<usize> = HashSet::new();
@@ -115,6 +169,9 @@ pub(super) fn read_openai_response(
             if let Some(m) = chunk.get("model").and_then(Value::as_str) {
                 served_model = Some(m.to_string());
             }
+        }
+        if let Some(u) = chunk.get("usage").filter(|v| v.is_object()) {
+            usage.merge_openai(u);
         }
         let Some(choice) = chunk
             .get("choices")
@@ -217,6 +274,7 @@ pub(super) fn read_openai_response(
         text,
         tool_calls,
         served_model,
+        usage,
     })
 }
 
@@ -252,10 +310,15 @@ fn parse_openai_json(
             cb(&text);
         }
     }
+    let mut usage = StepUsage::default();
+    if let Some(u) = resp.get("usage").filter(|v| v.is_object()) {
+        usage.merge_openai(u);
+    }
     Ok(OpenAiStepOutput {
         text,
         tool_calls,
         served_model,
+        usage,
     })
 }
 
@@ -287,6 +350,7 @@ pub(super) fn read_anthropic_response(
 
     let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
     let mut served_model: Option<String> = None;
+    let mut usage = StepUsage::default();
     let mut blocks: BTreeMap<usize, BlockAcc> = BTreeMap::new();
     let mut cumulative_text = String::new();
     let mut next_tool_seq = 0usize;
@@ -321,12 +385,18 @@ pub(super) fn read_anthropic_response(
                 )));
             }
             Some("message_start") => {
-                if let Some(m) = ev
-                    .get("message")
-                    .and_then(|m| m.get("model"))
-                    .and_then(Value::as_str)
-                {
-                    served_model = Some(m.to_string());
+                if let Some(msg) = ev.get("message") {
+                    if let Some(m) = msg.get("model").and_then(Value::as_str) {
+                        served_model = Some(m.to_string());
+                    }
+                    if let Some(u) = msg.get("usage").filter(|v| v.is_object()) {
+                        usage.merge_anthropic(u);
+                    }
+                }
+            }
+            Some("message_delta") => {
+                if let Some(u) = ev.get("usage").filter(|v| v.is_object()) {
+                    usage.merge_anthropic(u);
                 }
             }
             Some("content_block_start") => {
@@ -470,6 +540,7 @@ pub(super) fn read_anthropic_response(
         tool_calls,
         assistant_blocks,
         served_model,
+        usage,
     })
 }
 
@@ -541,11 +612,16 @@ fn parse_anthropic_json(
             cb(&text);
         }
     }
+    let mut usage = StepUsage::default();
+    if let Some(u) = resp.get("usage").filter(|v| v.is_object()) {
+        usage.merge_anthropic(u);
+    }
     Ok(AnthropicStepOutput {
         text,
         tool_calls,
         assistant_blocks,
         served_model,
+        usage,
     })
 }
 

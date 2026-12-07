@@ -1,10 +1,12 @@
-//! Layer 0 immutable watchdog and atomic release promotion with automatic rollback.
+//! Layer 0 immutable watchdog, daemon supervisor, and atomic release promotion with auto-rollback.
 //!
-//! `agent boot` supervises `bin/current kernel`. If a newly promoted binary crashes
-//! before writing `run/ready` (or exits non-zero within `min_uptime`), Layer 0 reverts
-//! `bin/current` to `bin/previous`, drops the stderr report straight into `state/inbox/`,
-//! and respawns the previous known-good kernel.
+//! `agent boot` supervises BOTH `bin/current kernel` (with automatic rollback to `bin/previous`
+//! if a promoted binary crashes or hangs before `run/ready`) AND any configured plugin daemons
+//! (`daemons.json` / `AGENT_DAEMONS`, hot-restartable via `agent ctl restart <name|all>`).
 
+mod daemons;
+
+use self::daemons::DaemonSupervisor;
 use crate::error::{Error, Result};
 use crate::kernel::EXIT_RELOAD;
 use crate::store::{
@@ -148,7 +150,7 @@ pub fn promote_binary(
     })
 }
 
-/// Supervise `bin/current kernel` with automatic rollback on bad boots.
+/// Supervise `bin/current kernel` (with automatic rollback) alongside any configured daemons.
 ///
 /// # Errors
 ///
@@ -162,6 +164,9 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
             std::env::current_exe().map_err(|err| Error::io("locating current executable", err))?;
         replace_symlink_atomic(&config.layout.current_bin(), &exe)?;
     }
+
+    // Supervise declared plugin daemons across kernel reloads and shut them down cleanly on Drop.
+    let _daemons = DaemonSupervisor::spawn(config.layout.clone(), Arc::clone(&stop));
 
     let mut backoff_secs: u64 = 1;
     while !stop.load(Ordering::Relaxed) {

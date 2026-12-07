@@ -25,6 +25,18 @@ const PIPE_FLUSH_GRACE: Duration = Duration::from_millis(500);
 /// Callback invoked with cumulative visible text while an engine streams a reply.
 pub type StreamCallback<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
+/// Asynchronous mid-turn control signal polled between tool-loop steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnInterrupt {
+    /// Abort the in-flight turn cleanly (`agent ctl cancel <addr>`).
+    Cancel,
+    /// Inject a newly arrived urgent message directly into the active turn.
+    Steer(String),
+}
+
+/// Callback polled between tool-loop steps for live cancel or owner steering.
+pub type InterruptCallback<'a> = &'a (dyn Fn() -> Option<TurnInterrupt> + Send + Sync);
+
 /// Inputs for one synchronous engine turn.
 pub struct TurnRequest<'a> {
     /// Optional first-turn system context (`identity.md` + system prompt + L0 `memory.md`).
@@ -39,6 +51,8 @@ pub struct TurnRequest<'a> {
     pub env: &'a [(String, String)],
     /// Optional progressive streaming callback for cumulative visible text deltas.
     pub on_delta: Option<StreamCallback<'a>>,
+    /// Optional mid-turn interrupt callback polled between tool-loop steps.
+    pub poll_interrupt: Option<InterruptCallback<'a>>,
 }
 
 impl fmt::Debug for TurnRequest<'_> {
@@ -49,6 +63,7 @@ impl fmt::Debug for TurnRequest<'_> {
             .field("session_id", &self.session_id)
             .field("workdir", &self.workdir)
             .field("streaming", &self.on_delta.is_some())
+            .field("interruptible", &self.poll_interrupt.is_some())
             .finish()
     }
 }

@@ -343,6 +343,38 @@ impl Layout {
         self.run_dir().join("reload")
     }
 
+    /// Optional declarative daemon supervision config (`daemons.json`).
+    #[must_use]
+    pub fn daemons_config_path(&self) -> PathBuf {
+        self.root.join("daemons.json")
+    }
+
+    /// Live status snapshot of daemons supervised by Layer 0 (`run/daemons.json`).
+    #[must_use]
+    pub fn daemons_state_path(&self) -> PathBuf {
+        self.run_dir().join("daemons.json")
+    }
+
+    /// Per-daemon log directory (`run/logs/`).
+    #[must_use]
+    pub fn logs_dir(&self) -> PathBuf {
+        self.run_dir().join("logs")
+    }
+
+    /// Hot-restart marker file watched by Layer 0 (`run/restart.<name>`).
+    #[must_use]
+    pub fn restart_marker_path(&self, name: &str) -> PathBuf {
+        self.run_dir()
+            .join(format!("restart.{}", fs::sanitize_stem(name)))
+    }
+
+    /// Live mid-turn cancel marker file watched by kernel/api_engine (`run/cancel.<hash>`).
+    #[must_use]
+    pub fn cancel_marker_path(&self, addr: &Address) -> PathBuf {
+        self.run_dir()
+            .join(format!("cancel.{}", fnv1a_hex(addr.as_str())))
+    }
+
     /// Release binaries directory (`bin/releases/`).
     #[must_use]
     pub fn releases_dir(&self) -> PathBuf {
