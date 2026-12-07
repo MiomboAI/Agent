@@ -138,6 +138,34 @@ pub enum EventKind {
     Signal,
 }
 
+/// Locally verified sender trust tier (`owner` > `lead` > `peer` > `external`),
+/// stamped by comms plugins from local configuration or transport auth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrustTier {
+    /// Human operator / owner of this agent instance.
+    Owner,
+    /// Designated lead / coordinator agent.
+    Lead,
+    /// Collaborating peer agent or allowlisted teammate.
+    Peer,
+    /// Unprivileged or external participant.
+    External,
+}
+
+impl TrustTier {
+    /// Canonical lowercase label for prompts and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Lead => "lead",
+            Self::Peer => "peer",
+            Self::External => "external",
+        }
+    }
+}
+
 /// One normalized inbound event dropped into `state/inbox/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -149,6 +177,9 @@ pub struct Event {
     pub kind: EventKind,
     /// Sender name or source (`"derek"`, `"timer"`, `"boot"`).
     pub sender: String,
+    /// Optional locally verified sender trust tier (`owner` > `lead` > `peer` > `external`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<TrustTier>,
     /// Event text body.
     pub text: String,
     /// Creation time in Unix milliseconds.
@@ -492,6 +523,7 @@ mod tests {
                 direction: LogDirection::In,
                 kind: EventKind::Message,
                 sender: "u",
+                trust: None,
                 session_id: None,
                 model: None,
                 text: &payload,
@@ -508,6 +540,7 @@ mod tests {
                 direction: LogDirection::Out,
                 kind: EventKind::Message,
                 sender: "agent",
+                trust: None,
                 session_id: None,
                 model: Some("test"),
                 text: "done",

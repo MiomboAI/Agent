@@ -98,6 +98,8 @@ def route_slack_event(
     bridge_channel_id: str | None,
     bot_allowlist: set[str],
     prefix: str = "slack",
+    owner_ids: set[str] | None = None,
+    owner_only: bool = False,
 ) -> tuple[dict[str, Any], str, str] | None:
     user = event.get("user")
     if not isinstance(user, str) or not user or user == bot_user_id:
@@ -123,6 +125,16 @@ def route_slack_event(
     from_bot = event.get("bot_id") is not None
     if from_bot and (user not in bot_allowlist or not mentions_self):
         return None
+    trust: str | None = None
+    if from_bot:
+        trust = "peer"
+    elif owner_ids:
+        if user in owner_ids:
+            trust = "owner"
+        elif owner_only:
+            return None
+        else:
+            trust = "external"
 
     channel = event.get("channel")
     if not isinstance(channel, str) or not channel:
@@ -148,7 +160,7 @@ def route_slack_event(
     addressed_to_other = is_bridge and any(uid != bot_user_id for uid in mentioned_ids) and not mentions_self
     clean_text = re.sub(rf"<@{re.escape(bot_user_id)}(?:\|[^>]*)?>", "", raw_text).strip()
 
-    normalized = {
+    normalized: dict[str, Any] = {
         "id": f"{prefix}-{channel}-{ts}",
         "addr": addr,
         "kind": "message",
@@ -159,6 +171,8 @@ def route_slack_event(
         "ambient": ambient,
         "addressed_to_other": addressed_to_other,
     }
+    if trust is not None:
+        normalized["trust"] = trust
     return normalized, channel, ts
 
 

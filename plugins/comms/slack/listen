@@ -49,6 +49,8 @@ def main() -> None:
 
     bridge_channel = os.environ.get("BRIDGE_CHANNEL_ID", "").strip() or None
     bot_allowlist = parse_bot_allowlist(os.environ.get("SLACK_BOT_ALLOWLIST"))
+    owner_ids = parse_bot_allowlist(os.environ.get("SLACK_OWNER_IDS"))
+    owner_only = os.environ.get("SLACK_OWNER_ONLY", "").strip().lower() in ("1", "true", "yes")
     agent_name = (
         os.environ.get("AGENT_NAME", "").strip()
         or os.environ.get("AGENT_SESSION_PREFIX", "").strip()
@@ -177,7 +179,14 @@ def main() -> None:
                             ws.send_text(json.dumps({"envelope_id": env_id}))
                         inner = (data.get("payload") or {}).get("event")
                         if isinstance(inner, dict):
-                            routed = route_slack_event(inner, bot_user_id, bridge_channel, bot_allowlist)
+                            routed = route_slack_event(
+                                inner,
+                                bot_user_id,
+                                bridge_channel,
+                                bot_allowlist,
+                                owner_ids=owner_ids,
+                                owner_only=owner_only,
+                            )
                             if routed is not None:
                                 norm, ch, ts = routed
                                 key = (ch, ts)

@@ -168,6 +168,7 @@ fn run_selftest() -> Result<()> {
         addr: Address::try_new("selftest:room")?,
         kind: EventKind::Message,
         sender: "tester".into(),
+        trust: None,
         text: "ping".into(),
         ts_ms: now_ms(),
         from_bot: false,

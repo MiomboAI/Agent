@@ -11,6 +11,8 @@
     "required": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
     "optional": [
       "BRIDGE_CHANNEL_ID",
+      "SLACK_OWNER_IDS",
+      "SLACK_OWNER_ONLY",
       "SLACK_BOT_ALLOWLIST",
       "LIVENESS_CHANNEL_ID",
       "LIVENESS_LEASE_MINUTES",

@@ -87,6 +87,8 @@ def explain_drop(
     bot_user_id: str,
     bridge_channel_id: str | None,
     bot_allowlist: set[str],
+    owner_ids: set[str] | None = None,
+    owner_only: bool = False,
 ) -> str:
     user = event.get("user")
     if not isinstance(user, str) or not user:
@@ -107,6 +109,8 @@ def explain_drop(
         return "bot_not_allowlisted"
     if from_bot and not mentions_self:
         return "bot_without_mention"
+    if not from_bot and owner_ids and owner_only and user not in owner_ids:
+        return "not_in_owner_ids"
     channel = event.get("channel")
     if not isinstance(channel, str) or not channel:
         return "missing_channel"

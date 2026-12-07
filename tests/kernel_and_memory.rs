@@ -4,7 +4,7 @@ use agent::engine::{Engine, MockEngine, PluginEngine, TurnResult};
 use agent::kernel::{run_kernel, KernelExit};
 use agent::store::{
     create_private_dirs, next_id, now_ms, Address, Event, EventKind, InboxSpool, Layout, Outbound,
-    TimerStore,
+    TimerStore, TrustTier,
 };
 use serde_json::Value;
 use std::fs;
@@ -143,6 +143,7 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
                 addr: addr.clone(),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                trust: Some(TrustTier::Owner),
                 text: text.into(),
                 ts_ms: now_ms() + i as u64,
                 from_bot: false,
@@ -302,6 +303,7 @@ printf '{"response":"addr=%s last=%s","session_id":"plg-1"}\n' "$AGENT_ADDR" "$(
                 addr: Address::try_new(room).expect("addr"),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                trust: Some(TrustTier::Owner),
                 text: format!("ping-{room}"),
                 ts_ms: now_ms(),
                 from_bot: false,
@@ -384,6 +386,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
             addr: addr_a.clone(),
             kind: EventKind::Message,
             sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
             text: "Inspect prod-db-2".into(),
             ts_ms: now_ms(),
             from_bot: false,
@@ -403,6 +406,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
             addr: addr_b.clone(),
             kind: EventKind::Message,
             sender: "alice".into(),
+            trust: Some(TrustTier::Peer),
             text: "LONG_RUNNING_THREAD_B work in progress".into(),
             ts_ms: now_ms(),
             from_bot: false,
@@ -487,14 +491,25 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
         r#"{"name":"customtool","kind":"tool","prompt_hint":"Custom widget (`agent ctl customtool ping`): dynamic test hint."}"#,
     )
     .expect("manifest");
+    // Unconfigured opt-in comms plugin must NOT leak its prompt_hint until its config file exists!
+    let optin_comms = layout.root().join("plugins").join("comms").join("optin");
+    create_private_dirs(&optin_comms).expect("mkdir optin");
+    fs::write(
+        optin_comms.join("plugin.json"),
+        r#"{"name":"optin","kind":"comms","config_files":["optin.json"],"prompt_hint":"Opt-in comms hint (`optin`)."}"#,
+    )
+    .expect("optin manifest");
 
     let seen_sys = Arc::new(Mutex::new(String::new()));
+    let seen_prompt = Arc::new(Mutex::new(String::new()));
     let engine = {
         let seen_sys = Arc::clone(&seen_sys);
+        let seen_prompt = Arc::clone(&seen_prompt);
         Arc::new(MockEngine::from_fn(move |req| {
             if let Some(sys) = req.system {
                 *seen_sys.lock().expect("sys") = sys.to_string();
             }
+            *seen_prompt.lock().expect("prompt") = req.prompt.to_string();
             Ok(TurnResult {
                 response: "ok".into(),
                 session_id: Some("s1".into()),
@@ -517,6 +532,7 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
             addr: Address::try_new("cli:hints").expect("addr"),
             kind: EventKind::Message,
             sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
             text: "hi".into(),
             ts_ms: now_ms(),
             from_bot: false,
@@ -533,6 +549,41 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
     assert!(
         sys.contains("[Discovered Plugins]") && sys.contains("agent ctl customtool ping"),
         "expected dynamic plugin prompt_hint in default system prompt, got:\n{sys}"
+    );
+    assert!(
+        !sys.contains("Opt-in comms hint"),
+        "unconfigured comms plugin must stay omitted from default system prompt, got:\n{sys}"
+    );
+    let p1 = seen_prompt.lock().expect("prompt").clone();
+    assert!(
+        p1.contains("[message from derek (owner) on cli:hints "),
+        "expected unified TrustTier stamp in prompt header, got:\n{p1}"
+    );
+
+    // Once `optin.json` exists in $AGENT_ROOT, a new thread automatically sees its prompt_hint!
+    fs::write(layout.root().join("optin.json"), "{}\n").expect("optin.json");
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "h2".into(),
+            addr: Address::try_new("cli:hints2").expect("addr"),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
+            text: "hi again".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push h2");
+    assert_eq!(
+        wait_outbox(&layout, "cli", 2, Duration::from_secs(5)).len(),
+        2
+    );
+    let sys2 = seen_sys.lock().expect("sys2").clone();
+    assert!(
+        sys2.contains("Opt-in comms hint"),
+        "configured comms plugin must appear in default system prompt, got:\n{sys2}"
     );
 
     stop.store(true, Ordering::Relaxed);

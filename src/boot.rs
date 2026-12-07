@@ -130,6 +130,7 @@ pub fn promote_binary(
             addr: notify_addr,
             kind: EventKind::Signal,
             sender: "promote".into(),
+            trust: None,
             text: format!(
                 "Post-reload continuation (release {}):\n{note}",
                 release_path.display()
@@ -386,6 +387,7 @@ fn attempt_rollback(layout: &Layout, failed_bin: &Path, reason: &str, stderr: &s
         addr: notify_addr,
         kind: EventKind::Signal,
         sender: "boot".into(),
+        trust: None,
         text: report,
         ts_ms: now_ms(),
         from_bot: false,
