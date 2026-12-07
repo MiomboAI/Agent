@@ -78,7 +78,7 @@ pub(super) fn read_openai_response(
         return parse_openai_json(&val, on_delta);
     }
 
-    let mut reader = BufReader::new(resp.into_reader());
+    let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
     let mut text = String::new();
     let mut served_model: Option<String> = None;
     // Map tool call stream index -> (id, name, arguments_buf)
@@ -285,7 +285,7 @@ pub(super) fn read_anthropic_response(
         Ignored,
     }
 
-    let mut reader = BufReader::new(resp.into_reader());
+    let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
     let mut served_model: Option<String> = None;
     let mut blocks: BTreeMap<usize, BlockAcc> = BTreeMap::new();
     let mut cumulative_text = String::new();

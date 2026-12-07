@@ -198,3 +198,93 @@ fn layer0_rolls_back_hung_binary_and_ctl_promote_guards_selftest() {
     drop(_guard);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn ctl_check_and_promote_catch_broken_python_plugin_and_invalid_mcp_json() {
+    let layout = temp_layout("ctl-check");
+    let bin = agent_bin();
+
+    // 1. Healthy workspace passes `agent ctl check`.
+    let ok_out = Command::new(&bin)
+        .args(["ctl", "check"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("ctl check");
+    assert!(
+        ok_out.status.success(),
+        "expected healthy check to pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_out.stdout).expect("valid check json");
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["selftest_ok"], true);
+    assert!(
+        ok_json["plugins_checked"].as_u64().unwrap_or(0) >= 10,
+        "expected bundled python plugins checked, got {ok_json}"
+    );
+
+    // 2. Syntax-broken instance-local Python plugin + invalid mcp.json must fail BOTH `check` and `promote`!
+    let bad_plugin_dir = layout.root().join("plugins").join("badtool");
+    create_private_dirs(&bad_plugin_dir).expect("mkdir badtool");
+    fs::write(
+        bad_plugin_dir.join("plugin.json"),
+        r#"{"name": "badtool", "kind": "tool"}"#,
+    )
+    .expect("manifest");
+    let bad_ctl = bad_plugin_dir.join("ctl");
+    fs::write(&bad_ctl, "#!/usr/bin/env python3\ndef oops(:\n    pass\n").expect("bad ctl");
+    fs::set_permissions(&bad_ctl, fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::write(layout.root().join("mcp.json"), "{ invalid json").expect("bad mcp.json");
+
+    let fail_check = Command::new(&bin)
+        .args(["ctl", "check"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("failing ctl check");
+    assert!(!fail_check.status.success());
+    let fail_stderr = String::from_utf8_lossy(&fail_check.stderr);
+    assert!(
+        fail_stderr.contains("badtool/ctl") && fail_stderr.contains("SyntaxError"),
+        "expected badtool SyntaxError, got: {fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("mcp.json"),
+        "expected mcp.json error, got: {fail_stderr}"
+    );
+
+    let fail_promote = Command::new(&bin)
+        .args(["ctl", "promote"])
+        .arg(&bin)
+        .args(["--no-reload"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("blocked promote");
+    assert!(!fail_promote.status.success());
+    let prom_stderr = String::from_utf8_lossy(&fail_promote.stderr);
+    assert!(
+        prom_stderr.contains("pre-promote check failed") && prom_stderr.contains("badtool/ctl"),
+        "expected promote blocked on broken plugin, got: {prom_stderr}"
+    );
+    assert!(
+        !layout.current_bin().exists(),
+        "promote must not swap bin/current when pre-promote check fails"
+    );
+
+    // 3. Fix both -> `agent ctl check` passes cleanly again!
+    fs::write(&bad_ctl, "#!/usr/bin/env python3\nprint('ok')\n").expect("fix ctl");
+    fs::write(layout.root().join("mcp.json"), r#"{"mcpServers": {}}"#).expect("fix mcp.json");
+    let fixed_check = Command::new(&bin)
+        .args(["ctl", "check"])
+        .env("AGENT_ROOT", layout.root())
+        .output()
+        .expect("fixed ctl check");
+    assert!(
+        fixed_check.status.success(),
+        "expected fixed check to pass: stderr={}",
+        String::from_utf8_lossy(&fixed_check.stderr)
+    );
+
+    let _ = fs::remove_dir_all(layout.root());
+}

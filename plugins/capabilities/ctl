@@ -156,51 +156,85 @@ def discover_skills(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
 
 
 # ---------------------------------------------------------------------------
-# MCP server discovery (never leaks secrets)
+# MCP server discovery (never leaks secrets; supports ${ENV_VAR} expansion)
 # ---------------------------------------------------------------------------
 
+import re as _re
 
-def _normalize_mcp_entry(name: str, cfg: dict[str, Any], source: str) -> dict[str, Any] | None:
+_ENV_REF_RE = _re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+def _expand_env_str(raw: str, missing: list[str]) -> str:
+    def _sub(match: _re.Match[str]) -> str:
+        var = match.group(1)
+        val = os.environ.get(var)
+        if val is None or val == "":
+            if var not in missing:
+                missing.append(var)
+            return ""
+        return val
+
+    return _ENV_REF_RE.sub(_sub, raw)
+
+
+def _normalize_mcp_entry(
+    name: str, cfg: dict[str, Any], source: str, config_path: Path
+) -> dict[str, Any] | None:
     if cfg.get("disabled") is True or cfg.get("enabled") is False:
         return None
+    missing_env: list[str] = []
     cmd = cfg.get("command")
     url = cfg.get("url") or cfg.get("serverUrl") or cfg.get("httpUrl")
     if isinstance(cmd, str) and cmd.strip():
         import shutil
 
-        args = [str(a) for a in (cfg.get("args") or [])]
+        args = [_expand_env_str(str(a), missing_env) for a in (cfg.get("args") or [])]
         raw_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
-        env = {str(k): str(v) for k, v in raw_env.items()}
+        env = {str(k): _expand_env_str(str(v), missing_env) for k, v in raw_env.items()}
         resolved_bin = shutil.which(cmd.strip())
         return {
             "name": name,
             "source": source,
+            "config_path": str(config_path),
             "transport": "stdio",
             "command": cmd.strip(),
             "args": args,
             "cwd": str(cfg["cwd"]) if cfg.get("cwd") else None,
             "env": env,
+            "headers": {},
+            "missing_env_vars": missing_env,
             "installed": resolved_bin is not None or Path(cmd.strip()).is_file(),
             "resolved_bin": resolved_bin or (cmd.strip() if Path(cmd.strip()).is_file() else None),
         }
     if isinstance(url, str) and url.strip():
+        raw_hdrs = cfg.get("headers") if isinstance(cfg.get("headers"), dict) else {}
+        headers = {str(k): _expand_env_str(str(v), missing_env) for k, v in raw_hdrs.items()}
         return {
             "name": name,
             "source": source,
+            "config_path": str(config_path),
             "transport": "http",
-            "url": url.strip(),
+            "url": _expand_env_str(url.strip(), missing_env),
             "env": {},
+            "headers": headers,
+            "missing_env_vars": missing_env,
             "installed": True,
             "resolved_bin": None,
         }
     return None
 
 
-def _load_json_mcps(path: Path, source: str) -> list[dict[str, Any]]:
+def _load_mcp_file(path: Path, source: str, kind: str) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        if kind == "toml":
+            import tomllib
+
+            data = tomllib.loads(raw)
+        else:
+            data = json.loads(raw)
     except Exception:
         return []
     if not isinstance(data, dict):
@@ -211,28 +245,7 @@ def _load_json_mcps(path: Path, source: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for name, cfg in block.items():
         if isinstance(cfg, dict):
-            norm = _normalize_mcp_entry(str(name), cfg, source)
-            if norm:
-                out.append(norm)
-    return out
-
-
-def _load_toml_mcps(path: Path, source: str) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    import tomllib
-
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    block = data.get("mcp_servers") or data.get("mcpServers")
-    if not isinstance(block, dict):
-        return []
-    out: list[dict[str, Any]] = []
-    for name, cfg in block.items():
-        if isinstance(cfg, dict):
-            norm = _normalize_mcp_entry(str(name), cfg, source)
+            norm = _normalize_mcp_entry(str(name), cfg, source, path)
             if norm:
                 out.append(norm)
     return out
@@ -258,18 +271,18 @@ def discover_mcps(root: Path) -> dict[str, dict[str, Any]]:
         ])
 
     for label, path, kind in sources:
-        entries = _load_json_mcps(path, label) if kind == "json" else _load_toml_mcps(path, label)
-        for entry in entries:
+        for entry in _load_mcp_file(path, label, kind):
             if entry["name"] not in found:
                 found[entry["name"]] = entry
     return found
 
 
 def public_mcp_view(entry: dict[str, Any]) -> dict[str, Any]:
-    """Return a secret-safe public view of an MCP server entry (never prints env values)."""
+    """Return a secret-safe public view of an MCP server entry (never prints secret values)."""
     out: dict[str, Any] = {
         "name": entry["name"],
         "source": entry["source"],
+        "config_path": entry.get("config_path"),
         "transport": entry["transport"],
         "installed": entry["installed"],
     }
@@ -282,6 +295,9 @@ def public_mcp_view(entry: dict[str, Any]) -> dict[str, Any]:
         out["env_keys"] = sorted(entry.get("env", {}).keys())
     else:
         out["url"] = entry["url"]
+        out["header_keys"] = sorted(entry.get("headers", {}).keys())
+    if entry.get("missing_env_vars"):
+        out["missing_env_vars"] = entry["missing_env_vars"]
     return out
 
 
@@ -410,17 +426,94 @@ def _mcp_stdio_session(
             proc.stderr.close()
 
 
+def _mcp_http_session(
+    entry: dict[str, Any],
+    request_method: str,
+    request_params: dict[str, Any],
+    timeout_secs: float = DEFAULT_MCP_TIMEOUT_SECS,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Zero-idle-RAM Streamable HTTP MCP JSON-RPC 2.0 client (supports JSON & SSE responses)."""
+    import urllib.request
+
+    url = str(entry["url"])
+    base_hdrs = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        **(entry.get("headers") or {}),
+    }
+    session_id: str | None = None
+
+    def _rpc(payload: dict[str, Any], expect_reply: bool = True) -> dict[str, Any]:
+        nonlocal session_id
+        hdrs = dict(base_hdrs)
+        if session_id:
+            hdrs["Mcp-Session-Id"] = session_id
+        req = urllib.request.Request(
+            url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=hdrs, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+            sid = resp.headers.get("Mcp-Session-Id")
+            if sid:
+                session_id = sid
+            if not expect_reply:
+                resp.read()
+                return {}
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+        if "text/event-stream" in ctype:
+            msg = None
+            for line in raw.splitlines():
+                if line.startswith("data:"):
+                    piece = line[5:].strip()
+                    if piece.startswith("{"):
+                        msg = json.loads(piece)
+            if not isinstance(msg, dict):
+                raise RuntimeError(f"HTTP MCP {entry['name']!r} returned empty SSE stream")
+        else:
+            msg = json.loads(raw) if raw else {}
+        if isinstance(msg, dict) and msg.get("error") is not None:
+            raise RuntimeError(f"MCP error from {entry['name']!r}: {msg['error']}")
+        res = msg.get("result") if isinstance(msg, dict) else None
+        return res if isinstance(res, dict) else {"value": res}
+
+    init_res = _rpc({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "agent-capabilities", "version": "0.3.0"},
+        },
+    })
+    try:
+        _rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, expect_reply=False)
+    except Exception:
+        pass
+    call_res = _rpc({"jsonrpc": "2.0", "id": 2, "method": request_method, "params": request_params})
+    return init_res, call_res
+
+
+def _mcp_session(
+    entry: dict[str, Any],
+    root: Path,
+    request_method: str,
+    request_params: dict[str, Any],
+    timeout_secs: float = DEFAULT_MCP_TIMEOUT_SECS,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if entry["transport"] == "http":
+        return _mcp_http_session(entry, request_method, request_params, timeout_secs)
+    return _mcp_stdio_session(entry, root, request_method, request_params, timeout_secs)
+
+
 def probe_mcp_server(entry: dict[str, Any], root: Path, timeout_secs: float) -> dict[str, Any]:
     view = public_mcp_view(entry)
-    if entry["transport"] != "stdio":
-        view["status"] = "configured_http"
-        return view
-    if not entry["installed"]:
+    if entry["transport"] == "stdio" and not entry["installed"]:
         view["status"] = "missing_binary"
         return view
     t0 = time.monotonic()
     try:
-        init_res, tools_res = _mcp_stdio_session(entry, root, "tools/list", {}, timeout_secs)
+        init_res, tools_res = _mcp_session(entry, root, "tools/list", {}, timeout_secs)
         tools = tools_res.get("tools") if isinstance(tools_res.get("tools"), list) else []
         view["status"] = "ok"
         view["latency_ms"] = int((time.monotonic() - t0) * 1000)
@@ -479,7 +572,12 @@ def main() -> int:
                     s for s in skills
                     if query in s["name"].lower() or query in s["description"].lower()
                 ]
-            print(json.dumps({"count": len(skills), "skills": skills, "warnings": warnings}, indent=2, ensure_ascii=False))
+            print(json.dumps({
+                "instance_skills_dir": str(root / "skills"),
+                "count": len(skills),
+                "skills": skills,
+                "warnings": warnings,
+            }, indent=2, ensure_ascii=False))
         elif cmd == "skill":
             if not rest:
                 raise ValueError("usage: agent ctl capabilities skill <name>")
@@ -493,7 +591,11 @@ def main() -> int:
         elif cmd == "mcps":
             mcps = discover_mcps(root)
             rows = [public_mcp_view(mcps[k]) for k in sorted(mcps)]
-            print(json.dumps({"count": len(rows), "mcps": rows}, indent=2, ensure_ascii=False))
+            print(json.dumps({
+                "instance_mcp_config": str(root / "mcp.json"),
+                "count": len(rows),
+                "mcps": rows,
+            }, indent=2, ensure_ascii=False))
         elif cmd == "verify":
             timeout = DEFAULT_MCP_TIMEOUT_SECS
             names: list[str] = []
@@ -526,7 +628,7 @@ def main() -> int:
             mcps = discover_mcps(root)
             if server not in mcps:
                 raise ValueError(f"MCP server not found: {server!r}")
-            init_res, tools_res = _mcp_stdio_session(mcps[server], root, "tools/list", {}, timeout)
+            init_res, tools_res = _mcp_session(mcps[server], root, "tools/list", {}, timeout)
             print(json.dumps({
                 "server": server,
                 "server_info": init_res.get("serverInfo"),
@@ -558,7 +660,7 @@ def main() -> int:
             mcps = discover_mcps(root)
             if server not in mcps:
                 raise ValueError(f"MCP server not found: {server!r}")
-            _, result = _mcp_stdio_session(
+            _, result = _mcp_session(
                 mcps[server], root, "tools/call", {"name": tool, "arguments": tool_args}
             )
             print(json.dumps({"server": server, "tool": tool, "result": result}, indent=2, ensure_ascii=False))

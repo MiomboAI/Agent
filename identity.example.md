@@ -7,7 +7,7 @@
   prepends it, ahead of the built-in operating rules, to that
   conversation — that prepending is the bootstrap. Conversations
   already underway keep the identity they started with; delete a
-  thread's entry in state/conversations.json to re-bootstrap it.
+  thread's file in state/threads/ to re-bootstrap it.
   Editing identity.md never requires a restart or a state edit.
 
   Write in second person ("You are..."). Cover four things:

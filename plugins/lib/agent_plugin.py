@@ -58,11 +58,10 @@ def ensure_private_dir(path: Path) -> None:
         pass
 
 
-def atomic_write_json(path: Path, data: Any) -> None:
-    """Write JSON atomically with mode 0600 inside a 0700 parent directory."""
+def atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Write raw bytes atomically with mode 0600 inside a 0700 parent directory."""
     global _SEQ
     ensure_private_dir(path.parent)
-    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     while True:
         _SEQ += 1
         tmp = path.parent / f".{path.name}.{os.getpid()}.{_SEQ}.tmp"
@@ -86,6 +85,39 @@ def atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically with mode 0600 inside a 0700 parent directory."""
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    """Write JSON atomically with mode 0600 inside a 0700 parent directory."""
+    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    atomic_write_bytes(path, payload)
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """Return True if `pid` refers to a live, non-zombie POSIX process."""
+    if not pid or pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen > 0 and raw[rparen + 2 : rparen + 3] == "Z":
+                return False
+        except OSError:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def push_inbox(root: Path, event: dict[str, Any]) -> Path:
     """Persist one normalized inbound Event atomically into `state/inbox/`."""
     global _SEQ
@@ -99,6 +131,31 @@ def push_inbox(root: Path, event: dict[str, Any]) -> Path:
     path = inbox / f"{ts_ms:013d}-{_SEQ:06d}-{stem}.json"
     atomic_write_json(path, event)
     return path
+
+
+def push_signal(
+    root: Path,
+    addr: str,
+    sig_id: str,
+    sender: str,
+    text: str,
+    ts_ms: int | None = None,
+) -> Path:
+    """Push a standard non-ambient `kind: "signal"` wake-up into `state/inbox/`."""
+    return push_inbox(
+        root,
+        {
+            "id": sig_id,
+            "addr": addr,
+            "kind": "signal",
+            "sender": sender,
+            "text": text,
+            "ts_ms": ts_ms if ts_ms is not None else now_ms(),
+            "from_bot": False,
+            "ambient": False,
+            "addressed_to_other": False,
+        },
+    )
 
 
 def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, Any]]]:

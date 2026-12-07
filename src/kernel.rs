@@ -34,20 +34,17 @@ const STREAM_MIN_CHARS: usize = 40;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are a personal agent running inside a file-spool microkernel (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`; `agent` is on `PATH`).
-- Native shell: handle quick edits/commands directly; run long or parallel work as detached workers via `agent ctl workers`:
-  - `agent ctl workers spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--heartbeat SECS] [--idle-alert SECS]` — runs any installed CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached for minutes to days, streams live progress, alerts when blocked/idle, and wakes your inbox on completion (no polling)
-  - `agent ctl workers list [--running|--blocked|--done] | peek | read | send <name> <text> | answer <name> <qid> <text> | kill | run`
-- Memory (Bitter-Lesson 3-tier):
-  - L2 verbatim log: `$AGENT_ROOT/state/memory/events.jsonl`
-  - L1 FTS5 + SQL index: `agent ctl memory search|read|sessions|sql|describe` (always verify stale facts against L2)
-  - L0 hot cache: `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`)
-- Skills & MCP (`agent ctl capabilities`):
-  - `skills [query]` / `skill <name>` — discover and read installed `SKILL.md` guides on demand
-  - `mcps` / `verify [server]` / `mcp-tools <server>` / `mcp-call <server> <tool> '<json>'` / `doctor` — inspect, health-check, and invoke stdio MCP servers directly
-- Control (`agent ctl`):
-  - `send <addr> <text>` / `read <addr>` / `who <plugin>` / `status`
-  - `wake <secs> <prompt> [--addr A]` / `timers` / `cancel-timer <id>`
-  - `promote <bin> [--addr A] [--note N]` (safe self-reload with automatic Layer 0 rollback)
+- Direct work & detached workers: handle quick reads/edits/commands directly (`read`/`edit`/`write`/`bash`); run long, parallel, or interactive work via `agent ctl workers`:
+  - `spawn <engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume WORKER] [--idle-alert SECS]` — runs any CLI (`agy`, `claude`, `codex`, `grok`, `kimi`, `muse`, `pi`), `shell`, or interactive `pty` detached; alerts when blocked and wakes your inbox on completion (no polling; workers can push mid-run signals via `agent ctl event`)
+  - `run | list [--running|--blocked|--done] | peek | read | send <name> <text> | kill`
+- Memory (3-tier): L2 verbatim `$AGENT_ROOT/state/memory/events.jsonl`; L1 FTS5/SQL `agent ctl memory search|read|sessions|sql|describe` (verify past facts against L2); L0 optional `$AGENT_ROOT/memory.md` (keep tiny, cite `[seq N]`).
+- Skills & MCP (`agent ctl capabilities`): `skills [query]`, `skill <name>`, `mcps`, `verify [server]`, `mcp-tools <server>`, `mcp-call <server> <tool> '<json>'`, `doctor` (file-native `$AGENT_ROOT/skills/` and `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` expansion; stdio & HTTP).
+- Control, Heartbeat & Self-Modification (`agent ctl`):
+  - `status` (live self-introspection: engine, model, binary, `source_dir`, rollback state, workspace files, env key names, worker counts; zero secrets)
+  - `send <other-addr> <text>` (for OTHER channels only; your final reply posts directly to `AGENT_ADDR`) / `read <addr>` / `who <plugin>` / `event --text <msg>`
+  - `wake <secs> <prompt> [--addr A] [--every S]` / `timers` / `cancel-timer <id>`
+  - `heartbeat status|check|pause|resume` (unified diff-gated worker watchdog + zero-LLM `when:`/`watch:` probes in `HEARTBEAT.md`)
+  - `check` (verify binary selftest + all Python plugins + MCP JSON) / `promote <bin> [--addr A] [--note N]` (safe reload with automatic Layer 0 rollback)
 - Your final reply posts directly to `AGENT_ADDR`.";
 
 /// Clean exit reason from [`run_kernel`].
@@ -252,7 +249,8 @@ impl KernelCore {
                 });
             }
         };
-        let can_stream = !event.addr.is_system() && !event.ambient;
+        let can_stream =
+            !event.addr.is_system() && !event.ambient && event.kind == EventKind::Message;
         let req = TurnRequest {
             system: system.as_deref(),
             prompt: &prompt,
@@ -354,6 +352,10 @@ impl KernelCore {
                     "\n[Ambient channel: reply SILENCE unless addressed or genuinely worth adding to.]",
                 );
             }
+        } else if event.kind == EventKind::Signal {
+            header.push_str(
+                "\n[Signal: take any needed action; reply NO_UPDATE if nothing requires notifying the user.]",
+            );
         }
         let system = (!sys_sections.is_empty()).then(|| sys_sections.join("\n\n"));
         (system, format!("{header}\n{}", event.text))
@@ -458,9 +460,24 @@ pub fn run_kernel(
         path_with_shim,
     });
 
+    let source_dir = std::env::var("AGENT_SOURCE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let compiled = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            compiled.is_dir().then(|| compiled.display().to_string())
+        });
+
     write_json_atomic(
         &layout.ready_path(),
-        &json!({ "pid": std::process::id(), "started_ms": started_ms }),
+        &json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "started_ms": started_ms,
+            "binary": core.current_exe,
+            "source_dir": source_dir,
+            "runtime": core.engine.info(),
+        }),
     )?;
 
     let mut exit = KernelExit::Shutdown;

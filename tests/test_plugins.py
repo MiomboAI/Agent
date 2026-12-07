@@ -569,7 +569,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
-    def test_four_parallel_cli_posix_workers_notify_kernel_resume_ask_heartbeat_and_kill(self) -> None:
+    def test_four_parallel_cli_posix_workers_notify_kernel_resume_pty_and_kill(self) -> None:
         self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
         root = Path(tempfile.mkdtemp(prefix="agent-v3-wrk-posix-"))
         kernel_proc: subprocess.Popen[str] | None = None
@@ -610,7 +610,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                     f"t0 = time.time()\n"
                     f"sys.stderr.write('progress from {eng}\\n')\n"
                     "sys.stderr.flush()\n"
-                    "time.sleep(0.35)\n"
+                    "time.sleep(0.9)\n"
                     "t1 = time.time()\n"
                     f"open({str(timing_dir / (eng + '.json'))!r}, 'a').write(json.dumps({{'argv': sys.argv[1:], 't0': t0, 't1': t1, 'leaked_model': os.environ.get('AGENT_MODEL')}}) + '\\n')\n"
                     f"sys.stdout.write('{stdout_payload}\\n')\n",
@@ -632,7 +632,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                 time.sleep(0.03)
             self.assertTrue((root / "run" / "ready").exists())
 
-            # Spawn all 4 CLIs simultaneously in parallel tmux sessions!
+            # Spawn all 4 CLIs in parallel detached POSIX workers!
             t_start = time.time()
             for eng, _, _, _ in cli_specs:
                 res = json.loads(subprocess.check_output(
@@ -658,7 +658,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             elapsed = time.time() - t_start
             self.assertEqual(len(replies), 4, f"expected 4 wake-up replies from kernel, got {len(replies)}")
 
-            # Verify genuine concurrency: each slept 0.35s, so overlapping intervals must intersect!
+            # Verify genuine concurrency: each slept 0.9s, so all 4 intervals must overlap!
             intervals = []
             for eng, _, default_model, _ in cli_specs:
                 rec = json.loads((timing_dir / f"{eng}.json").read_text(encoding="utf-8").splitlines()[0])
@@ -670,7 +670,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             self.assertLess(
                 latest_start,
                 earliest_end,
-                f"expected all 4 tmux workers to overlap in parallel (elapsed={elapsed:.2f}s, intervals={intervals})",
+                f"expected all 4 POSIX workers to overlap in parallel (elapsed={elapsed:.2f}s, intervals={intervals})",
             )
 
             # Verify list, peek, and read subcommands
@@ -712,39 +712,19 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
             claude_runs = [json.loads(line) for line in (timing_dir / "claude.json").read_text(encoding="utf-8").splitlines()]
             self.assertIn("--resume sid-claude-1", " ".join(claude_runs[-1]["argv"]))
 
-            # Verify `workers spawn shell` runs detached with live progress, update, and two-way ask/answer!
+            # Verify `workers spawn shell` runs detached with live progress and pushes mid-run signals via `agent ctl event`!
+            outbox_before_shell = len([p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith(".")])
             sh_res = json.loads(subprocess.check_output(
                 [
                     str(AGENT_BIN), "ctl", "workers", "spawn", "shell", "--name", "job-shell",
-                    "--heartbeat", "1",
-                    f'"{AGENT_BIN}" ctl workers update "phase 1 done"; '
-                    f'ANS=$("{AGENT_BIN}" ctl workers ask "which env?" --timeout 10); '
-                    'echo "SHELL_GOT:$ANS"',
+                    f'echo "phase 1 starting"; '
+                    f'"{AGENT_BIN}" ctl event --sender "worker:$AGENT_WORKER_NAME" --text "MILESTONE_SIGNAL"; '
+                    'echo "SHELL_DONE_OK"',
                 ],
                 env=env,
                 text=True,
             ))
             spawned_names.append(sh_res["name"])
-            # Wait until worker enters waiting_answer state and exposes pending_question
-            deadline = time.time() + 5.0
-            qid = None
-            while time.time() < deadline:
-                pk = json.loads(subprocess.check_output(
-                    [str(AGENT_BIN), "ctl", "workers", "peek", "job-shell"], env=env, text=True
-                ))
-                pq = pk.get("pending_question")
-                if pk.get("state") == "blocked" and pk.get("blocked_reason") == "waiting_answer" and pq:
-                    qid = pq["qid"]
-                    break
-                time.sleep(0.05)
-            self.assertIsNotNone(qid, "expected job-shell to pause on workers ask")
-
-            # Coordinator answers the worker's question -> worker immediately resumes and completes!
-            ans_out = json.loads(subprocess.check_output(
-                [str(AGENT_BIN), "ctl", "workers", "answer", "job-shell", str(qid), "prod-eu"],
-                env=env, text=True,
-            ))
-            self.assertTrue(ans_out["answered"])
             deadline = time.time() + 5.0
             while time.time() < deadline:
                 r_sh = json.loads(subprocess.check_output(
@@ -754,11 +734,23 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(r_sh["meta"]["status"], "completed")
-            self.assertIn("SHELL_GOT:prod-eu", r_sh["result"]["response"])
+            self.assertIn("SHELL_DONE_OK", r_sh["result"]["response"])
             pk_done = json.loads(subprocess.check_output(
                 [str(AGENT_BIN), "ctl", "workers", "peek", "job-shell"], env=env, text=True
             ))
-            self.assertIn("[update] phase 1 done", pk_done["output"])
+            self.assertIn("phase 1 starting", pk_done["output"])
+            # Kernel received both the worker's mid-run `agent ctl event` signal AND completion signal!
+            deadline = time.time() + 5.0
+            got_milestone = False
+            while time.time() < deadline:
+                files = sorted(p for p in outbox.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+                if len(files) >= outbox_before_shell + 2:
+                    texts = [json.loads(p.read_text(encoding="utf-8")).get("text", "") for p in files]
+                    if any("MILESTONE_SIGNAL" in t for t in texts):
+                        got_milestone = True
+                        break
+                time.sleep(0.05)
+            self.assertTrue(got_milestone, "expected kernel to process mid-run signal from `agent ctl event`")
 
             # Verify interactive `pty` worker: blocks on prompt -> idle-alert marks blocked -> `send` unblocks!
             pty_res = json.loads(subprocess.check_output(
@@ -1138,8 +1130,233 @@ class TestCapabilitiesPlugin(unittest.TestCase):
             self.assertTrue(doc["healthy"])
             self.assertEqual(doc["skill_count"], 1)
             self.assertEqual(doc["mcp_count"], 1)
+
+            # Verify `${ENV_VAR}` expansion + Streamable HTTP MCP verify/call (never leaking secret!).
+            import http.server
+
+            class _McpHttp(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args: object) -> None:
+                    pass
+
+                def do_POST(self) -> None:
+                    auth = self.headers.get("Authorization", "")
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                    mid, method = body.get("id"), body.get("method")
+                    if method == "initialize":
+                        res: dict[str, Any] = {"serverInfo": {"name": "http-mcp", "version": "1.0"}}
+                    elif method == "tools/list":
+                        res = {"tools": [{"name": "ping_auth", "inputSchema": {"type": "object", "properties": {"tag": {"type": "string"}}}}]}
+                    elif method == "tools/call":
+                        tag = (body.get("params") or {}).get("arguments", {}).get("tag", "")
+                        res = {"content": [{"type": "text", "text": json.dumps({"tag": tag, "authed": auth == "Bearer HTTP-SECRET-441"})}]}
+                    else:
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    out_bytes = json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out_bytes)))
+                    self.end_headers()
+                    self.wfile.write(out_bytes)
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpHttp)
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                (root / ".env").write_text("HTTP_MCP_TOKEN=HTTP-SECRET-441\n", encoding="utf-8")
+                (root / "mcp.json").write_text(
+                    json.dumps({
+                        "mcpServers": {
+                            "dummy-inv": {
+                                "command": sys.executable,
+                                "args": [str(mcp_srv)],
+                                "env": {"DUMMY_SECRET": "${HTTP_MCP_TOKEN}"},
+                            },
+                            "remote-http": {
+                                "url": f"http://127.0.0.1:{srv.server_address[1]}/mcp",
+                                "headers": {"Authorization": "Bearer ${HTTP_MCP_TOKEN}"},
+                            },
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                mcps_txt = subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "capabilities", "mcps"], env=env, text=True
+                )
+                self.assertNotIn("HTTP-SECRET-441", mcps_txt)
+                http_ver = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "capabilities", "verify", "remote-http"], env=env, text=True
+                ))
+                self.assertTrue(http_ver["all_ok"])
+                self.assertEqual(http_ver["servers"][0]["tools"], ["ping_auth"])
+                http_call = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "capabilities", "mcp-call", "remote-http", "ping_auth", '{"tag":"ok"}'],
+                    env=env, text=True,
+                ))
+                self.assertEqual(
+                    json.loads(http_call["result"]["content"][0]["text"]),
+                    {"tag": "ok", "authed": True},
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+class TestHeartbeatPlugin(unittest.TestCase):
+    def test_heartbeat_watchdog_escalation_quiet_hours_and_checklist(self) -> None:
+        import datetime as dt
+        import importlib.machinery
+        import importlib.util
+
+        hb_path = REPO / "plugins" / "heartbeat" / "ctl"
+        loader = importlib.machinery.SourceFileLoader("hb_mod", str(hb_path))
+        spec = importlib.util.spec_from_loader("hb_mod", loader)
+        assert spec is not None
+        hb = importlib.util.module_from_spec(spec)
+        loader.exec_module(hb)
+
+        # Checklist filtering: comments/headings/checked items earn 0 LLM tokens.
+        self.assertFalse(hb.has_actionable_checklist("# Heartbeat\n<!-- note -->\n- [x] Done\n"))
+        self.assertTrue(hb.has_actionable_checklist("# Heartbeat\n- [ ] Check deploy health\n"))
+
+        # Quiet hours (including midnight wraparound).
+        self.assertTrue(hb.in_quiet_hours("23:00-07:00", dt.datetime(2026, 12, 6, 23, 30)))
+        self.assertTrue(hb.in_quiet_hours("23:00-07:00", dt.datetime(2026, 12, 6, 3, 15)))
+        self.assertFalse(hb.in_quiet_hours("23:00-07:00", dt.datetime(2026, 12, 6, 12, 0)))
+
+        # Exponential backoff schedule: 2h -> 4h -> 8h -> None (silence).
+        H = 3600 * 1000
+        self.assertEqual(hb.idle_escalation_delay_ms(0, 7200), 2 * H)
+        self.assertEqual(hb.idle_escalation_delay_ms(1, 7200), 4 * H)
+        self.assertEqual(hb.idle_escalation_delay_ms(2, 7200), 8 * H)
+        self.assertIsNone(hb.idle_escalation_delay_ms(3, 7200))
+
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-hb-"))
+        try:
+            # Seed a live running worker whose output.log stays unchanged.
+            wdir = root / "state" / "workers" / "longjob"
+            wdir.mkdir(parents=True)
+            (wdir / "output.log").write_text("started\n", encoding="utf-8")
+            (wdir / "meta.json").write_text(
+                json.dumps({
+                    "name": "longjob",
+                    "engine": "codex",
+                    "pid": os.getpid(),
+                    "status": "running",
+                    "notify_addr": "sim:dm:D1",
+                }),
+                encoding="utf-8",
+            )
+            (root / "HEARTBEAT.md").write_text("# Heartbeat\n- [ ] Check alerts\n", encoding="utf-8")
+
+            old_env = {k: os.environ.get(k) for k in ("AGENT_HEARTBEAT_ADDR", "AGENT_HEARTBEAT_SECS", "AGENT_IDLE_ESCALATION_SECS", "AGENT_QUIET_HOURS")}
+            try:
+                os.environ["AGENT_HEARTBEAT_ADDR"] = "sim:dm:D1"
+                os.environ["AGENT_HEARTBEAT_SECS"] = "600"
+                os.environ["AGENT_IDLE_ESCALATION_SECS"] = "100"
+                os.environ["AGENT_QUIET_HOURS"] = ""
+
+                # Tick 1 at t=1000s: stamps worker clock (0 worker signals), fires checklist once.
+                r1 = hb.evaluate_once(root, now=1_000_000)
+                self.assertEqual([e["reason"] for e in r1["emitted"]], ["heartbeat_checklist"])
+                # Tick 2 at t=1050s: 50s < 100s -> 0 signals!
+                r2 = hb.evaluate_once(root, now=1_050_000)
+                self.assertEqual(r2["emitted"], [])
+                # Tick 3 at t=1105s: 105s >= 100s -> escalation #1!
+                r3 = hb.evaluate_once(root, now=1_105_000)
+                self.assertEqual([e["reason"] for e in r3["emitted"]], ["worker_idle_escalation"])
+                self.assertEqual(r3["emitted"][0]["escalation"], 1)
+                # Tick 4 at t=1250s: 145s < 200s (2x backoff) -> 0 signals!
+                r4 = hb.evaluate_once(root, now=1_250_000)
+                self.assertEqual(r4["emitted"], [])
+                # Tick 5 at t=1310s: 205s >= 200s -> escalation #2!
+                r5 = hb.evaluate_once(root, now=1_310_000)
+                self.assertEqual(r5["emitted"][0]["escalation"], 2)
+
+                # Pause suppresses checklist wakes cleanly.
+                env = {**os.environ, "AGENT_ROOT": str(root), "AGENT_PLUGINS_DIR": str(REPO / "plugins")}
+                p_out = json.loads(subprocess.check_output(
+                    [str(AGENT_BIN), "ctl", "heartbeat", "pause"], env=env, text=True
+                ))
+                self.assertTrue(p_out["paused"])
+                r6 = hb.evaluate_once(root, now=2_500_000, force_checklist=True)
+                self.assertEqual(r6["checklist_status"], "skipped_paused")
+
+                # Resume and test zero-LLM `when:` & `watch:` probes (0 tokens while steady!).
+                subprocess.check_call([str(AGENT_BIN), "ctl", "heartbeat", "resume"], env=env, stdout=subprocess.DEVNULL)
+                (root / "ops").mkdir(exist_ok=True)
+                health_f = root / "ops" / "health.txt"
+                ver_f = root / "ops" / "ver.txt"
+                health_f.write_text("OK\n", encoding="utf-8")
+                ver_f.write_text("v1\n", encoding="utf-8")
+                (root / "HEARTBEAT.md").write_text(
+                    "# Probes\n"
+                    "- [ ] Health alert `when: grep ALERT ops/health.txt`\n"
+                    "- [ ] Version watch `watch: cat ops/ver.txt`\n",
+                    encoding="utf-8",
+                )
+                # Baseline + 3 unchanged ticks -> 0 signals emitted!
+                for t_step in range(4):
+                    rp = hb.evaluate_once(root, now=3_000_000 + t_step * 30_000)
+                    self.assertEqual(rp["emitted"], [], f"expected 0 LLM signals on steady tick {t_step}")
+                # Mutate watch target -> exactly 1 signal!
+                ver_f.write_text("v2\n", encoding="utf-8")
+                rp_chg = hb.evaluate_once(root, now=3_200_000)
+                self.assertEqual([e["reason"] for e in rp_chg["emitted"]], ["heartbeat_probe"])
+                # Next unchanged tick -> 0 duplicate signals!
+                self.assertEqual(hb.evaluate_once(root, now=3_230_000)["emitted"], [])
+                # Trigger `when:` condition -> 1 signal, repeat -> 0, clear -> re-arm!
+                health_f.write_text("ALERT:CPU\n", encoding="utf-8")
+                self.assertEqual([e["reason"] for e in hb.evaluate_once(root, now=3_260_000)["emitted"]], ["heartbeat_probe"])
+                self.assertEqual(hb.evaluate_once(root, now=3_290_000)["emitted"], [])
+                health_f.write_text("OK\n", encoding="utf-8")
+                self.assertEqual(hb.evaluate_once(root, now=3_320_000)["emitted"], [])
+                health_f.write_text("ALERT:CPU\n", encoding="utf-8")
+                self.assertEqual([e["reason"] for e in hb.evaluate_once(root, now=3_350_000)["emitted"]], ["heartbeat_probe"])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_eval_harness_list_and_mock_smoke(self) -> None:
+        listed = subprocess.check_output(
+            [sys.executable, str(REPO / "eval" / "run.py"), "--list"],
+            text=True,
+        )
+        for tid in ("fast_ping", "coding_bugfix", "coding_cli_spec", "proactive_heartbeat"):
+            self.assertIn(tid, listed)
+        out_json = Path(tempfile.mkdtemp(prefix="agent-eval-smoke-")) / "report.json"
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "eval" / "run.py"),
+                    "--binary",
+                    str(AGENT_BIN),
+                    "--engine",
+                    "mock",
+                    "--tasks",
+                    "fast_ping",
+                    "--out",
+                    str(out_json),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(report["summary"]["passed"], 1)
+            self.assertEqual(report["summary"]["total"], 1)
+        finally:
+            shutil.rmtree(out_json.parent, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Long-lived proactive heartbeat daemon (`agent plugin heartbeat`)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+ctl = Path(__file__).resolve().parent / "ctl"
+os.execv(sys.executable, [sys.executable, str(ctl), "_daemon", *sys.argv[1:]])

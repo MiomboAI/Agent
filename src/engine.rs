@@ -7,9 +7,10 @@
 use crate::api_engine::{ApiEngine, ApiProtocol};
 use crate::error::{Error, Result};
 use crate::store::{find_plugin, Layout, PluginKind};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fmt;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -71,6 +72,11 @@ pub trait Engine: Send + Sync {
     ///
     /// Returns an error if spawning, timeout, or non-zero exit occurs.
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult>;
+
+    /// Secret-safe runtime metadata for self-introspection (`run/ready` & `agent ctl status`).
+    fn info(&self) -> Value {
+        json!({ "kind": "unknown" })
+    }
 }
 
 /// Runs any executable plugin (`plugins/engines/<name>/run` or `AGENT_COMMAND`).
@@ -79,16 +85,23 @@ pub struct PluginEngine {
     program: PathBuf,
     args: Vec<String>,
     timeout: Duration,
+    info: Value,
 }
 
 impl PluginEngine {
     /// Construct an engine invoking `program` with `args` and `timeout`.
     #[must_use]
     pub fn new(program: impl Into<PathBuf>, args: Vec<String>, timeout: Duration) -> Self {
+        let program = program.into();
+        let info = json!({
+            "kind": "plugin",
+            "program": program.display().to_string(),
+        });
         Self {
-            program: program.into(),
+            program,
             args,
             timeout,
+            info,
         }
     }
 
@@ -119,7 +132,14 @@ impl PluginEngine {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| Error::msg("AGENT_ENGINE=command requires AGENT_COMMAND"))?;
-            return Ok(Self::new("sh", vec!["-c".into(), cmd], timeout));
+            let mut eng = Self::new("sh", vec!["-c".into(), cmd.clone()], timeout);
+            eng.info = json!({
+                "kind": "command",
+                "engine": "command",
+                "command": cmd,
+                "timeout_ms": timeout_ms,
+            });
+            return Ok(eng);
         }
 
         let plugin = find_plugin(layout, PluginKind::Engine, &engine_name)?;
@@ -129,7 +149,42 @@ impl PluginEngine {
                 plugin.dir.join("run").display()
             ))
         })?;
-        Ok(Self::new(run, Vec::new(), timeout))
+        let prefix = engine_name.to_ascii_uppercase().replace('-', "_");
+        let pick = |shared: &str, manifest_key: &str| -> Option<String> {
+            let env_nonempty = |k: &str| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            };
+            env_nonempty(&format!("AGENT_{shared}"))
+                .or_else(|| env_nonempty(&format!("{prefix}_{shared}")))
+                .or_else(|| {
+                    plugin
+                        .manifest
+                        .get(manifest_key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+        };
+        let mut eng = Self::new(&run, Vec::new(), timeout);
+        eng.info = json!({
+            "kind": "plugin",
+            "engine": engine_name,
+            "model": pick("MODEL", "default_model"),
+            "effort": pick("EFFORT", "default_effort"),
+            "service_tier": pick("SERVICE_TIER", "default_service_tier"),
+            "binary": std::env::var(format!("{prefix}_BIN"))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| plugin.manifest.get("binary").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_else(|| engine_name.clone()),
+            "entrypoint": run.display().to_string(),
+            "timeout_ms": timeout_ms,
+        });
+        Ok(eng)
     }
 }
 
@@ -157,6 +212,10 @@ impl Engine for PluginEngine {
             self.timeout,
         )?;
         Ok(parse_plugin_output(&stdout, req.session_id))
+    }
+
+    fn info(&self) -> Value {
+        self.info.clone()
     }
 }
 
@@ -205,6 +264,10 @@ impl MockEngine {
 impl Engine for MockEngine {
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult> {
         (self.handler)(req)
+    }
+
+    fn info(&self) -> Value {
+        json!({ "kind": "mock", "engine": "mock", "model": "mock" })
     }
 }
 
@@ -306,6 +369,7 @@ fn run_subprocess(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|err| Error::msg(format!("spawning {}: {err}", program.display())))?;
 
@@ -330,6 +394,7 @@ fn run_subprocess(
     );
 
     let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
     let status = loop {
         match child
             .try_wait()
@@ -338,6 +403,13 @@ fn run_subprocess(
             Some(status) => break status,
             None => {
                 if Instant::now() >= deadline {
+                    let pgid = child.id();
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &format!("-{pgid}")])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                     let _ = child.kill();
                     let _ = child.wait();
                     let tail = tail_chars(read_buf(&err_buf).trim(), 500);
@@ -347,7 +419,8 @@ fn run_subprocess(
                         format!("engine timed out: {}: {tail}", program.display())
                     }));
                 }
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(15);
             }
         }
     };

@@ -19,16 +19,27 @@
 
 ## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
 
-- **Native Rust Direct-API Engines (`src/api_engine/`):** `AGENT_ENGINE=openai` (any OpenAI Chat Completions compatible API: OpenAI, Cerebras, Z.ai, Fireworks, DeepSeek, Groq, xAI, Moonshot, OpenRouter, Ollama, vLLM) and `AGENT_ENGINE=anthropic` (any Anthropic Messages API with 3-breakpoint `cache_control: ephemeral` prompt caching on tools, system, and latest user turn). Runs in-process inside the persistent Rust kernel with pre-warmed HTTP/1.1 + TLS keep-alive pooling, native SSE streaming (`"stream": true`) with progressive Slack/`sim` `chat.update`, speculative pipelined parallel `bash` tool execution, zero-fork in-process `agent ctl` dispatch (~0.1 ms), and async background session persistence (**3.4x–4.7x faster** single-turn latency, **4.3x faster** time-to-first-visible-message, and **~38x lower kernel RSS** than cold-starting `pi` per turn).
+- **Native Rust Direct-API Engines (`src/api_engine/`):** `AGENT_ENGINE=openai` (any OpenAI Chat Completions compatible API: OpenAI, Cerebras, Z.ai, Fireworks, DeepSeek, Groq, xAI, Moonshot, OpenRouter, Ollama, vLLM) and `AGENT_ENGINE=anthropic` (any Anthropic Messages API with 3-breakpoint `cache_control: ephemeral` prompt caching on tools, system, and latest user turn). Runs in-process inside the persistent Rust kernel with pre-warmed HTTP/1.1 + TLS keep-alive pooling, native SSE streaming (`"stream": true`) with progressive Slack/`sim` `chat.update`, speculative pipelined parallel tools (**in-process `read`, `edit`, `write` at ~0.05 ms / 0 forks** + process-group-isolated `bash` with zero-fork `agent ctl` fast-path), and async background session persistence (**10/10 on the isolated eval suite**, beating `pi` on correctness, total latency, TTFT, and **~6x–38x lower RSS**).
 - **CLI Engine Plugins (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve --thinking low`, lean headless flags), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `AGENT_ENGINE=command` (`AGENT_COMMAND`). Every plugin accepts **any CLI-compatible model** via `AGENT_MODEL`, `<ENGINE>_MODEL`, or `plugin.json` (zero allowlists). `AGENT_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as detached parallel workers.
 - **Comms (`plugins/comms/`):**
   - `cli` — interactive local terminal chat (`agent plugin cli`).
   - `sim` — inspectable Slack-equivalent local simulator (`agent plugin sim`) reusing `slack_lib` routing, dedup, one-hop guard, rich rendering, and leases over `state/sim/` for offline & live hill-climbing.
   - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).
 - **Tools (`plugins/<name>/ctl` — generic dispatch via `agent ctl <tool> ...`):**
-  - `memory` — SQLite FTS5 + read-only SQL closed-loop search (`agent ctl memory ...`).
-  - `workers` — zero-`tmux` multi-day detached POSIX & interactive PTY worker orchestrator (`agent ctl workers spawn|run|list|peek|read|send|update|ask|answer|kill`) with live JSONL progress streaming, `running`/`blocked`/`idle`/`completed` state counts, heartbeats, and automatic `state/inbox/` wake-ups.
-  - `capabilities` — progressive-disclosure Skills & MCP registry, live JSON-RPC `verify`, and zero-idle-RAM stdio `mcp-call` (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`).
+  - `memory` — Porter-stemmed SQLite FTS5 (`porter unicode61`) + read-only SQL closed-loop search with 4-stage recall cascade (FTS5 → quoted → self-echo-safe BM25 OR → substring), `--since`/`--until`/`--sender`/`--context K`, `read --tail`/`--around`, and zero-write-lock read-only fast-path (`agent ctl memory ...`).
+  - `workers` — zero-`tmux` multi-day detached POSIX & interactive PTY worker orchestrator (`agent ctl workers spawn|run|list|peek|read|send|kill`) with live progress streaming, `running`/`blocked`/`idle`/`completed` state counts, and automatic `state/inbox/` wake-ups (stall monitoring unified under `heartbeat`).
+  - `capabilities` — minimal file-native Skills & MCP system (`$AGENT_ROOT/skills/<name>/SKILL.md` + `$AGENT_ROOT/mcp.json` with `${ENV_VAR}` secret expansion, 0 MB idle RAM, zero restarts), supporting live JSON-RPC `verify` and direct `mcp-call` over **both `stdio` and Streamable HTTP** (`agent ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`).
+  - `heartbeat` — zero-LLM-when-unchanged diff-gated worker watchdog (`2h → 4h → 8h → silence` idle escalation) + `HEARTBEAT.md` deterministic zero-LLM probes (`` `when: <cmd>` `` / `` `watch: <cmd>` ``) & quiet hours (`agent plugin heartbeat` / `agent ctl heartbeat status|check|pause|resume`).
+
+## Isolated Eval Suite (`eval/`)
+
+Run 13 deterministic isolated benchmark & correctness tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive heartbeat, zero-LLM heartbeat probes, and live self-introspection) against any engine:
+
+```sh
+python3 eval/run.py --list
+python3 eval/run.py --engine openai --model gpt-oss-120b --api-url https://api.cerebras.ai/v1 --api-key-env CEREBRAS_API_KEY --out /tmp/eval.json
+python3 eval/run.py --engine pi --model cerebras/gpt-oss-120b --effort low --compare /tmp/eval.json
+```
 
 See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Python, Node, Bash, or Rust.
 
@@ -59,6 +70,7 @@ AGENT_ROOT=/tmp/my-agent ./target/release/agent ctl wake 10 "Check build" --addr
 
 ```sh
 cargo test && cargo build --release
+"$AGENT_BIN" ctl check --binary ./target/release/agent
 "$AGENT_BIN" ctl promote ./target/release/agent \
   --addr "$AGENT_ADDR" \
   --note "Upgraded cleanly; verify new PID and report back."

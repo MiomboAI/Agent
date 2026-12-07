@@ -23,7 +23,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tools::{execute_one_tool, truncate_chars};
@@ -35,9 +35,141 @@ const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const DEFAULT_MAX_TOOL_STEPS: usize = 40;
-const DEFAULT_MAX_HISTORY_MSGS: usize = 80;
-const DEFAULT_HTTP_TIMEOUT_MS: u64 = 120_000;
+/// Default stored session history character budget (~100k tokens at ~4 chars/token).
+const DEFAULT_MAX_HISTORY_CHARS: usize = 400_000;
+/// Minimum allowed `AGENT_MAX_HISTORY_CHARS` floor so multi-turn context stays coherent.
+const MIN_MAX_HISTORY_CHARS: usize = 4_000;
+const DEFAULT_HTTP_TIMEOUT_MS: u64 = 60_000;
 const MAX_RETRY_AFTER_MS: u64 = 5_000;
+
+fn openai_tools_schema() -> &'static Value {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "description": "Read a UTF-8 file with line numbers (fast, in-process).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path (relative to AGENT_ROOT or absolute)" },
+                            "offset": { "type": "integer", "description": "1-based start line (default 1)" },
+                            "limit": { "type": "integer", "description": "Max lines to read (default 250)" }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "description": "Replace one unique exact substring in an existing file atomically.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path" },
+                            "old_text": { "type": "string", "description": "Exact existing text to replace (must be unique)" },
+                            "new_text": { "type": "string", "description": "Replacement text" }
+                        },
+                        "required": ["path", "old_text", "new_text"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write",
+                    "description": "Create or overwrite a file atomically (creates parent dirs).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path" },
+                            "content": { "type": "string", "description": "Full file contents" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "Execute a POSIX sh -c command in AGENT_ROOT (also runs `agent ctl ...`). Returns stdout, stderr, and exit_code.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string", "description": "Shell command to execute" },
+                            "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }
+        ])
+    })
+}
+
+fn anthropic_tools_schema() -> &'static Value {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        json!([
+            {
+                "name": "read",
+                "description": "Read a UTF-8 file with line numbers (fast, in-process).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path (relative to AGENT_ROOT or absolute)" },
+                        "offset": { "type": "integer", "description": "1-based start line (default 1)" },
+                        "limit": { "type": "integer", "description": "Max lines to read (default 250)" }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "edit",
+                "description": "Replace one unique exact substring in an existing file atomically.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path" },
+                        "old_text": { "type": "string", "description": "Exact existing text to replace (must be unique)" },
+                        "new_text": { "type": "string", "description": "Replacement text" }
+                    },
+                    "required": ["path", "old_text", "new_text"]
+                }
+            },
+            {
+                "name": "write",
+                "description": "Create or overwrite a file atomically (creates parent dirs).",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path" },
+                        "content": { "type": "string", "description": "Full file contents" }
+                    },
+                    "required": ["path", "content"]
+                }
+            },
+            {
+                "name": "bash",
+                "description": "Execute a POSIX sh -c command in AGENT_ROOT (also runs `agent ctl ...`). Returns stdout, stderr, and exit_code.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to execute" },
+                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
+                    },
+                    "required": ["command"]
+                },
+                "cache_control": { "type": "ephemeral" }
+            }
+        ])
+    })
+}
 
 /// Supported direct wire protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +198,10 @@ pub struct ApiConfig {
     pub max_tokens: u32,
     /// Maximum tool-call loop iterations per user turn.
     pub max_tool_steps: usize,
-    /// Maximum stored history messages per session before clean trimming.
-    pub max_history_msgs: usize,
+    /// Maximum stored history character budget per session before clean turn-boundary trimming.
+    pub max_history_chars: usize,
+    /// Optional explicit message-count cap (`AGENT_MAX_HISTORY_MSGS`), disabled by default.
+    pub max_history_msgs: Option<usize>,
     /// HTTP request timeout.
     pub http_timeout: Duration,
     /// Instance layout (used for `state/sessions/` and the in-process `agent ctl` fast-path).
@@ -84,6 +218,8 @@ impl fmt::Debug for ApiConfig {
             .field("effort", &self.effort)
             .field("max_tokens", &self.max_tokens)
             .field("max_tool_steps", &self.max_tool_steps)
+            .field("max_history_chars", &self.max_history_chars)
+            .field("max_history_msgs", &self.max_history_msgs)
             .field("root", &self.layout.root())
             .finish()
     }
@@ -129,10 +265,13 @@ impl ApiConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_TOOL_STEPS);
+        let max_history_chars = env_first(&["AGENT_MAX_HISTORY_CHARS"])
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= MIN_MAX_HISTORY_CHARS)
+            .unwrap_or(DEFAULT_MAX_HISTORY_CHARS);
         let max_history_msgs = env_first(&["AGENT_MAX_HISTORY_MSGS"])
             .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v >= 4)
-            .unwrap_or(DEFAULT_MAX_HISTORY_MSGS);
+            .filter(|&v| v >= 4);
         let http_timeout_ms = env_first(&["AGENT_HTTP_TIMEOUT_MS", "AGENT_TIMEOUT_MS"])
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
@@ -146,6 +285,7 @@ impl ApiConfig {
             effort,
             max_tokens,
             max_tool_steps,
+            max_history_chars,
             max_history_msgs,
             http_timeout: Duration::from_millis(http_timeout_ms),
             layout: layout.clone(),
@@ -376,21 +516,7 @@ impl ApiEngine {
         req: &TurnRequest<'_>,
     ) -> Result<(String, Option<String>)> {
         let url = self.cfg.endpoint_url();
-        let tools = json!([{
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": "Execute a POSIX sh -c command in AGENT_ROOT (use python3 or standard Unix tools like cat <<'EOF' for file edits; apply_patch is not installed). Returns stdout, stderr, and exit_code.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute via sh -c" },
-                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
-                    },
-                    "required": ["command"]
-                }
-            }
-        }]);
+        let tools = openai_tools_schema();
 
         let mut served_model: Option<String> = None;
         for _step in 0..self.cfg.max_tool_steps {
@@ -482,19 +608,7 @@ impl ApiEngine {
         req: &TurnRequest<'_>,
     ) -> Result<(String, Option<String>)> {
         let url = self.cfg.endpoint_url();
-        let tools = json!([{
-            "name": "bash",
-            "description": "Execute a POSIX sh -c command in AGENT_ROOT (use python3 or standard Unix tools like cat <<'EOF' for file edits; apply_patch is not installed). Returns stdout, stderr, and exit_code.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute via sh -c" },
-                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
-                },
-                "required": ["command"]
-            },
-            "cache_control": { "type": "ephemeral" }
-        }]);
+        let tools = anthropic_tools_schema();
 
         let mut served_model: Option<String> = None;
         for _step in 0..self.cfg.max_tool_steps {
@@ -640,6 +754,7 @@ impl Engine for ApiEngine {
 
         trim_history(
             &mut session.messages,
+            self.cfg.max_history_chars,
             self.cfg.max_history_msgs,
             self.cfg.protocol,
         );
@@ -649,6 +764,24 @@ impl Engine for ApiEngine {
             response,
             session_id: Some(session_id),
             served_model: served_model.or_else(|| Some(self.cfg.model.clone())),
+        })
+    }
+
+    fn info(&self) -> Value {
+        json!({
+            "kind": "api",
+            "engine": match self.cfg.protocol {
+                ApiProtocol::OpenAi => "openai",
+                ApiProtocol::Anthropic => "anthropic",
+            },
+            "model": self.cfg.model,
+            "effort": self.cfg.effort,
+            "api_url": self.cfg.endpoint_url(),
+            "max_tokens": self.cfg.max_tokens,
+            "max_tool_steps": self.cfg.max_tool_steps,
+            "max_history_chars": self.cfg.max_history_chars,
+            "max_history_msgs": self.cfg.max_history_msgs,
+            "tools": ["read", "edit", "write", "bash"],
         })
     }
 }
@@ -671,15 +804,43 @@ fn with_anthropic_cache_breakpoint(messages: &[Value]) -> Vec<Value> {
     out
 }
 
-/// Trim old messages while preserving valid user-turn boundaries (never leaving orphan tool results).
-fn trim_history(messages: &mut Vec<Value>, max_len: usize, protocol: ApiProtocol) {
-    if messages.len() <= max_len {
-        return;
+/// Zero-allocation character-weight estimate for one serialized message value.
+fn message_char_len(val: &Value) -> usize {
+    match val {
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(message_char_len).sum::<usize>() + items.len() * 4,
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| k.len() + message_char_len(v) + 4)
+            .sum(),
+        Value::Number(_) => 8,
+        Value::Bool(_) | Value::Null => 4,
     }
-    let mut start = messages.len().saturating_sub(max_len);
-    while start < messages.len() && !is_clean_turn_start(&messages[start], protocol) {
-        start += 1;
+}
+
+/// Trim oldest complete turns until history fits within `max_chars` (and optional `max_msgs`),
+/// strictly on valid user-turn boundaries (never leaving orphan tool results or dropping the latest turn).
+fn trim_history(
+    messages: &mut Vec<Value>,
+    max_chars: usize,
+    max_msgs: Option<usize>,
+    protocol: ApiProtocol,
+) {
+    let sizes: Vec<usize> = messages.iter().map(message_char_len).collect();
+    let mut total_chars: usize = sizes.iter().sum();
+    let mut start: usize = 0;
+
+    while total_chars > max_chars || max_msgs.is_some_and(|cap| messages.len() - start > cap) {
+        let Some(next_start) = ((start + 1)..messages.len())
+            .find(|&idx| is_clean_turn_start(&messages[idx], protocol))
+        else {
+            break;
+        };
+        let dropped: usize = sizes[start..next_start].iter().sum();
+        total_chars = total_chars.saturating_sub(dropped);
+        start = next_start;
     }
+
     if start > 0 && start < messages.len() {
         messages.drain(0..start);
     }
@@ -770,7 +931,8 @@ mod tests {
             effort: None,
             max_tokens: 1024,
             max_tool_steps: 5,
-            max_history_msgs: 20,
+            max_history_chars: DEFAULT_MAX_HISTORY_CHARS,
+            max_history_msgs: None,
             http_timeout: Duration::from_secs(10),
             layout: Layout::new(PathBuf::from("/tmp/agent-test-endpoint")),
         };
@@ -829,21 +991,130 @@ mod tests {
         );
         assert!(msgs[4]["content"][0].get("cache_control").is_none());
 
-        trim_history(&mut msgs, 4, ApiProtocol::Anthropic);
+        // Explicit message-cap override still trims strictly on valid turn boundaries.
+        trim_history(
+            &mut msgs,
+            DEFAULT_MAX_HISTORY_CHARS,
+            Some(4),
+            ApiProtocol::Anthropic,
+        );
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"][0]["text"], "turn 2");
 
         let mut oa = vec![
             json!({ "role": "user", "content": "u1" }),
             json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1" }] }),
-            json!({ "role": "tool", "tool_call_id": "c1", "content": "out" }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "x".repeat(5_000) }),
             json!({ "role": "assistant", "content": "a1" }),
             json!({ "role": "user", "content": "u2" }),
             json!({ "role": "assistant", "content": "a2" }),
         ];
-        trim_history(&mut oa, 4, ApiProtocol::OpenAi);
+        // Character budget trims the heavy tool turn while keeping the compact second turn.
+        trim_history(&mut oa, 1_000, None, ApiProtocol::OpenAi);
         assert_eq!(oa.len(), 2);
         assert_eq!(oa[0]["role"], "user");
         assert_eq!(oa[0]["content"], "u2");
+
+        // Latest turn is never dropped even if it alone exceeds the budget.
+        trim_history(&mut oa, 10, None, ApiProtocol::OpenAi);
+        assert_eq!(oa.len(), 2);
+
+        // 120 short messages stay completely intact under the 400k char default budget.
+        let mut long_chat = Vec::new();
+        for i in 0..60 {
+            long_chat.push(json!({ "role": "user", "content": format!("msg {i}") }));
+            long_chat.push(json!({ "role": "assistant", "content": format!("ack {i}") }));
+        }
+        trim_history(
+            &mut long_chat,
+            DEFAULT_MAX_HISTORY_CHARS,
+            None,
+            ApiProtocol::OpenAi,
+        );
+        assert_eq!(long_chat.len(), 120);
+    }
+
+    #[test]
+    fn native_file_tools_and_process_group_bash_timeout_work_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-v3-tools-test-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let layout = Layout::new(dir.clone());
+        let req = TurnRequest {
+            system: None,
+            prompt: "",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+        };
+        let call = |name: &str, input: Value| ToolCall {
+            id: "t".into(),
+            name: name.into(),
+            raw_arguments: input.to_string(),
+            input,
+            parse_error: None,
+        };
+
+        // write -> preserves executable mode on subsequent edit
+        let w = execute_one_tool(
+            &call(
+                "write",
+                json!({"path": "sub/run.sh", "content": "#!/bin/sh\necho OLD\n"}),
+            ),
+            &req,
+            &layout,
+        );
+        assert!(w.contains("wrote sub/run.sh"), "got {w}");
+        let script_path = dir.join("sub/run.sh");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let r = execute_one_tool(&call("read", json!({"path": "sub/run.sh"})), &req, &layout);
+        assert!(r.contains("   2: echo OLD"), "got {r}");
+
+        let e = execute_one_tool(
+            &call(
+                "edit",
+                json!({"path": "sub/run.sh", "old_text": "echo OLD", "new_text": "echo NEW"}),
+            ),
+            &req,
+            &layout,
+        );
+        assert!(e.contains("edited sub/run.sh"), "got {e}");
+        assert_eq!(
+            fs::metadata(&script_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(&script_path).expect("read"),
+            "#!/bin/sh\necho NEW\n"
+        );
+
+        // Process-group kill: `sleep 5` with timeout_secs=1 must finish in <1.8s (never wait 5s!)
+        let t0 = Instant::now();
+        let b = execute_one_tool(
+            &call("bash", json!({"command": "sleep 5", "timeout_secs": 1})),
+            &req,
+            &layout,
+        );
+        let dt = t0.elapsed();
+        assert!(b.contains("exit_code: 124"), "got {b}");
+        assert!(
+            dt < Duration::from_millis(1800),
+            "process-group timeout hung waiting for grandchild: {dt:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
