@@ -1,0 +1,10 @@
+{
+  "name": "memory",
+  "kind": "tool",
+  "runtime": "python3",
+  "description": "Bitter-Lesson L1/L2 memory search: deterministic SQLite FTS5 + SQL over immutable state/memory/events.jsonl ($0 ingest, zero lossy extraction)",
+  "entrypoints": {
+    "ctl": "ctl"
+  },
+  "commands": ["search", "read", "sessions", "sql", "describe", "rebuild"]
+}

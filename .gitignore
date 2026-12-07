@@ -1,6 +1,11 @@
 .env
 identity.md
+memory.md
 state/
+run/
+bin/
 runtime/
 *.log
 /target
+__pycache__/
+*.py[cod]

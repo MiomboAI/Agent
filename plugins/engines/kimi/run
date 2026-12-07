@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from agent_plugin import emit_progress, emit_turn, engine_config, read_prompt, run_cli_stream
+
+cfg = engine_config(__file__)
+prompt = read_prompt()
+model = cfg["model"]
+session_id = cfg["session_id"]
+
+argv = [cfg["binary"], "-p", prompt, "-m", model, "--output-format", "stream-json", *cfg["extra_args"]]
+if session_id:
+    argv.extend(["-S", session_id])
+
+sid = session_id
+final_reply = ""
+last_text = ""
+for ev in run_cli_stream(argv):
+    role = ev.get("role")
+    if role == "assistant":
+        content = ev.get("content")
+        tool_calls = ev.get("tool_calls") or []
+        if isinstance(content, str) and content.strip():
+            last_text = content
+            if not tool_calls:
+                final_reply = content
+        for tc in tool_calls:
+            fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+            if fn.get("name"):
+                emit_progress(f"tool: {fn['name']} {str(fn.get('arguments') or '')[:120]}")
+    elif ev.get("type") == "session.resume_hint" and isinstance(ev.get("session_id"), str):
+        sid = ev["session_id"]
+
+response = final_reply or last_text
+if not response:
+    sys.stderr.write("no assistant content in kimi output\n")
+    sys.exit(1)
+emit_turn(response=response, session_id=sid, served_model=model)

@@ -1,0 +1,463 @@
+"""Zero-dependency Python 3 stdlib SDK shared by Agent engine and comms plugins.
+
+Provides:
+- Instance layout & `.env` loading (`agent_root`, `load_env`)
+- Private (`0600`) atomic JSON writes and inbox/outbox Maildir spool helpers
+- Engine plugin helpers (`read_prompt`, `emit_turn`, `run_cli`, `first_json_object`)
+- Pure-stdlib RFC 6455 `WebSocketClient` (`ws://` and `wss://`) for comms plugins
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+_SEQ = 0
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def agent_root() -> Path:
+    raw = os.environ.get("AGENT_ROOT", "").strip()
+    return Path(raw) if raw else Path.cwd()
+
+
+def load_env(root: Path | None = None) -> None:
+    """Load key=value lines from `.env` without overriding existing environment variables."""
+    root = root or agent_root()
+    env_file = Path(os.environ.get("AGENT_ENV_FILE") or (root / ".env"))
+    if not env_file.is_file():
+        return
+    for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not key or not all(c.isupper() or c.isdigit() or c == "_" for c in key):
+            continue
+        if key in os.environ:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        os.environ[key] = val
+
+
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    """Write JSON atomically with mode 0600 inside a 0700 parent directory."""
+    global _SEQ
+    ensure_private_dir(path.parent)
+    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    while True:
+        _SEQ += 1
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{_SEQ}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            continue
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def push_inbox(root: Path, event: dict[str, Any]) -> Path:
+    """Persist one normalized inbound Event atomically into `state/inbox/`."""
+    global _SEQ
+    _SEQ += 1
+    inbox = root / "state" / "inbox"
+    ts_ms = int(event.get("ts_ms") or now_ms())
+    event.setdefault("ts_ms", ts_ms)
+    raw_id = str(event.get("id") or f"evt-{ts_ms}-{os.getpid()}-{_SEQ}")
+    event["id"] = raw_id
+    stem = "".join(c for c in raw_id if c.isalnum() or c in "-_")[:48]
+    path = inbox / f"{ts_ms:013d}-{_SEQ:06d}-{stem}.json"
+    atomic_write_json(path, event)
+    return path
+
+
+def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield `(path, outbound_dict)` chronologically from `state/outbox/<plugin_name>/`."""
+    outbox = root / "state" / "outbox" / plugin_name
+    if not outbox.is_dir():
+        return
+    files = sorted(
+        p
+        for p in outbox.iterdir()
+        if p.suffix == ".json" and not p.name.startswith(".") and p.is_file()
+    )
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"{plugin_name}: skipping corrupt outbox {path.name}: {exc}", file=sys.stderr)
+            continue
+        yield path, data
+
+
+# ---------------------------------------------------------------------------
+# Engine plugin helpers
+# ---------------------------------------------------------------------------
+
+
+def engine_config(plugin_file: str | Path) -> dict[str, Any]:
+    """Resolve binary, model, effort, service_tier, and extra_args for an engine plugin.
+
+    Priority (zero allowlists — any CLI-compatible model passes straight through):
+      1) AGENT_MODEL / AGENT_EFFORT / AGENT_SERVICE_TIER (front-end .env or worker --model)
+      2) <ENGINE>_MODEL / <ENGINE>_EFFORT / <ENGINE>_SERVICE_TIER / <ENGINE>_BIN / <ENGINE>_EXTRA_ARGS
+      3) Default values from `plugin.json` beside `run` (single source of truth).
+    """
+    pdir = Path(plugin_file).resolve().parent
+    manifest_path = pdir / "plugin.json"
+    manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except Exception:
+            pass
+    name = str(manifest.get("name") or pdir.name).strip()
+    prefix = name.upper().replace("-", "_")
+
+    def _pick(shared_key: str, manifest_key: str) -> str:
+        val = (
+            os.environ.get(f"AGENT_{shared_key}", "").strip()
+            or os.environ.get(f"{prefix}_{shared_key}", "").strip()
+            or str(manifest.get(manifest_key) or "").strip()
+        )
+        return val
+
+    binary = (
+        os.environ.get(f"{prefix}_BIN", "").strip()
+        or str(manifest.get("binary") or name).strip()
+    )
+    raw_extra = os.environ.get(f"{prefix}_EXTRA_ARGS", "").strip()
+    if raw_extra:
+        import shlex
+
+        extra_args = shlex.split(raw_extra)
+    else:
+        extra_args = []
+    return {
+        "name": name,
+        "binary": binary,
+        "model": _pick("MODEL", "default_model"),
+        "effort": _pick("EFFORT", "default_effort"),
+        "service_tier": _pick("SERVICE_TIER", "default_service_tier"),
+        "extra_args": extra_args,
+        "session_id": os.environ.get("AGENT_SESSION_ID", "").strip() or None,
+    }
+
+
+def read_prompt() -> str:
+    return sys.stdin.read()
+
+
+def emit_turn(
+    response: str,
+    session_id: str | None = None,
+    served_model: str | None = None,
+) -> None:
+    payload: dict[str, Any] = {"response": response}
+    if session_id:
+        payload["session_id"] = session_id
+    if served_model:
+        payload["served_model"] = served_model
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def emit_progress(message: str) -> None:
+    """Emit one concise live progress line to stderr (captured live by detached workers)."""
+    clean = " ".join(message.strip().split())
+    if not clean:
+        return
+    if len(clean) > 220:
+        clean = clean[:217] + "..."
+    stamp = time.strftime("%H:%M:%S", time.gmtime())
+    sys.stderr.write(f"[{stamp}] {clean}\n")
+    sys.stderr.flush()
+
+
+def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
+    """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time."""
+    import subprocess
+
+    workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
+    proc = subprocess.Popen(
+        argv,
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    tail_lines: list[str] = []
+    assert proc.stdout is not None
+    try:
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            tail_lines.append(line)
+            if len(tail_lines) > 10:
+                tail_lines.pop(0)
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                yield obj
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+    if rc != 0:
+        tail = "\n".join(tail_lines)[-500:]
+        detail = f": {tail}" if tail else ""
+        sys.stderr.write(f"engine exited with code {rc}: {argv[0]}{detail}\n")
+        sys.exit(rc or 1)
+
+
+def run_cli(argv: list[str]) -> str:
+    """Run an engine CLI with /dev/null stdin, streaming stderr live to the caller."""
+    import subprocess
+
+    workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
+    proc = subprocess.run(
+        argv,
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        tail = (proc.stdout or "").strip()[-500:]
+        detail = f": {tail}" if tail else ""
+        sys.stderr.write(f"engine exited with code {proc.returncode}: {argv[0]}{detail}\n")
+        sys.exit(proc.returncode or 1)
+    return proc.stdout
+
+
+def first_json_object(text: str, engine: str) -> dict[str, Any]:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        sys.stderr.write(f"no JSON object in {engine} output\n")
+        sys.exit(1)
+    return json.loads(text[start : end + 1])
+
+
+def json_lines(text: str) -> Iterator[dict[str, Any]]:
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            val = json.loads(line)
+            if isinstance(val, dict):
+                yield val
+        except json.JSONDecodeError:
+            continue
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib RFC 6455 WebSocket client (ws:// and wss://)
+# ---------------------------------------------------------------------------
+
+
+class WebSocketError(RuntimeError):
+    """Raised on WebSocket handshake or framing failure."""
+
+
+class WebSocketClient:
+    """Minimal RFC 6455 text/ping/pong/close WebSocket client using Python stdlib only."""
+
+    _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, sock: Any) -> None:
+        self._sock = sock
+        self._buf = bytearray()
+
+    @classmethod
+    def connect(cls, url: str, timeout: float = 15.0) -> "WebSocketClient":
+        import base64
+        import hashlib
+        import secrets
+        import socket
+        import ssl
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        if parsed.scheme not in ("ws", "wss"):
+            raise WebSocketError(f"unsupported websocket scheme: {parsed.scheme}")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        raw = socket.create_connection((host, port), timeout=timeout)
+        sock: socket.socket = raw
+        if parsed.scheme == "wss":
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(raw, server_hostname=host)
+
+        key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        host_hdr = host if port in (80, 443) else f"{host}:{port}"
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_hdr}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+
+        client = cls(sock)
+        header_bytes = client._read_until(b"\r\n\r\n", max_bytes=32768)
+        lines = header_bytes.decode("iso-8859-1").split("\r\n")
+        if not lines or "101" not in lines[0]:
+            client.close()
+            raise WebSocketError(f"websocket upgrade rejected: {lines[0] if lines else 'empty'}")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        expected = base64.b64encode(hashlib.sha1((key + cls._GUID).encode("ascii")).digest()).decode(
+            "ascii"
+        )
+        if headers.get("sec-websocket-accept") != expected:
+            client.close()
+            raise WebSocketError("invalid Sec-WebSocket-Accept header")
+        return client
+
+    def settimeout(self, timeout: float | None) -> None:
+        self._sock.settimeout(timeout)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def send_ping(self, payload: bytes = b"") -> None:
+        self._send_frame(0x9, payload)
+
+    def send_pong(self, payload: bytes = b"") -> None:
+        self._send_frame(0xA, payload)
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def recv(self) -> tuple[str, str | bytes] | None:
+        """Read one frame: returns `('text', str)`, `('ping', bytes)`, `('pong', bytes)`,
+        `('close', bytes)`, or `None` on socket timeout."""
+        import socket
+        import struct
+
+        try:
+            head = self._read_exact(2)
+        except socket.timeout:
+            return None
+        b0, b1 = head[0], head[1]
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._read_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._read_exact(8))[0]
+        mask_key = self._read_exact(4) if masked else b""
+        payload = bytearray(self._read_exact(length))
+        if masked:
+            for i in range(length):
+                payload[i] ^= mask_key[i & 3]
+        raw = bytes(payload)
+        if opcode == 0x1:
+            return ("text", raw.decode("utf-8", errors="replace"))
+        if opcode == 0x8:
+            return ("close", raw)
+        if opcode == 0x9:
+            return ("ping", raw)
+        if opcode == 0xA:
+            return ("pong", raw)
+        return ("binary", raw)
+
+    def _send_frame(self, opcode: int, data: bytes) -> None:
+        import secrets
+        import struct
+
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(data)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask = secrets.token_bytes(4)
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        self._sock.sendall(bytes(header) + masked)
+
+    def _read_until(self, marker: bytes, max_bytes: int) -> bytes:
+        while True:
+            idx = self._buf.find(marker)
+            if idx >= 0:
+                end = idx + len(marker)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if len(self._buf) > max_bytes:
+                raise WebSocketError("websocket handshake header too large")
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise WebSocketError("EOF during websocket handshake")
+            self._buf.extend(chunk)
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise WebSocketError("websocket closed unexpectedly")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out

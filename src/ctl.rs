@@ -1,0 +1,438 @@
+//! Control CLI (`agent ctl`) operating directly on file spools and comms plugin `ctl` entrypoints.
+
+use crate::boot::promote_binary;
+use crate::error::{Error, Result};
+use crate::store::{
+    discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin, next_id, now_ms,
+    write_json_atomic, Address, Event, EventKind, EventLog, InboxSpool, Layout, PluginKind,
+    ThreadStore, TimerStore,
+};
+use serde_json::{json, Value};
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+/// Result of dispatching one `agent ctl <args...>` invocation.
+#[derive(Debug)]
+pub enum CtlDispatch {
+    /// Executed directly in-process with formatted output (zero subprocess forks).
+    InProcess(String),
+    /// Resolved to an executable comms or tool plugin entrypoint (`ctl`).
+    Plugin {
+        /// Plugin executable path.
+        program: PathBuf,
+        /// Arguments forwarded directly to the plugin.
+        args: Vec<String>,
+    },
+}
+
+/// Dispatch one `agent ctl <args...>` command, running kernel builtins in-process and
+/// resolving comms/tool plugins to their direct executable path.
+///
+/// # Errors
+///
+/// Returns an error if arguments are invalid, storage operations fail, or the plugin is missing.
+pub fn dispatch_ctl(
+    layout: &Layout,
+    args: &[String],
+    default_agent_addr: Option<&str>,
+) -> Result<CtlDispatch> {
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(Error::msg(ctl_usage()));
+    };
+    match cmd.as_str() {
+        "-h" | "--help" | "help" => Ok(CtlDispatch::InProcess(ctl_usage().to_string())),
+        "status" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &status_value(layout),
+        )?)),
+        "wake" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &wake_value(layout, rest, default_agent_addr)?,
+        )?)),
+        "timers" => {
+            let timers = TimerStore::new(layout.timers_dir()).list()?;
+            Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+                &json!({ "timers": timers }),
+            )?))
+        }
+        "cancel-timer" => {
+            let id = rest
+                .first()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| Error::msg("usage: agent ctl cancel-timer <id>"))?;
+            let removed = TimerStore::new(layout.timers_dir()).cancel(id)?;
+            Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+                &json!({ "removed": removed }),
+            )?))
+        }
+        "event" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &event_value(layout, rest, default_agent_addr)?,
+        )?)),
+        "reload" => {
+            trigger_reload(layout)?;
+            Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+                &json!({ "reloading": true }),
+            )?))
+        }
+        "promote" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
+            &promote_value(layout, rest, default_agent_addr)?,
+        )?)),
+        "send" => {
+            if rest.len() < 2 {
+                return Err(Error::msg("usage: agent ctl send <addr> <text...>"));
+            }
+            let addr = Address::try_new(&rest[0])?;
+            let mut plugin_args = vec!["send".to_string(), addr.to_string()];
+            plugin_args.extend(rest[1..].iter().cloned());
+            resolve_comms_ctl(layout, addr.plugin(), plugin_args)
+        }
+        "read" => {
+            let Some(raw) = rest.first() else {
+                return Err(Error::msg(
+                    "usage: agent ctl read <addr> [--limit N] [--cursor C]",
+                ));
+            };
+            let addr = Address::try_new(raw)?;
+            let mut plugin_args = vec!["read".to_string(), addr.to_string()];
+            plugin_args.extend(rest[1..].iter().cloned());
+            resolve_comms_ctl(layout, addr.plugin(), plugin_args)
+        }
+        "who" => {
+            let plugin = rest
+                .first()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| Error::msg("usage: agent ctl who <plugin>"))?;
+            resolve_comms_ctl(layout, plugin, vec!["who".to_string()])
+        }
+        "comms" => {
+            let Some((plugin, plugin_args)) = rest.split_first() else {
+                return Err(Error::msg("usage: agent ctl comms <plugin> <args...>"));
+            };
+            resolve_comms_ctl(layout, plugin, plugin_args.to_vec())
+        }
+        other => {
+            if is_valid_tool_name(other) {
+                if let Some(ctl) = find_tool_plugin(layout, other, "ctl") {
+                    return Ok(CtlDispatch::Plugin {
+                        program: ctl,
+                        args: rest.to_vec(),
+                    });
+                }
+            }
+            Err(Error::msg(format!(
+                "unknown ctl subcommand: {other}\n\n{}",
+                ctl_usage()
+            )))
+        }
+    }
+}
+
+/// Execute one `agent ctl <args...>` command from the CLI.
+///
+/// # Errors
+///
+/// Returns an error if arguments are invalid, storage operations fail, or a plugin `ctl` fails.
+pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
+    match dispatch_ctl(layout, args, None)? {
+        CtlDispatch::InProcess(output) => {
+            println!("{output}");
+            Ok(())
+        }
+        CtlDispatch::Plugin { program, args } => exec_plugin_ctl(layout, &program, &args),
+    }
+}
+
+fn status_value(layout: &Layout) -> Value {
+    let ready: Option<Value> = fs::read_to_string(layout.ready_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let pid = ready
+        .as_ref()
+        .and_then(|v| v.get("pid").and_then(Value::as_u64));
+    let started_ms = ready
+        .as_ref()
+        .and_then(|v| v.get("started_ms").and_then(Value::as_u64));
+    let uptime_ms = started_ms.map(|s| now_ms().saturating_sub(s));
+    let engines: Vec<String> = discover_plugins(layout, PluginKind::Engine)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let comms: Vec<String> = discover_plugins(layout, PluginKind::Comms)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let tools: Vec<String> = discover_tool_plugins(layout)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let memory_events = EventLog::open(layout.event_log_path()).last_seq();
+    json!({
+        "running": pid.is_some(),
+        "pid": pid,
+        "started_ms": started_ms,
+        "uptime_ms": uptime_ms,
+        "root": layout.root(),
+        "pending_inbox": InboxSpool::new(layout.inbox_dir()).count(),
+        "threads": ThreadStore::new(layout.threads_dir()).count(),
+        "pending_timers": TimerStore::new(layout.timers_dir()).list().map(|t| t.len()).unwrap_or(0),
+        "memory_events": memory_events,
+        "engine_plugins": engines,
+        "comms_plugins": comms,
+        "tool_plugins": tools,
+    })
+}
+
+fn wake_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {
+    let mut addr: Option<Address> = None;
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--addr" && i + 1 < args.len() {
+            addr = Some(Address::try_new(&args[i + 1])?);
+            i += 2;
+        } else {
+            positional.push(args[i].clone());
+            i += 1;
+        }
+    }
+    if positional.len() < 2 {
+        return Err(Error::msg(
+            "usage: agent ctl wake <delay_secs> <prompt...> [--addr <addr>]",
+        ));
+    }
+    let delay_secs = positional[0]
+        .parse::<u64>()
+        .map_err(|_| Error::msg("delay_secs must be a positive integer"))?;
+    let prompt = positional[1..].join(" ");
+    let addr = match addr {
+        Some(a) => a,
+        None => default_addr("wake", fallback_addr)?,
+    };
+    let entry =
+        TimerStore::new(layout.timers_dir()).schedule(addr, delay_secs, &prompt, now_ms())?;
+    Ok(serde_json::to_value(&entry)?)
+}
+
+fn event_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {
+    let mut addr: Option<Address> = None;
+    let mut sender = "hook".to_string();
+    let mut text = String::new();
+    let mut kind = EventKind::Signal;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--addr" if i + 1 < args.len() => {
+                addr = Some(Address::try_new(&args[i + 1])?);
+                i += 2;
+            }
+            "--sender" if i + 1 < args.len() => {
+                sender = args[i + 1].clone();
+                i += 2;
+            }
+            "--text" if i + 1 < args.len() => {
+                text = args[i + 1].clone();
+                i += 2;
+            }
+            "--kind" if i + 1 < args.len() => {
+                kind = match args[i + 1].as_str() {
+                    "signal" => EventKind::Signal,
+                    "message" => EventKind::Message,
+                    other => return Err(Error::msg(format!("invalid --kind: {other}"))),
+                };
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::msg(format!("unknown event option: {other}")));
+            }
+            other => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(other);
+                i += 1;
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        return Err(Error::msg(
+            "usage: agent ctl event --text <text> [--addr <addr>] [--sender S] [--kind signal|message]",
+        ));
+    }
+    let addr = match addr {
+        Some(a) => a,
+        None => default_addr("event", fallback_addr)?,
+    };
+    let path = InboxSpool::new(layout.inbox_dir()).push(&Event {
+        id: next_id("evt"),
+        addr,
+        kind,
+        sender,
+        text,
+        ts_ms: now_ms(),
+        from_bot: false,
+        ambient: false,
+        addressed_to_other: false,
+    })?;
+    Ok(json!({ "queued": true, "path": path }))
+}
+
+fn promote_value(layout: &Layout, args: &[String], fallback_addr: Option<&str>) -> Result<Value> {
+    let Some(raw_bin) = args.first() else {
+        return Err(Error::msg(
+            "usage: agent ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--no-reload]",
+        ));
+    };
+    let bin = PathBuf::from(raw_bin);
+    let mut addr: Option<Address> = None;
+    let mut note: Option<String> = None;
+    let mut skip_selftest = false;
+    let mut no_reload = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--addr" if i + 1 < args.len() => {
+                addr = Some(Address::try_new(&args[i + 1])?);
+                i += 2;
+            }
+            "--note" if i + 1 < args.len() => {
+                note = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--skip-selftest" => {
+                skip_selftest = true;
+                i += 1;
+            }
+            "--no-reload" => {
+                no_reload = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::msg(format!("unknown promote option: {other}")));
+            }
+            other => {
+                match &mut note {
+                    Some(existing) => {
+                        existing.push(' ');
+                        existing.push_str(other);
+                    }
+                    None => note = Some(other.to_string()),
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if !skip_selftest {
+        let out = Command::new(&bin)
+            .arg("selftest")
+            .env_remove("AGENT_ROOT")
+            .env_remove("AGENT_ENV_FILE")
+            .env_remove("AGENT_PLUGINS_DIR")
+            .output()
+            .map_err(|err| {
+                Error::msg(format!(
+                    "running candidate selftest {}: {err}",
+                    bin.display()
+                ))
+            })?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || !stdout.contains("SELFTEST_OK") {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(Error::msg(format!(
+                "candidate selftest failed ({}): {}",
+                out.status,
+                stderr.trim()
+            )));
+        }
+    }
+
+    let notify_addr = match addr {
+        Some(a) => a,
+        None => default_addr("boot", fallback_addr)?,
+    };
+    let outcome = promote_binary(layout, &bin, notify_addr, note.as_deref())?;
+    let reloaded = if !no_reload && layout.ready_path().exists() {
+        trigger_reload(layout)?;
+        true
+    } else {
+        false
+    };
+    Ok(json!({
+        "ok": true,
+        "release": outcome.release_path,
+        "previous": outcome.previous_target,
+        "reloaded": reloaded,
+    }))
+}
+
+/// Signal the running kernel to drain in-flight turns and exit with `EXIT_RELOAD`.
+///
+/// # Errors
+///
+/// Returns an error if `run/reload` cannot be written.
+pub fn trigger_reload(layout: &Layout) -> Result<()> {
+    write_json_atomic(&layout.reload_path(), &json!({ "requested_ms": now_ms() }))
+}
+
+fn resolve_comms_ctl(layout: &Layout, plugin_name: &str, args: Vec<String>) -> Result<CtlDispatch> {
+    let plugin = find_plugin(layout, PluginKind::Comms, plugin_name)?;
+    let ctl = plugin.entrypoint("ctl").ok_or_else(|| {
+        Error::msg(format!(
+            "comms plugin {plugin_name:?} does not provide a `ctl` entrypoint"
+        ))
+    })?;
+    Ok(CtlDispatch::Plugin { program: ctl, args })
+}
+
+fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "engines" | "comms" | "lib")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn exec_plugin_ctl(layout: &Layout, ctl: &std::path::Path, args: &[String]) -> Result<()> {
+    let mut cmd = Command::new(ctl);
+    cmd.args(args).env("AGENT_ROOT", layout.root());
+    if std::env::var_os("AGENT_BIN").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("AGENT_BIN", exe);
+        }
+    }
+    let err = cmd.exec();
+    Err(Error::msg(format!("executing {}: {err}", ctl.display())))
+}
+
+fn default_addr(fallback_scope: &str, explicit_addr: Option<&str>) -> Result<Address> {
+    if let Some(raw) = explicit_addr.filter(|v| !v.trim().is_empty()) {
+        return Address::try_new(raw);
+    }
+    if let Some(raw) = std::env::var("AGENT_ADDR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Address::try_new(raw);
+    }
+    Ok(Address::system(fallback_scope))
+}
+
+fn ctl_usage() -> &'static str {
+    "Usage: agent ctl <command>\n\
+     Commands:\n  \
+       status                                            Show kernel state & discovered plugins\n  \
+       send <addr> <text...>                             Send via comms plugin ctl\n  \
+       read <addr> [--limit N] [--cursor C]              Read history via comms plugin ctl\n  \
+       who <plugin>                                      List contacts via comms plugin ctl\n  \
+       comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
+       memory <search|read|sessions|sql|describe> [...]  Query L1/L2 verbatim event memory\n  \
+       workers <spawn|run|list|peek|read|kill> [...]     Run parallel multi-CLI or shell workers in tmux\n  \
+       capabilities <skills|skill|mcps|verify|mcp-call>  Discover/verify/invoke Skills & MCP servers\n  \
+       wake <delay_secs> <prompt...> [--addr <addr>]     Schedule a one-shot wake-up\n  \
+       timers                                            List pending wake-ups\n  \
+       cancel-timer <id>                                 Cancel a pending wake-up\n  \
+       event --text <text> [--addr <addr>] [--sender S]  Drop an event directly into state/inbox/\n  \
+       reload                                            Trigger graceful kernel reload\n  \
+       promote <bin> [--addr A] [--note N] [--no-reload] Stage binary and reload under Layer 0"
+}
