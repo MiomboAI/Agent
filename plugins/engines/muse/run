@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
+from agent_plugin import StreamEmitter, emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
 
 cfg = engine_config(__file__)
 prompt = read_prompt()
@@ -24,6 +24,7 @@ served = None
 response = ""
 completed = False
 usage_acc: dict = {}
+live = StreamEmitter()
 for ev in run_cli_stream(argv):
     stream = ev.get("stream")
     if isinstance(stream, dict) and stream.get("kind") == "session" and isinstance(stream.get("id"), str):
@@ -35,6 +36,8 @@ for ev in run_cli_stream(argv):
         emit_progress(f"muse model {served}")
     elif ptype == "tool.call.started" and payload.get("name"):
         emit_progress(f"tool: {payload['name']}")
+    elif ptype == "run.output.delta":
+        live.append(str(payload.get("text") or ""))
     elif ptype == "run.usage":
         for entry in payload.get("models") or []:
             merge_usage(usage_acc, extract_usage(entry))

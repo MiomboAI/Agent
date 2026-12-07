@@ -400,7 +400,7 @@ class TestAllSevenEnginePlugins(unittest.TestCase):
                 ("agy", "AGY_BIN", "--dangerously-skip-permissions", "Gemini 4 Neon (High)",
                  '{"status":"SUCCESS","response":"agy-ok","conversation_id":"c1"}', "agy-ok", "c1"),
                 ("claude", "CLAUDE_BIN", "--allowedTools" if os.geteuid() == 0 else "--dangerously-skip-permissions", "claude-sonnet-5-5",
-                 '{"result":"cl-ok","session_id":"c2","modelUsage":{"claude-sonnet-5-5":{}}}', "cl-ok", "c2"),
+                 '{"type":"result","subtype":"success","is_error":false,"result":"cl-ok","session_id":"c2","modelUsage":{"claude-sonnet-5-5":{}}}', "cl-ok", "c2"),
                 ("codex", "CODEX_BIN", "--dangerously-bypass-approvals-and-sandbox", "gpt-6.2-sol",
                  '{"type":"thread.started","thread_id":"c3"}\n{"type":"item.completed","item":{"type":"agent_message","text":"cx-ok"}}\n', "cx-ok", "c3"),
                 ("pi", "PI_BIN", "--approve", "zai/glm-5.3-flash",
@@ -408,7 +408,7 @@ class TestAllSevenEnginePlugins(unittest.TestCase):
                 ("kimi", "KIMI_BIN", "-p", "kimi-code/k3.1-pro-highspeed",
                  '{"role":"assistant","content":"km-ok"}\n{"type":"session.resume_hint","session_id":"c5"}\n', "km-ok", "c5"),
                 ("grok", "GROK_BIN", "--always-approve", "grok-4.7",
-                 '{"text":"gk-ok","sessionId":"c6","modelUsage":{"grok-4.7":{}}}', "gk-ok", "c6"),
+                 '{"type":"result","subtype":"success","is_error":false,"result":"gk-ok","session_id":"c6","modelUsage":{"grok-4.7":{}}}', "gk-ok", "c6"),
                 ("muse", "MUSE_BIN", "--yolo", "muse-wonder-full-1.0",
                  '{"stream":{"kind":"session","id":"c7"}}\n{"payload_type":"run.terminal.completed","payload":{"terminal":"completed","text":"ms-ok"}}\n', "ms-ok", "c7"),
             ]
@@ -619,7 +619,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
 
             cli_specs = [
                 ("claude", "CLAUDE_BIN", "claude-sonnet-5-5",
-                 '{"result":"claude-done","session_id":"sid-claude-1","modelUsage":{"claude-sonnet-5-5":{}}}'),
+                 '{"type":"result","subtype":"success","is_error":false,"result":"claude-done","session_id":"sid-claude-1","modelUsage":{"claude-sonnet-5-5":{}}}'),
                 ("codex", "CODEX_BIN", "gpt-6.2-sol",
                  '{"type":"thread.started","thread_id":"sid-codex-1"}\\n{"type":"item.completed","item":{"type":"agent_message","text":"codex-done"}}'),
                 ("kimi", "KIMI_BIN", "kimi-code/k3.1-pro-highspeed",
@@ -2425,6 +2425,66 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
             (tdir / f"{inbound._fnv1a_hex(addr)}.json").write_text(json.dumps({"addr": addr, "session_id": None}))
             self.assertFalse(inbound._thread_has_session(root, addr), "after /reset the thread re-hydrates")
             self.assertTrue(inbound._is_control_command(" /Reset "))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_engine_plugins_stream_partials_only_when_kernel_requests(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-stream-"))
+        try:
+            words = ["The ", "sea ", "rolls ", "in ", "long ", "slow ", "swells."]
+            grok_fake = root / "fake_grok.py"
+            grok_fake.write_text(
+                "#!/usr/bin/env python3\nimport json, sys, time\n"
+                f"words = {words!r}\n"
+                "print(json.dumps({'type': 'stream_event', 'event': {'type': 'message_start'}}), flush=True)\n"
+                "for w in words:\n"
+                "    print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': w}}}), flush=True)\n"
+                "    time.sleep(0.12)\n"
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': ''.join(words), "
+                "'session_id': 'g-1', 'usage': {'input_tokens': 10, 'output_tokens': 7}, 'total_cost_usd': 0.001, 'modelUsage': {'grok-4.7-build': {}}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            grok_fake.chmod(0o755)
+            pi_fake = root / "fake_pi.py"
+            pi_fake.write_text(
+                "#!/usr/bin/env python3\nimport json, time\n"
+                f"words = {words!r}\n"
+                "print(json.dumps({'type': 'session', 'id': 'p-1'}), flush=True)\n"
+                "print(json.dumps({'type': 'message_start', 'message': {'role': 'assistant'}}), flush=True)\n"
+                "for w in words:\n"
+                "    print(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': w}}), flush=True)\n"
+                "    time.sleep(0.12)\n"
+                "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': ''.join(words)}]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            pi_fake.chmod(0o755)
+            base = os.environ.copy()
+            for k in ("AGENT_MODEL", "AGENT_EFFORT", "AGENT_SESSION_ID", "AGENT_STREAM"):
+                base.pop(k, None)
+            muse_fake = root / "fake_muse.py"
+            muse_fake.write_text(
+                "#!/usr/bin/env python3\nimport json, time\n"
+                f"words = {words!r}\n"
+                "print(json.dumps({'stream': {'kind': 'session', 'id': 'm-1'}}), flush=True)\n"
+                "for w in words:\n"
+                "    print(json.dumps({'payload_type': 'run.output.delta', 'payload': {'text': w}, 'stream': {'kind': 'run', 'id': 'r'}}), flush=True)\n"
+                "    time.sleep(0.12)\n"
+                "print(json.dumps({'payload_type': 'run.terminal.completed', 'payload': {'terminal': 'completed', 'text': ''.join(words)}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            muse_fake.chmod(0o755)
+            base.update({"GROK_BIN": str(grok_fake), "PI_BIN": str(pi_fake), "MUSE_BIN": str(muse_fake), "AGENT_WORKDIR": str(root)})
+            for engine in ("grok", "pi", "muse"):
+                run = str(REPO / "plugins" / "engines" / engine / "run")
+                streamed = subprocess.run([run], input="hi", env={**base, "AGENT_STREAM": "1"}, capture_output=True, text=True, check=True)
+                lines = [json.loads(ln) for ln in streamed.stdout.splitlines() if ln.strip()]
+                partials = [ln["partial"] for ln in lines if "partial" in ln]
+                self.assertGreaterEqual(len(partials), 2, f"{engine}: expected several live partials, got {partials}")
+                self.assertTrue(all(b.startswith(a) for a, b in zip(partials, partials[1:])), f"{engine}: partials must be cumulative")
+                self.assertEqual(lines[-1]["response"], "".join(words), engine)
+                quiet = subprocess.run([run], input="hi", env=base, capture_output=True, text=True, check=True)
+                self.assertNotIn('"partial"', quiet.stdout, f"{engine}: no partials without AGENT_STREAM")
+                self.assertEqual(json.loads(quiet.stdout)["response"], "".join(words), engine)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

@@ -370,6 +370,45 @@ def emit_turn(
     sys.stdout.flush()
 
 
+class StreamEmitter:
+    """Live reply streaming for engine plugins.
+
+    When the kernel sets `AGENT_STREAM=1`, emits throttled `{"partial": "<cumulative text>"}` stdout
+    lines ahead of the final `emit_turn` line; the kernel relays them to the comms plugin as in-place
+    message edits. A no-op otherwise (detached workers, evals, CLI use).
+    """
+
+    def __init__(self, min_interval: float = 0.25) -> None:
+        self.enabled = os.environ.get("AGENT_STREAM", "").strip() == "1"
+        self.text = ""
+        self._min = min_interval
+        self._last = 0.0
+        self._sent = ""
+
+    def reset(self) -> None:
+        """Start a new assistant message (e.g. after a tool step); the next partial replaces the old text."""
+        self.text = ""
+
+    def append(self, delta: str) -> None:
+        if self.enabled and delta:
+            self.text += delta
+            self._maybe_emit()
+
+    def set(self, text: str) -> None:
+        """Replace the streamed text wholesale (for engines that only report whole messages)."""
+        if self.enabled and text:
+            self.text = text
+            self._maybe_emit(force=True)
+
+    def _maybe_emit(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if self.text and self.text != self._sent and (force or now - self._last >= self._min):
+            sys.stdout.write(json.dumps({"partial": self.text}, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            self._sent = self.text
+            self._last = now
+
+
 def emit_progress(message: str) -> None:
     """Emit one concise live progress line to stderr (captured live by detached workers)."""
     clean = " ".join(message.strip().split())
@@ -510,6 +549,55 @@ def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator
             raise CliStreamError(rc or 1, "".join(err_chunks).strip(), tail)
         _report_cli_failure(argv, rc, last_error, tail)
         sys.exit(rc or 1)
+
+
+def run_messages_stream(argv: list[str], engine: str, stream: "StreamEmitter") -> tuple[str, str | None, str | None, dict[str, Any] | None]:
+    """Run a CLI that emits Anthropic-Messages-style NDJSON (claude `stream-json`, grok
+    `streaming-messages-json`): relay text deltas to `stream`, surface tool progress, and return
+    `(reply_text, session_id, served_model, usage)` from the final `result` event."""
+    sid: str | None = None
+    result_ev: dict[str, Any] | None = None
+    for ev in run_cli_stream(argv):
+        if isinstance(ev.get("session_id"), str):
+            sid = ev["session_id"]
+        etype = ev.get("type")
+        if etype == "stream_event":
+            se = ev.get("event") or {}
+            stype = se.get("type")
+            if stype == "message_start":
+                stream.reset()
+            elif stype == "content_block_delta":
+                delta = se.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    stream.append(str(delta.get("text") or ""))
+            elif stype == "content_block_start":
+                block = se.get("content_block") or {}
+                if block.get("type") == "tool_use" and block.get("name"):
+                    emit_progress(f"tool: {block['name']}")
+        elif etype == "result":
+            result_ev = ev
+    if result_ev is None:
+        sys.stderr.write(f"no result in {engine} output\n")
+        sys.exit(1)
+    text = result_ev.get("result")
+    if result_ev.get("is_error") or not isinstance(text, str) or not text:
+        sub = result_ev.get("subtype")
+        detail = extract_error_message(result_ev) or f"no result in {engine} output{f' (subtype {sub})' if sub else ''}"
+        sys.stderr.write(f"{engine}: {' '.join(str(detail).split())[:400]}\n")
+        sys.exit(1)
+    cost = result_ev.get("total_cost_usd")
+    cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+    usage: dict[str, Any] = {}
+    usage_map = result_ev.get("modelUsage")
+    if isinstance(result_ev.get("usage"), dict):
+        merge_usage(usage, extract_usage(result_ev["usage"], cost_usd=cost))
+    elif isinstance(usage_map, dict):
+        for entry in usage_map.values():
+            merge_usage(usage, extract_usage(entry))
+        if cost and not usage.get("cost_usd"):
+            merge_usage(usage, extract_usage({}, cost_usd=cost))
+    served = next(iter(usage_map.keys()), None) if isinstance(usage_map, dict) and usage_map else None
+    return text, (result_ev.get("session_id") or sid), served, (usage or None)
 
 
 def run_cli(argv: list[str]) -> str:

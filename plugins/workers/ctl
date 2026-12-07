@@ -61,6 +61,7 @@ SCRUB_FRONTEND_ENV = {
     "AGENT_SERVICE_TIER",
     "AGENT_SESSION_ID",
     "AGENT_COMMAND",
+    "AGENT_STREAM",  # live-streaming is for the front-end turn only, never detached workers
 }
 
 SPECIAL_KEYS: dict[str, str] = {

@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_turn, engine_config, extract_usage, first_json_object, merge_usage, read_prompt, run_cli
+from agent_plugin import StreamEmitter, emit_turn, engine_config, read_prompt, run_messages_stream
 
 EFFORT_MAP = {"max": "xhigh", "xhigh": "xhigh", "high": "high", "medium": "medium", "low": "low"}
 
@@ -13,26 +13,18 @@ model = cfg["model"]
 effort = EFFORT_MAP.get(cfg["effort"], cfg["effort"])
 session_id = cfg["session_id"]
 
+# `streaming-messages-json` + `--include-partial-messages` emits Anthropic-Messages-style NDJSON with
+# live text deltas; the final `result` event carries reply, session, usage, and cost.
 argv = [cfg["binary"], "--always-approve"]
 if session_id:
     argv.extend(["--resume", session_id])
-argv.extend(["-p", prompt, "-m", model, "--output-format", "json"])
+argv.extend([
+    "-p", prompt, "-m", model,
+    "--output-format", "streaming-messages-json", "--include-partial-messages",
+])
 if effort:
     argv.extend(["--reasoning-effort", effort])
 argv.extend(cfg["extra_args"])
 
-parsed = first_json_object(run_cli(argv), "grok")
-text = parsed.get("text")
-if not isinstance(text, str) or not text:
-    sys.stderr.write("no text in grok output\n")
-    sys.exit(1)
-
-usage_map = parsed.get("modelUsage")
-served = next(iter(usage_map.keys()), None) if isinstance(usage_map, dict) else None
-turn_usage: dict = {}
-if isinstance(usage_map, dict):
-    for entry in usage_map.values():
-        merge_usage(turn_usage, extract_usage(entry))
-if not turn_usage and isinstance(parsed.get("usage"), dict):
-    merge_usage(turn_usage, extract_usage(parsed["usage"], cost_usd=parsed.get("totalCostUsd")))
-emit_turn(response=text, session_id=parsed.get("sessionId") or session_id, served_model=served or model, usage=turn_usage or None)
+text, sid, served, usage = run_messages_stream(argv, "grok", StreamEmitter())
+emit_turn(response=text, session_id=sid or session_id, served_model=served or model, usage=usage)

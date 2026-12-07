@@ -9,11 +9,11 @@ use crate::error::{Error, Result};
 use crate::store::{find_plugin, Layout, PluginKind};
 use serde_json::{json, Value};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -219,6 +219,10 @@ impl Engine for PluginEngine {
         if let Some(sid) = req.session_id {
             env.push(("AGENT_SESSION_ID".into(), sid.to_string()));
         }
+        if req.on_delta.is_some() {
+            // Ask the plugin to emit `{"partial": "<cumulative text>"}` stdout lines while it works.
+            env.push(("AGENT_STREAM".into(), "1".into()));
+        }
         let full_prompt;
         let stdin_bytes = match req.system {
             Some(sys) if !sys.trim().is_empty() => {
@@ -230,11 +234,10 @@ impl Engine for PluginEngine {
         let stdout = run_subprocess(
             &self.program,
             &self.args,
-            req.workdir,
             &env,
             stdin_bytes,
             self.timeout,
-            req.poll_interrupt,
+            req,
         )?;
         Ok(parse_plugin_output(&stdout, req.session_id))
     }
@@ -349,26 +352,47 @@ pub fn resolve_engine(layout: &Layout, mode: EngineMode) -> Result<Arc<dyn Engin
     Ok(Arc::new(PluginEngine::from_env(layout)?))
 }
 
-/// Parse plugin stdout: either JSON `{"response", "session_id"?, "served_model"?}` or plain text.
+/// Parse plugin stdout: JSON `{"response", "session_id"?, "served_model"?, "usage"?}` (whole stdout or
+/// the last such line of JSONL output, e.g. after streamed `{"partial": ...}` lines) or plain text.
 #[must_use]
 pub fn parse_plugin_output(stdout: &str, fallback_session_id: Option<&str>) -> TurnResult {
     let trimmed = stdout.trim();
+    let as_turn = |val: &Value| -> Option<TurnResult> {
+        let response = val.get("response").and_then(Value::as_str)?;
+        Some(TurnResult {
+            response: response.to_string(),
+            session_id: val
+                .get("session_id")
+                .and_then(Value::as_str)
+                .or(fallback_session_id)
+                .map(str::to_string),
+            served_model: val
+                .get("served_model")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            usage: val.get("usage").filter(|u| u.is_object()).cloned(),
+        })
+    };
     if trimmed.starts_with('{') {
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if let Some(response) = val.get("response").and_then(Value::as_str) {
-                return TurnResult {
-                    response: response.to_string(),
-                    session_id: val
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .or(fallback_session_id)
-                        .map(str::to_string),
-                    served_model: val
-                        .get("served_model")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    usage: val.get("usage").filter(|u| u.is_object()).cloned(),
-                };
+        if let Some(turn) = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .as_ref()
+            .and_then(as_turn)
+        {
+            return turn;
+        }
+        for line in trimmed
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|l| l.starts_with('{'))
+        {
+            if let Some(turn) = serde_json::from_str::<Value>(line)
+                .ok()
+                .as_ref()
+                .and_then(as_turn)
+            {
+                return turn;
             }
         }
     }
@@ -405,15 +429,17 @@ fn terminate_process_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Spawn one engine plugin turn in `req.workdir`, honoring `req.poll_interrupt` (cancel) and relaying
+/// streamed `{"partial": ...}` stdout lines to `req.on_delta` when present.
 fn run_subprocess(
     program: &Path,
     args: &[String],
-    workdir: &Path,
     env: &[(String, String)],
     stdin_bytes: &[u8],
     timeout: Duration,
-    poll_interrupt: Option<InterruptCallback<'_>>,
+    req: &TurnRequest<'_>,
 ) -> Result<String> {
+    let (workdir, poll_interrupt, on_partial) = (req.workdir, req.poll_interrupt, req.on_delta);
     std::fs::create_dir_all(workdir)
         .map_err(|err| Error::io(format!("creating workdir {}", workdir.display()), err))?;
 
@@ -437,20 +463,37 @@ fn run_subprocess(
 
     let out_buf = Arc::new(Mutex::new(Vec::new()));
     let err_buf = Arc::new(Mutex::new(Vec::new()));
-    let out_handle = drain_capped(
-        child.stdout.take().expect("stdout piped"),
-        STDOUT_CAP_BYTES,
-        Arc::clone(&out_buf),
-    );
+    let (partial_tx, partial_rx) = mpsc::channel::<String>();
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let out_handle = if on_partial.is_some() {
+        drain_lines_with_partials(
+            stdout_pipe,
+            STDOUT_CAP_BYTES,
+            Arc::clone(&out_buf),
+            partial_tx,
+        )
+    } else {
+        drop(partial_tx);
+        drain_capped(stdout_pipe, STDOUT_CAP_BYTES, Arc::clone(&out_buf))
+    };
     let err_handle = drain_capped(
         child.stderr.take().expect("stderr piped"),
         STDERR_CAP_BYTES,
         Arc::clone(&err_buf),
     );
+    // Forward only the newest cumulative partial to the kernel's (throttled) stream callback.
+    let forward_partials = || {
+        if let Some(cb) = on_partial {
+            if let Some(latest) = partial_rx.try_iter().last() {
+                cb(&latest);
+            }
+        }
+    };
 
     let deadline = Instant::now() + timeout;
     let mut poll_ms = 1u64;
     let status = loop {
+        forward_partials();
         match child
             .try_wait()
             .map_err(|err| Error::msg(format!("waiting on {}: {err}", program.display())))?
@@ -524,6 +567,44 @@ fn drain_capped<R: Read + Send + 'static>(
     })
 }
 
+/// Line-oriented stdout drain for streaming plugins: `{"partial": "..."}` lines are forwarded through
+/// `partials` (and kept out of the final output buffer); every other line is buffered as usual.
+fn drain_lines_with_partials<R: Read + Send + 'static>(
+    reader: R,
+    cap: usize,
+    sink: Arc<Mutex<Vec<u8>>>,
+    partials: mpsc::Sender<String>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line.starts_with(b"{\"partial\"") {
+                        if let Some(text) =
+                            serde_json::from_slice::<Value>(&line).ok().and_then(|v| {
+                                v.get("partial").and_then(Value::as_str).map(str::to_string)
+                            })
+                        {
+                            let _ = partials.send(text);
+                            continue;
+                        }
+                    }
+                    let mut buf = sink.lock().expect("pipe buffer lock poisoned");
+                    buf.extend_from_slice(&line);
+                    if buf.len() > cap {
+                        let excess = buf.len() - cap;
+                        buf.drain(..excess);
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn read_buf(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&buf.lock().expect("pipe buffer lock poisoned")).into_owned()
 }
@@ -554,5 +635,13 @@ mod tests {
         let p = parse_plugin_output("plain text", Some("keep"));
         assert_eq!(p.response, "plain text");
         assert_eq!(p.session_id.as_deref(), Some("keep"));
+
+        // Streamed JSONL: earlier partial lines are ignored; the final turn line wins.
+        let s = parse_plugin_output(
+            "{\"partial\":\"Hel\"}\n{\"partial\":\"Hello\"}\n{\"response\":\"Hello world\",\"session_id\":\"s-2\"}\n",
+            None,
+        );
+        assert_eq!(s.response, "Hello world");
+        assert_eq!(s.session_id.as_deref(), Some("s-2"));
     }
 }

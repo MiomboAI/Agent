@@ -850,3 +850,89 @@ fn reset_command_drops_session_without_engine_call_and_failed_turns_are_logged()
     assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn plugin_engine_streams_partials_to_outbox_then_finalizes_same_message() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let layout = temp_layout("plugin_stream");
+    layout.ensure_dirs().expect("dirs");
+    let script = layout.root().join("fake_stream_engine.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+sys.stdin.read()
+words = ["Streaming ", "replies ", "arrive ", "word ", "by ", "word ", "so ", "Slack ", "feels ", "live ", "and ", "fast."]
+text = ""
+if os.environ.get("AGENT_STREAM") == "1":
+    for w in words:
+        text += w
+        print(json.dumps({"partial": text}), flush=True)
+        time.sleep(0.12)
+print(json.dumps({"response": "".join(words), "session_id": "st-1"}), flush=True)
+"#,
+    )
+    .expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let engine: Arc<dyn Engine> = Arc::new(PluginEngine::new(
+        &script,
+        Vec::new(),
+        Duration::from_secs(20),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "s1".into(),
+            addr: Address::try_new("cli:stream").expect("addr"),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
+            text: "stream please".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push");
+
+    // Partials are written then consumed by comms plugins; here nothing consumes them, so all remain.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut outs = Vec::new();
+    while Instant::now() < deadline {
+        outs = wait_outbox(&layout, "cli", 1, Duration::from_millis(200));
+        if outs.iter().any(|o| !o.partial) {
+            break;
+        }
+    }
+    let partials: Vec<_> = outs.iter().filter(|o| o.partial).collect();
+    let finals: Vec<_> = outs.iter().filter(|o| !o.partial).collect();
+    assert!(
+        !partials.is_empty(),
+        "expected live partial outbox messages, got {outs:?}"
+    );
+    assert_eq!(finals.len(), 1, "exactly one final message");
+    assert_eq!(
+        finals[0].text,
+        "Streaming replies arrive word by word so Slack feels live and fast."
+    );
+    let sid = partials[0].stream_id.clone().expect("stream id");
+    assert!(partials
+        .iter()
+        .all(|p| p.stream_id.as_deref() == Some(sid.as_str())));
+    assert_eq!(
+        finals[0].stream_id.as_deref(),
+        Some(sid.as_str()),
+        "final edits the streamed message in place"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
