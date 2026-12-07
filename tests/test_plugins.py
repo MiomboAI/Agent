@@ -2303,6 +2303,58 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
         self.assertEqual(acc["cache_read_tokens"], 4600)
         self.assertAlmostEqual(acc["cost_usd"], 0.0162, places=6)
 
+    def test_kimi_plugin_surfaces_real_session_error_on_failure(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-kimi-err-"))
+        try:
+            sess_root = root / "kimi_sessions"
+            wd = sess_root / "wd_demo_1234"
+            sess = wd / "session_fail_1"
+            (sess / "agents" / "main").mkdir(parents=True)
+            now_ms = int(time.time() * 1000)
+            (sess / "state.json").write_text(
+                json.dumps({"id": "session_fail_1", "cwd": str(root), "updatedAt": now_ms, "lastTurnReason": "failed"}),
+                encoding="utf-8",
+            )
+            (sess / "agents" / "main" / "wire.jsonl").write_text(
+                json.dumps({
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "error": {
+                        "name": "APIProviderQuotaExhaustedError",
+                        "message": "You've reached your weekly (7-day) usage limit.",
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            fake_kimi = root / "fake_kimi.py"
+            fake_kimi.write_text(
+                "#!/usr/bin/env python3\nimport sys\n"
+                "print('{\"role\":\"meta\",\"type\":\"system.version\",\"version\":\"2.8.1\"}')\n"
+                "sys.stderr.write('error: failed to run prompt: Prompt turn ended with reason: failed\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_kimi.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "KIMI_BIN": str(fake_kimi),
+                "KIMI_SESSIONS_DIR": str(sess_root),
+                "AGENT_WORKDIR": str(root),
+            })
+            proc = subprocess.run(
+                [str(REPO / "plugins" / "engines" / "kimi" / "run")],
+                input="hello",
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("APIProviderQuotaExhaustedError", proc.stderr)
+            self.assertIn("weekly (7-day) usage limit", proc.stderr)
+            self.assertNotIn("Prompt turn ended with reason: failed", proc.stderr)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,45 +1,156 @@
 #!/usr/bin/env python3
+import json
+import os
+import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
+from agent_plugin import (
+    CliStreamError,
+    emit_progress,
+    emit_turn,
+    engine_config,
+    extract_usage,
+    merge_usage,
+    read_prompt,
+    run_cli_stream,
+)
 
-cfg = engine_config(__file__)
-prompt = read_prompt()
-model = cfg["model"]
-session_id = cfg["session_id"]
+_LOG_ERR_RE = re.compile(r'errorName=([^\s]+).*?errorMessage="([^"]+)"')
 
-argv = [cfg["binary"], "-p", prompt, "-m", model, "--output-format", "stream-json", *cfg["extra_args"]]
-if session_id:
-    argv.extend(["-S", session_id])
 
-sid = session_id
-final_reply = ""
-last_text = ""
-usage_acc: dict = {}
-for ev in run_cli_stream(argv):
-    role = ev.get("role")
-    if role == "assistant":
-        content = ev.get("content")
-        tool_calls = ev.get("tool_calls") or []
-        if isinstance(content, str) and content.strip():
-            last_text = content
-            if not tool_calls:
-                final_reply = content
-        for tc in tool_calls:
-            fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
-            if fn.get("name"):
-                emit_progress(f"tool: {fn['name']} {str(fn.get('arguments') or '')[:120]}")
-    elif ev.get("type") == "session.resume_hint" and isinstance(ev.get("session_id"), str):
-        sid = ev["session_id"]
-    if isinstance(ev.get("usage"), dict):
-        merge_usage(usage_acc, extract_usage(ev["usage"]))
-    elif isinstance(ev.get("token_usage"), dict):
-        merge_usage(usage_acc, extract_usage(ev["token_usage"]))
+def _latest_kimi_session_error(workdir: Path, since_ms: int, session_id: str | None = None) -> str | None:
+    """Extract the real upstream error from Kimi's latest failed session wire.jsonl / log."""
+    base = Path(os.environ.get("KIMI_SESSIONS_DIR") or (Path.home() / ".kimi-code" / "sessions"))
+    if not base.is_dir():
+        return None
+    since_sec = (since_ms / 1000.0) - 3.0
+    resolved_cwd = str(workdir.resolve())
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for wd in base.iterdir():
+            if not wd.is_dir() or not wd.name.startswith("wd_"):
+                continue
+            try:
+                if wd.stat().st_mtime < since_sec:
+                    continue
+            except OSError:
+                continue
+            for sess in wd.iterdir():
+                if not sess.is_dir() or not sess.name.startswith("session_"):
+                    continue
+                if session_id and sess.name != session_id:
+                    continue
+                st_path = sess / "state.json"
+                if not st_path.is_file():
+                    continue
+                try:
+                    st = json.loads(st_path.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if st.get("lastTurnReason") != "failed":
+                    continue
+                upd = st.get("updatedAt") or 0
+                if isinstance(upd, (int, float)) and upd < since_ms - 5000:
+                    continue
+                scwd = str(st.get("cwd") or "")
+                if scwd and Path(scwd).resolve() != Path(resolved_cwd):
+                    continue
+                candidates.append((float(upd), sess))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    sess_dir = candidates[0][1]
 
-response = final_reply or last_text
-if not response:
-    sys.stderr.write("no assistant content in kimi output\n")
-    sys.exit(1)
-emit_turn(response=response, session_id=sid, served_model=model, usage=usage_acc or None)
+    wire = sess_dir / "agents" / "main" / "wire.jsonl"
+    if wire.is_file():
+        try:
+            with wire.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 32768))
+                tail = fh.read().decode("utf-8", errors="replace")
+            for line in reversed(tail.splitlines()):
+                if '"turn.ended"' not in line:
+                    continue
+                ev = json.loads(line)
+                err = ev.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    name = str(err.get("name") or err.get("code") or "error").strip()
+                    msg = str(err["message"]).strip()
+                    return f"kimi ({name}): {msg}"
+        except Exception:
+            pass
+
+    slog = sess_dir / "logs" / "kimi-code.log"
+    if slog.is_file():
+        try:
+            txt = slog.read_text(encoding="utf-8", errors="replace")[-8192:]
+            matches = _LOG_ERR_RE.findall(txt)
+            if matches:
+                name, msg = matches[-1]
+                return f"kimi ({name}): {msg}"
+        except OSError:
+            pass
+    return None
+
+
+def main() -> None:
+    cfg = engine_config(__file__)
+    prompt = read_prompt()
+    model = cfg["model"]
+    session_id = cfg["session_id"]
+
+    argv = [cfg["binary"], "-p", prompt, "-m", model, "--output-format", "stream-json", *cfg["extra_args"]]
+    if session_id:
+        argv.extend(["-S", session_id])
+
+    workdir = Path(os.environ.get("AGENT_WORKDIR") or os.getcwd())
+    since_ms = int(time.time() * 1000)
+
+    sid = session_id
+    final_reply = ""
+    last_text = ""
+    usage_acc: dict = {}
+    try:
+        for ev in run_cli_stream(argv, capture_stderr=True):
+            role = ev.get("role")
+            if role == "assistant":
+                content = ev.get("content")
+                tool_calls = ev.get("tool_calls") or []
+                if isinstance(content, str) and content.strip():
+                    last_text = content
+                    if not tool_calls:
+                        final_reply = content
+                for tc in tool_calls:
+                    fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                    if fn.get("name"):
+                        emit_progress(f"tool: {fn['name']} {str(fn.get('arguments') or '')[:120]}")
+            elif ev.get("type") == "session.resume_hint" and isinstance(ev.get("session_id"), str):
+                sid = ev["session_id"]
+            if isinstance(ev.get("usage"), dict):
+                merge_usage(usage_acc, extract_usage(ev["usage"]))
+            elif isinstance(ev.get("token_usage"), dict):
+                merge_usage(usage_acc, extract_usage(ev["token_usage"]))
+    except CliStreamError as exc:
+        detail = _latest_kimi_session_error(workdir, since_ms, session_id=sid)
+        if detail:
+            sys.stderr.write(f"{detail}\n")
+        else:
+            raw = exc.stderr or exc.stdout_tail or f"engine exited with code {exc.returncode}"
+            sys.stderr.write(f"kimi: {raw[-400:]}\n")
+        sys.exit(exc.returncode)
+
+    response = final_reply or last_text
+    if not response:
+        sys.stderr.write("no assistant content in kimi output\n")
+        sys.exit(1)
+    emit_turn(response=response, session_id=sid, served_model=model, usage=usage_acc or None)
+
+
+if __name__ == "__main__":
+    main()

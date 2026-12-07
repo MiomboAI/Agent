@@ -382,9 +382,20 @@ def emit_progress(message: str) -> None:
     sys.stderr.flush()
 
 
-def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
+class CliStreamError(RuntimeError):
+    """Raised by `run_cli_stream(..., capture_stderr=True)` when the engine CLI exits non-zero."""
+
+    def __init__(self, returncode: int, stderr: str, stdout_tail: str) -> None:
+        super().__init__(f"engine exited with code {returncode}")
+        self.returncode = returncode
+        self.stderr = stderr
+        self.stdout_tail = stdout_tail
+
+
+def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator[dict[str, Any]]:
     """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time."""
     import subprocess
+    import threading
 
     workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
     proc = subprocess.Popen(
@@ -392,9 +403,27 @@ def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
         cwd=workdir,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if capture_stderr else None,
         text=True,
         bufsize=1,
     )
+    err_chunks: list[str] = []
+    err_thread = None
+    if capture_stderr and proc.stderr is not None:
+        def _drain_err() -> None:
+            try:
+                err_chunks.append(proc.stderr.read(65536))  # type: ignore[union-attr]
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+
+        err_thread = threading.Thread(target=_drain_err, daemon=True)
+        err_thread.start()
+
     tail_lines: list[str] = []
     assert proc.stdout is not None
     try:
@@ -416,8 +445,12 @@ def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
     finally:
         proc.stdout.close()
         rc = proc.wait()
+        if err_thread is not None:
+            err_thread.join(timeout=1.0)
     if rc != 0:
         tail = "\n".join(tail_lines)[-500:]
+        if capture_stderr:
+            raise CliStreamError(rc or 1, "".join(err_chunks).strip(), tail)
         detail = f": {tail}" if tail else ""
         sys.stderr.write(f"engine exited with code {rc}: {argv[0]}{detail}\n")
         sys.exit(rc or 1)
