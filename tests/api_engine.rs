@@ -1,7 +1,7 @@
 //! Offline integration tests for the native Rust OpenAI & Anthropic SSE direct-API engine
 //! and in-process `agent ctl` fast-path.
 
-use agent::api_engine::{ApiConfig, ApiEngine, ApiProtocol};
+use agent::api_engine::{ApiConfig, ApiEngine, ApiProtocol, CompactionMode};
 use agent::ctl::{dispatch_ctl, CtlDispatch};
 use agent::engine::{Engine, InterruptCallback, StreamCallback, TurnInterrupt, TurnRequest};
 use agent::store::{create_private_dirs, now_ms, Address, Layout, ThreadRecord, ThreadStore};
@@ -254,19 +254,17 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
         }),
     );
 
-    let cfg = ApiConfig {
-        protocol: ApiProtocol::OpenAi,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
         base_url,
-        api_key: "test-openai-key".into(),
-        model: "gpt-test-sse".into(),
-        effort: Some("low".into()),
-        max_tokens: 1024,
-        max_tool_steps: 10,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
+        "test-openai-key",
+        "gpt-test-sse",
         layout,
-    };
+    );
+    cfg.effort = Some("low".into());
+    cfg.max_tokens = 1024;
+    cfg.max_tool_steps = 10;
+    cfg.http_timeout = Duration::from_secs(10);
 
     let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
     let deltas_cb = Arc::clone(&deltas);
@@ -408,19 +406,17 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
         deltas_cb.lock().expect("deltas").push(s.to_string());
     };
 
-    let engine = ApiEngine::new(ApiConfig {
-        protocol: ApiProtocol::Anthropic,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::Anthropic,
         base_url,
-        api_key: "test-ant-key".into(),
-        model: "claude-sonnet-5-5".into(),
-        effort: None,
-        max_tokens: 1024,
-        max_tool_steps: 10,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
+        "test-ant-key",
+        "claude-sonnet-5-5",
         layout,
-    });
+    );
+    cfg.max_tokens = 1024;
+    cfg.max_tool_steps = 10;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
 
     let res = engine
         .run_turn(&TurnRequest {
@@ -542,8 +538,12 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
                         "got: {}",
                         last["content"][1]["content"]
                     );
-                    // Also check 3rd prompt-cache breakpoint landed on the last user message!
-                    assert_eq!(last["content"][1]["cache_control"]["type"], "ephemeral");
+                    // Also check 3rd prompt-cache breakpoint landed on the last block of the last user message!
+                    let last_block = last["content"]
+                        .as_array()
+                        .and_then(|a| a.last())
+                        .expect("last user content block");
+                    assert_eq!(last_block["cache_control"]["type"], "ephemeral");
                     MockReply::Sse(vec![
                         format!(
                             "event: content_block_start\ndata: {}\n\n",
@@ -563,19 +563,17 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
         }),
     );
 
-    let engine = ApiEngine::new(ApiConfig {
-        protocol: ApiProtocol::Anthropic,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::Anthropic,
         base_url,
-        api_key: "test-key".into(),
-        model: "claude-pipe".into(),
-        effort: None,
-        max_tokens: 1024,
-        max_tool_steps: 10,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
+        "test-key",
+        "claude-pipe",
         layout,
-    });
+    );
+    cfg.max_tokens = 1024;
+    cfg.max_tool_steps = 10;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
 
     let t0 = Instant::now();
     let res = engine
@@ -701,19 +699,17 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
         }),
     );
 
-    let engine = ApiEngine::new(ApiConfig {
-        protocol: ApiProtocol::Anthropic,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::Anthropic,
         base_url,
-        api_key: "sk-ant-test".into(),
-        model: "claude-sonnet-5-5".into(),
-        effort: None,
-        max_tokens: 512,
-        max_tool_steps: 5,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
-        layout: layout.clone(),
-    });
+        "sk-ant-test",
+        "claude-sonnet-5-5",
+        layout.clone(),
+    );
+    cfg.max_tokens = 512;
+    cfg.max_tool_steps = 5;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
 
     // 1) Mid-turn steer: poll_interrupt returns None before step 1, then Steer after tool step 1!
     let steer_polls = AtomicUsize::new(0);
@@ -787,6 +783,8 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
             last_model: Some("claude-sonnet-5-5".into()),
             updated_ms: now_ms(),
             usage: None,
+            revision: 0,
+            engine: Some("anthropic".into()),
         })
         .expect("save thread");
 
@@ -801,7 +799,8 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
     assert_eq!(det["usage"]["input_tokens"], 1500);
     assert_eq!(det["usage"]["cache_read_tokens"], 2700);
     assert_eq!(det["usage"]["output_tokens"], 100);
-    assert_eq!(det["usage"]["cache_hit_pct"], 64.3);
+    // Anthropic exclusive total prompt = 1500 uncached + 2700 cache_read + 100 cache_write = 4300 -> 62.8%
+    assert_eq!(det["usage"]["cache_hit_pct"], 62.8);
 
     // 3) Session surgery: fork -> compact -> reset!
     let CtlDispatch::InProcess(fork_raw) = dispatch_ctl(
@@ -866,5 +865,324 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
         None
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_fallback() {
+    let dir = temp_dir("durability-rc");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let call_n_bg = Arc::clone(&call_n);
+    let sse = |v: Value| format!("data: {v}\n\n");
+
+    let (base_url, recorded, server) = spawn_mock_http(
+        6,
+        Box::new(
+            move |_path, _headers, body| match call_n_bg.fetch_add(1, Ordering::SeqCst) {
+                // Call 0: reject stream_options with 400 -> engine must disable stream_options and retry!
+                0 => {
+                    assert_eq!(body["stream_options"]["include_usage"], true);
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "unsupported field: stream_options"}}),
+                    )
+                }
+                // Call 1: retried without stream_options; must include step-entry steer! Emits reasoning_content + tool call.
+                1 => {
+                    assert!(body.get("stream_options").is_none());
+                    let joined = body["messages"].to_string();
+                    assert!(
+                        joined.contains("URGENT_ENTRY_STEER"),
+                        "step-entry steer was dropped! got {joined}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "kimi-k3-test",
+                            "choices": [{"delta": {
+                                "role": "assistant",
+                                "reasoning_content": "step1-private-thought",
+                                "tool_calls": [{"index": 0, "id": "call_b1", "type": "function",
+                                                "function": {"name": "bash", "arguments": r#"{"command":"echo BUDGET_WORK"}"#}}]
+                            }}]
+                        })),
+                        sse(json!({
+                            "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 20,
+                                      "prompt_tokens_details": {"cached_tokens": 80}}
+                        })),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 2: max_tool_steps=1 hit -> graceful tool-less wrap-up call!
+                // Default ReasoningMode::Off omits reasoning_content (max KV cache & zero CoT bloat);
+                // simulate a strict provider returning HTTP 400 requiring reasoning_content -> auto-upgrade to Turn!
+                2 => {
+                    assert!(
+                        body.get("tools").is_none(),
+                        "wrap-up call must disable tools"
+                    );
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let asst = msgs
+                        .iter()
+                        .find(|m| m["role"] == "assistant")
+                        .expect("assistant msg");
+                    assert!(
+                        asst.get("reasoning_content").is_none(),
+                        "default ReasoningMode::Off must omit reasoning_content"
+                    );
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "missing reasoning_content for tool turn"}}),
+                    )
+                }
+                // Call 3: retried after auto-upgrade to ReasoningMode::Turn -> active turn reasoning_content preserved!
+                3 => {
+                    assert!(
+                        body.get("tools").is_none(),
+                        "wrap-up call must disable tools"
+                    );
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let asst = msgs
+                        .iter()
+                        .find(|m| m["role"] == "assistant")
+                        .expect("assistant msg");
+                    assert_eq!(asst["reasoning_content"], "step1-private-thought");
+                    assert_eq!(asst["content"], "");
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "kimi-k3-test",
+                            "choices": [{"delta": {"content": "WRAPPED_UP_PROGRESS"}}]
+                        })),
+                        sse(json!({
+                            "choices": [{"delta": {}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 150, "completion_tokens": 15,
+                                      "prompt_tokens_details": {"cached_tokens": 120}}
+                        })),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 4 (Turn 2, attempt 1): premature SSE EOF without [DONE] -> engine must retry!
+                4 => MockReply::Sse(vec![sse(json!({
+                    "model": "kimi-k3-test",
+                    "choices": [{"delta": {"content": "HALF_CUT_"}}]
+                }))]),
+                // Call 5 (Turn 2, retry): must STRIP Turn 1's prior `reasoning_content`!
+                _ => {
+                    let msgs = body["messages"].as_array().expect("messages");
+                    assert!(
+                        msgs.iter().all(|m| m.get("reasoning_content").is_none()),
+                        "prior turn reasoning_content must be stripped on Turn 2: {msgs:?}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "kimi-k3-test",
+                            "choices": [{"delta": {"content": "TURN2_RECOVERED"}}]
+                        })),
+                        sse(json!({
+                            "choices": [{"delta": {}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 200, "completion_tokens": 10,
+                                      "prompt_tokens_details": {"cached_tokens": 160}}
+                        })),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "test-fw-key",
+        "kimi-k3-test",
+        layout.clone(),
+    );
+    cfg.max_tool_steps = 1;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
+
+    // Emit a Steer on the VERY FIRST poll (poll 0, step entry) — previously dropped!
+    let polls = AtomicUsize::new(0);
+    let entry_steer = || {
+        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some(TurnInterrupt::Steer("URGENT_ENTRY_STEER".into()))
+        } else {
+            None
+        }
+    };
+    let t1 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Do work",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&entry_steer as InterruptCallback<'_>),
+        })
+        .expect("graceful budget stop must succeed");
+    assert_eq!(t1.response, "WRAPPED_UP_PROGRESS");
+    // Native engine must now report real TurnResult.usage to the kernel!
+    let u1 = t1.usage.expect("native TurnResult.usage must be Some");
+    assert_eq!(u1["accounting"], "inclusive");
+    assert_eq!(u1["input_tokens"], 250);
+    assert_eq!(u1["cache_read_tokens"], 200);
+    let sid = t1.session_id.expect("sid");
+
+    // Verify per-step checkpoint persisted on disk immediately (without dropping engine!)
+    let saved_raw = fs::read_to_string(layout.sessions_dir().join(format!("{sid}.json")))
+        .expect("checkpointed session on disk");
+    let saved: Value = serde_json::from_str(&saved_raw).expect("parse saved");
+    assert!(saved_raw.contains("BUDGET_WORK"), "tool work must be saved");
+    assert_eq!(saved["usage"]["cache_hit_pct"], 80.0);
+
+    // Turn 2: verifies premature EOF retry + stripping prior-turn reasoning_content.
+    let t2 = engine
+        .run_turn(&TurnRequest {
+            system: None,
+            prompt: "Next turn",
+            session_id: Some(&sid),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("turn 2 recovers from premature EOF");
+    assert_eq!(t2.response, "TURN2_RECOVERED");
+
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 6);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old_turns() {
+    let dir = temp_dir("cancel-summarize");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        3,
+        Box::new(
+            move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                // Call 0: request a 20s sleep that cancel will abort immediately.
+                0 => MockReply::Sse(vec![
+                    sse(json!({
+                        "model": "m",
+                        "choices": [{"delta": {"role": "assistant", "tool_calls": [
+                            {"index": 0, "id": "c_sleep", "type": "function",
+                             "function": {"name": "bash", "arguments": r#"{"command":"sleep 20"}"#}}
+                        ]}}]
+                    })),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                    "data: [DONE]\n\n".into(),
+                ]),
+                // Call 1: tool-less summary compaction call triggered by CompactionMode::Summarize.
+                1 => {
+                    assert!(
+                        body.get("tools").is_none(),
+                        "summary call must be tool-less"
+                    );
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "m", "choices": [{"delta": {"content": "Rule: keep ORION-99."}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 2: main turn after summary compaction; must see the summarized checkpoint!
+                _ => {
+                    let joined = body["messages"].to_string();
+                    assert!(
+                        joined.contains("Rule: keep ORION-99."),
+                        "compacted summary missing: {joined}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "m", "choices": [{"delta": {"content": "COMPACTED_OK"}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let mut cfg = ApiConfig::new(ApiProtocol::OpenAi, base_url, "k", "m", layout.clone());
+    cfg.compaction = CompactionMode::Summarize;
+    cfg.max_history_chars = 4_000;
+    let engine = ApiEngine::new(cfg);
+
+    // 1) Cancel fires 120ms into the turn -> must abort `sleep 20` in < 1.5s!
+    let t0 = Instant::now();
+    let cancel_after = || {
+        if t0.elapsed() >= Duration::from_millis(120) {
+            Some(TurnInterrupt::Cancel)
+        } else {
+            None
+        }
+    };
+    let r1 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Sleep now",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&cancel_after as InterruptCallback<'_>),
+        })
+        .expect("cancelled turn");
+    assert_eq!(r1.response, "(turn cancelled)");
+    assert!(
+        t0.elapsed() < Duration::from_millis(1800),
+        "cancel took too long to kill running bash: {:?}",
+        t0.elapsed()
+    );
+
+    // 2) Seed an oversized session (>4000 chars) and run with CompactionMode::Summarize.
+    let big_sid = "api-summarize-1";
+    let mut big_msgs = Vec::new();
+    for i in 0..8 {
+        big_msgs.push(json!({"role": "user", "content": format!("Turn {i}: {}", "A".repeat(400))}));
+        big_msgs
+            .push(json!({"role": "assistant", "content": format!("Ack {i}: {}", "B".repeat(400))}));
+    }
+    fs::write(
+        layout.sessions_dir().join(format!("{big_sid}.json")),
+        serde_json::to_string(&json!({"system": "Sys", "messages": big_msgs})).expect("json"),
+    )
+    .expect("seed big session");
+
+    let r2 = engine
+        .run_turn(&TurnRequest {
+            system: None,
+            prompt: "Continue",
+            session_id: Some(big_sid),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("compacted turn");
+    assert_eq!(r2.response, "COMPACTED_OK");
+    assert!(
+        layout
+            .sessions_dir()
+            .join(format!("{big_sid}.archive.jsonl"))
+            .is_file(),
+        "archived older messages file must exist"
+    );
+
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 3);
     let _ = fs::remove_dir_all(&dir);
 }
