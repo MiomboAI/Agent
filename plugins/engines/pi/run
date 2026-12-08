@@ -64,19 +64,21 @@ for ev in run_cli_stream(argv):
             text = "".join(
                 b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
             )
-            if text:
-                response = text
+            if msg.get("stopReason") == "error":
+                last_error = str(msg.get("errorMessage") or "upstream pi model error")
+            else:
+                if text:
+                    response = text
+                last_error = None
             if isinstance(msg.get("model"), str):
                 served = msg["model"]
             if isinstance(msg.get("usage"), dict):
                 merge_usage(usage_acc, extract_usage(msg["usage"]))
-            if msg.get("stopReason") == "error" and msg.get("errorMessage"):
-                last_error = str(msg["errorMessage"])
 
+if last_error:
+    sys.stderr.write(f"pi error: {last_error[:400]}\n")
+    sys.exit(1)
 if not response:
-    if last_error:
-        sys.stderr.write(f"pi error: {last_error[:400]}\n")
-    else:
-        sys.stderr.write("no assistant reply in pi output\n")
+    sys.stderr.write("no assistant reply in pi output\n")
     sys.exit(1)
 emit_turn(response=response, session_id=sid, served_model=served or model, usage=usage_acc or None)

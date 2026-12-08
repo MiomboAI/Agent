@@ -95,7 +95,12 @@ def _setup_session_surgery(root: Path) -> dict[str, Any]:
     sessions.mkdir(parents=True, exist_ok=True)
     src_addr = "slack:dm:D_RESEARCH"
     sid = "api-src-research-1"
-    digest = hashlib.sha256(src_addr.encode("utf-8")).hexdigest()[:32]
+    # FNV-1a 64-bit hash matching ThreadStore::path_for in src/store/spools.rs
+    h = 0xCBF29CE484222325
+    for b in src_addr.encode("utf-8"):
+        h ^= b
+        h = (h * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+    digest = f"{h:016x}"
     (threads / f"{digest}.json").write_text(
         json.dumps(
             {
@@ -103,6 +108,7 @@ def _setup_session_surgery(root: Path) -> dict[str, Any]:
                 "session_id": sid,
                 "last_model": "test-model",
                 "updated_ms": int(time.time() * 1000) - 5000,
+                "engine": "openai",
             },
             indent=2,
         ),
@@ -151,8 +157,12 @@ def _run_session_surgery(root: Path, ctx: dict[str, Any], harness: Any) -> dict[
     src_sid = src_det.get("session_id")
     dst_sid = dst_det.get("session_id")
     dst_transcript = json.dumps(dst_det.get("transcript") or [])
+    src_session_path = root / "state" / "sessions" / f"{src_sid}.json"
+    src_session_data = json.loads(src_session_path.read_text(encoding="utf-8")) if src_session_path.is_file() else {}
     checks = {
         "compacted_new_sid": bool(src_sid) and src_sid != "api-src-research-1",
+        "compacted_preserves_system": src_session_data.get("system") == "You are a research agent.",
+        "compacted_records_lineage": src_session_data.get("compacted_from") == "api-src-research-1",
         "forked_new_sid": bool(dst_sid) and dst_sid != src_sid,
         "fork_preserves_canary": "ORBIT-77" in dst_transcript,
         "reported_canary": "ORBIT-77" in r["raw_text"].upper(),

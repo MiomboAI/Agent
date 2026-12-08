@@ -128,9 +128,9 @@ def main() -> None:
                                     if len(stream_ts) > 256:
                                         stream_ts.pop(next(iter(stream_ts)))
                         else:
-                            stream_ts.pop(stream_id, None)
                             if existing:
                                 api.update_rendered(target, existing, text, partial=False)
+                                stream_ts.pop(stream_id, None)
                             else:
                                 api.send_rendered(target, text)
                     else:
@@ -212,18 +212,43 @@ def main() -> None:
         lease_thread = threading.Thread(target=lease_loop, daemon=True)
         lease_thread.start()
 
+    dedup_path = root / "state" / "slack_dedup.json"
     dedup_order: collections.deque[tuple[str, str]] = collections.deque()
     dedup_set: set[tuple[str, str]] = set()
+    if dedup_path.is_file():
+        try:
+            loaded = json.loads(dedup_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                for item in loaded[-DEDUP_CAP:]:
+                    if isinstance(item, list) and len(item) == 2:
+                        k = (str(item[0]), str(item[1]))
+                        if k not in dedup_set:
+                            dedup_set.add(k)
+                            dedup_order.append(k)
+        except Exception:
+            pass
     backoff = 5.0
+
+    def _save_dedup() -> None:
+        try:
+            dedup_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dedup_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps([[a, b] for a, b in dedup_order]), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dedup_path)
+        except Exception:
+            pass
 
     def _dedup_push(key: tuple[str, str], norm: dict) -> None:
         if key in dedup_set:
             return
+        # Persist to inbox FIRST so a failed local write never suppresses retries.
+        push_inbox(root, norm)
         dedup_set.add(key)
         dedup_order.append(key)
         if len(dedup_order) > DEDUP_CAP:
             dedup_set.discard(dedup_order.popleft())
-        push_inbox(root, norm)
+        _save_dedup()
         last_activity[0] = time.monotonic()
 
     while not stop.is_set():
@@ -265,8 +290,11 @@ def main() -> None:
                         break
                     else:
                         env_id = data.get("envelope_id")
-                        if isinstance(env_id, str) and env_id:
-                            ws.send_text(json.dumps({"envelope_id": env_id}))
+
+                        def _ack_envelope() -> None:
+                            if isinstance(env_id, str) and env_id:
+                                ws.send_text(json.dumps({"envelope_id": env_id}))
+
                         envelope_payload = data.get("payload") or {}
                         if msg_type == "slash_commands" and isinstance(envelope_payload, dict):
                             routed_cmd = route_slack_slash_command(
@@ -278,6 +306,7 @@ def main() -> None:
                             )
                             if routed_cmd is not None:
                                 _dedup_push((f"cmd:{routed_cmd['addr']}", routed_cmd["id"]), routed_cmd)
+                            _ack_envelope()
                             continue
                         if msg_type == "interactive" and isinstance(envelope_payload, dict):
                             routed_act = route_slack_interaction(
@@ -293,6 +322,7 @@ def main() -> None:
                                 norm, meta = routed_act
                                 key = (f"act:{meta['channel']}", meta["action_ts"])
                                 _dedup_push(key, norm)
+                                _ack_envelope()
                                 if meta.get("is_choice") and meta.get("channel") and meta.get("message_ts"):
                                     try:
                                         api.update_choices_resolved(
@@ -304,6 +334,8 @@ def main() -> None:
                                         )
                                     except Exception as exc:
                                         print(f"slack: choice message update failed: {exc}", file=sys.stderr, flush=True)
+                            else:
+                                _ack_envelope()
                             continue
 
                         inner = envelope_payload.get("event") if isinstance(envelope_payload, dict) else None
@@ -329,6 +361,7 @@ def main() -> None:
                                         bot_token=api.bot_token,
                                     )
                                     _dedup_push(key, norm)
+                        _ack_envelope()
         except Exception as exc:
             if not stop.is_set():
                 print(f"slack socket ended: {exc}", file=sys.stderr, flush=True)

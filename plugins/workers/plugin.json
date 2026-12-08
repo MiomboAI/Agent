@@ -15,5 +15,5 @@
     "send",
     "kill"
   ],
-  "prompt_hint": "Detached workers (`agent ctl workers spawn <auto|engine|shell|pty> <prompt-or-cmd> [--name X] [--cwd DIR] [--model M] [--effort E] [--resume W] [--idle-alert S]`, `run|list|peek|read|send|kill`): run long, parallel, or interactive work detached (`auto` & matching engines inherit `SUBAGENT_*` model/effort defaults; wakes inbox on block/done; workers push signals via `agent ctl event`)."
+  "prompt_hint": "Workers (`agent ctl workers spawn|run|list|peek|read|send|kill`): detached long/parallel/PTY jobs; wakes inbox on block/done (`--help` for flags)."
 }

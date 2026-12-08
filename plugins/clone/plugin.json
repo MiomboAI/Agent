@@ -7,5 +7,5 @@
     "ctl": "ctl"
   },
   "commands": ["create", "inspect"],
-  "prompt_hint": "Self-cloning (`agent ctl clone create <dest|ssh://host/path> --name N [--binary BIN] [--identity TEXT] [--board URI] [--daemons LIST] [--copy-plugins] [--start]`, `inspect <dest>`): spawn/fork specialized agent instances locally or over SSH/Tailscale (never copies secrets across hosts)."
+  "prompt_hint": "Self-clone (`agent ctl clone create|inspect`): spawn/fork agents locally or over SSH (`--help` for flags; never copies secrets across hosts)."
 }

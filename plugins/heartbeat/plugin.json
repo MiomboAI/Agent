@@ -8,5 +8,5 @@
     "listen": "listen"
   },
   "config_files": ["HEARTBEAT.md"],
-  "prompt_hint": "Heartbeat (`agent ctl heartbeat status|check|pause|resume`): unified diff-gated worker watchdog + zero-LLM `when:`/`watch:` probes in `HEARTBEAT.md`."
+  "prompt_hint": "Heartbeat (`agent ctl heartbeat status|check|pause|resume`): watchdog & `HEARTBEAT.md` probes."
 }
