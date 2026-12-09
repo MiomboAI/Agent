@@ -16,7 +16,6 @@ use crate::ctl::{dispatch_ctl, CtlDispatch};
 use crate::engine::TurnRequest;
 use crate::store::{create_private_dirs, next_id, Layout};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -28,13 +27,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
-pub(super) const DEFAULT_MAX_BASH_TIMEOUT_SECS: u64 = 600;
-const INLINE_OUTPUT_CAP_BYTES: usize = 24 * 1024;
-const INLINE_HEAD_BYTES: usize = 12 * 1024;
-const INLINE_TAIL_BYTES: usize = 10 * 1024;
+const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
+const INLINE_OUTPUT_CAP_BYTES: usize = 12 * 1024;
+const INLINE_HEAD_BYTES: usize = 4 * 1024;
+const INLINE_TAIL_BYTES: usize = 6 * 1024;
 const SPOOL_MAX_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_READ_LIMIT_LINES: usize = 250;
+const DEFAULT_READ_LIMIT_LINES: usize = 150;
 const MAX_READ_LINE_BYTES: usize = 2_048;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
@@ -42,8 +40,6 @@ static WORKSPACE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Execution context shared across all tool invocations within one model turn.
 pub(super) struct ToolContext<'a> {
-    pub(super) default_bash_timeout: Duration,
-    pub(super) max_bash_timeout: Duration,
     pub(super) turn_deadline: Instant,
     pub(super) cancelled: &'a AtomicBool,
 }
@@ -53,13 +49,6 @@ impl ToolContext<'_> {
         self.turn_deadline
             .saturating_duration_since(Instant::now())
             .as_secs()
-            .max(1)
-    }
-
-    fn effective_max_bash_secs(&self) -> u64 {
-        self.max_bash_timeout
-            .as_secs()
-            .min(self.remaining_turn_secs())
             .max(1)
     }
 }
@@ -133,28 +122,30 @@ pub(super) fn effects_can_overlap(a: &ToolEffect, b: &ToolEffect) -> bool {
     }
 }
 
-/// Execute all tool calls from one model step, reusing any speculatively started handles
-/// (matched by stable `stream_index`) and partitioning conflicting calls into sequential waves.
-pub(super) fn finish_tool_batch<'scope>(
+/// Execute all tool calls from one completed model step, partitioning conflicting calls into
+/// sequential waves while running independent tools concurrently.
+pub(super) fn execute_tool_batch(
     calls: &[ToolCall],
-    mut in_flight: BTreeMap<usize, thread::ScopedJoinHandle<'scope, String>>,
     req: &TurnRequest<'_>,
     layout: &Layout,
     ctx: &ToolContext<'_>,
 ) -> Vec<String> {
+    if calls.len() == 1 {
+        return vec![execute_one_tool(&calls[0], req, layout, ctx)];
+    }
+
     let effects: Vec<ToolEffect> = calls
         .iter()
         .map(|c| classify_tool_effect(c, req.workdir, layout.root(), req.env))
         .collect();
 
-    // Partition calls into ordered waves where every pair inside a wave can overlap safely.
     let mut waves: Vec<Vec<usize>> = Vec::new();
     for idx in 0..calls.len() {
-        let can_join_last = waves.last().is_some_and(|wave| {
+        let can_join = waves.last().is_some_and(|wave| {
             wave.iter()
                 .all(|&prev| effects_can_overlap(&effects[prev], &effects[idx]))
         });
-        if can_join_last {
+        if can_join {
             if let Some(wave) = waves.last_mut() {
                 wave.push(idx);
             }
@@ -165,41 +156,28 @@ pub(super) fn finish_tool_batch<'scope>(
 
     let mut results = vec![String::new(); calls.len()];
     for wave in waves {
-        let mut pre_started: Vec<(usize, thread::ScopedJoinHandle<'scope, String>)> = Vec::new();
-        let mut to_spawn: Vec<usize> = Vec::new();
-        for idx in wave {
-            if let Some(h) = in_flight.remove(&calls[idx].stream_index) {
-                pre_started.push((idx, h));
-            } else {
-                to_spawn.push(idx);
-            }
+        if wave.len() == 1 {
+            let idx = wave[0];
+            results[idx] = execute_one_tool(&calls[idx], req, layout, ctx);
+            continue;
         }
-        thread::scope(|wave_scope| {
-            let spawned: Vec<(usize, thread::ScopedJoinHandle<'_, String>)> = to_spawn
+        thread::scope(|scope| {
+            let handles: Vec<(usize, thread::ScopedJoinHandle<'_, String>)> = wave
                 .into_iter()
                 .map(|idx| {
                     let call = &calls[idx];
                     (
                         idx,
-                        wave_scope.spawn(move || execute_one_tool(call, req, layout, ctx)),
+                        scope.spawn(move || execute_one_tool(call, req, layout, ctx)),
                     )
                 })
                 .collect();
-            for (idx, handle) in pre_started {
-                results[idx] = handle
-                    .join()
-                    .unwrap_or_else(|_| "error: tool execution thread panicked".to_string());
-            }
-            for (idx, handle) in spawned {
+            for (idx, handle) in handles {
                 results[idx] = handle
                     .join()
                     .unwrap_or_else(|_| "error: tool execution thread panicked".to_string());
             }
         });
-    }
-    // Drain any stray speculative handle cleanly (defensive).
-    for (_, handle) in in_flight {
-        let _ = handle.join();
     }
     results
 }
@@ -490,9 +468,9 @@ fn execute_bash(
     let Some(command) = input.get("command").and_then(Value::as_str) else {
         return "error: bash tool requires string `command`".to_string();
     };
-    let allowed_max = ctx.effective_max_bash_secs();
+    let allowed_max = ctx.remaining_turn_secs();
     let timeout_secs = match input.get("timeout_secs") {
-        None | Some(Value::Null) => ctx.default_bash_timeout.as_secs().min(allowed_max).max(1),
+        None | Some(Value::Null) => DEFAULT_BASH_TIMEOUT_SECS.min(allowed_max).max(1),
         Some(v) => {
             let Some(requested) = v.as_i64() else {
                 return "error: bash `timeout_secs` must be an integer; command was not run"

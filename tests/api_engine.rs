@@ -1,7 +1,7 @@
 //! Offline integration tests for the native Rust OpenAI & Anthropic SSE direct-API engine
 //! and in-process `agent ctl` fast-path.
 
-use agent::api_engine::{ApiConfig, ApiEngine, ApiProtocol, CompactionMode};
+use agent::api_engine::{ApiConfig, ApiEngine, ApiProtocol};
 use agent::ctl::{dispatch_ctl, CtlDispatch};
 use agent::engine::{Engine, InterruptCallback, StreamCallback, TurnInterrupt, TurnRequest};
 use agent::store::{create_private_dirs, now_ms, Address, Layout, ThreadRecord, ThreadStore};
@@ -29,8 +29,6 @@ fn temp_dir(tag: &str) -> PathBuf {
 enum MockReply {
     Json(Value),
     Sse(Vec<String>),
-    /// Incremental chunked SSE frames with explicit per-frame delays (proves mid-stream pipelining).
-    DelayedSse(Vec<(Duration, String)>),
     Status(u16, Value),
 }
 
@@ -127,32 +125,6 @@ fn spawn_mock_http(
                         if writer.write_all(head.as_bytes()).is_err()
                             || writer.write_all(&resp_bytes).is_err()
                             || writer.flush().is_err()
-                        {
-                            break;
-                        }
-                    }
-                    MockReply::DelayedSse(frames) => {
-                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
-                        if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
-                            break;
-                        }
-                        let mut ok = true;
-                        for (delay, frame) in frames {
-                            if !delay.is_zero() {
-                                thread::sleep(delay);
-                            }
-                            let bytes = frame.as_bytes();
-                            let chunk_hdr = format!("{:x}\r\n", bytes.len());
-                            if writer.write_all(chunk_hdr.as_bytes()).is_err()
-                                || writer.write_all(bytes).is_err()
-                                || writer.write_all(b"\r\n").is_err()
-                                || writer.flush().is_err()
-                            {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if !ok || writer.write_all(b"0\r\n\r\n").is_err() || writer.flush().is_err()
                         {
                             break;
                         }
@@ -442,8 +414,8 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
 }
 
 #[test]
-fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
-    let dir = temp_dir("pipelined-sse");
+fn sse_tools_malformed_json_retry_and_stream_error_handling() {
+    let dir = temp_dir("sse-tools");
     let layout = Layout::new(dir.clone());
     layout.ensure_dirs().expect("dirs");
     let marker_path = dir.join("tool0_ran.txt");
@@ -463,61 +435,35 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
                     MockReply::Status(429, json!({"error": "rate_limited"}))
                 }
                 2 => {
-                    // Stream tool 0 (`touch marker` + sleep 120ms), then pause 140ms BEFORE
-                    // sending tool 1 (malformed JSON) so tool 0 overlaps completely with SSE!
-                    let cmd0 = format!("touch '{marker_str}'; sleep 0.12; echo PIPE_ZERO");
+                    // Stream valid tool 0 + malformed-JSON tool 1 in one Anthropic response.
+                    let cmd0 = format!("touch '{marker_str}'; echo PIPE_ZERO");
                     let args0 = serde_json::to_string(&json!({"command": cmd0})).expect("json");
-                    MockReply::DelayedSse(vec![
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: message_start\ndata: {}\n\n",
-                                json!({"type": "message_start", "message": {"model": "claude-pipe"}})
-                            ),
+                    MockReply::Sse(vec![
+                        format!(
+                            "event: message_start\ndata: {}\n\n",
+                            json!({"type": "message_start", "message": {"model": "claude-pipe"}})
                         ),
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: content_block_start\ndata: {}\n\n",
-                                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t0", "name": "bash", "input": {}}})
-                            ),
+                        format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t0", "name": "bash", "input": {}}})
                         ),
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: content_block_delta\ndata: {}\n\n",
-                                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": args0}})
-                            ),
+                        format!(
+                            "event: content_block_delta\ndata: {}\n\n",
+                            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": args0}})
                         ),
-                        (
-                            Duration::ZERO,
-                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
-                                .into(),
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                            .into(),
+                        format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}})
                         ),
-                        // While server pauses 150ms generating tool 1, tool 0 should already run!
-                        (
-                            Duration::from_millis(150),
-                            format!(
-                                "event: content_block_start\ndata: {}\n\n",
-                                json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}})
-                            ),
+                        format!(
+                            "event: content_block_delta\ndata: {}\n\n",
+                            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"unterminated"}})
                         ),
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: content_block_delta\ndata: {}\n\n",
-                                json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"unterminated"}})
-                            ),
-                        ),
-                        (
-                            Duration::ZERO,
-                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
-                                .into(),
-                        ),
-                        (
-                            Duration::ZERO,
-                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
-                        ),
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+                            .into(),
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
                     ])
                 }
                 3 => {
@@ -575,26 +521,19 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
     cfg.http_timeout = Duration::from_secs(10);
     let engine = ApiEngine::new(cfg);
 
-    let t0 = Instant::now();
     let res = engine
         .run_turn(&TurnRequest {
             system: Some("sys"),
-            prompt: "Run pipelined tools.",
+            prompt: "Run tools.",
             session_id: None,
             workdir: &dir,
             env: &[],
             on_delta: None,
             poll_interrupt: None,
         })
-        .expect("turn with 429 retry + pipelining + malformed json recovery");
-    let elapsed = t0.elapsed();
+        .expect("turn with 429 retry + malformed json recovery");
     assert_eq!(res.response, "RECOVERED_OK");
     assert!(marker_path.exists());
-    // 350ms 429 backoff + ~150ms overlapped stream/tool (if NOT pipelined, 150ms+120ms=270ms+350ms=620ms)
-    assert!(
-        elapsed < Duration::from_millis(620),
-        "pipelined tool should overlap with SSE delay, elapsed={elapsed:?}"
-    );
 
     let err = engine
         .run_turn(&TurnRequest {
@@ -881,10 +820,17 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
     let (base_url, recorded, server) = spawn_mock_http(
         6,
         Box::new(
-            move |_path, _headers, body| match call_n_bg.fetch_add(1, Ordering::SeqCst) {
+            move |_path, headers, body| match call_n_bg.fetch_add(1, Ordering::SeqCst) {
                 // Call 0: reject stream_options with 400 -> engine must disable stream_options and retry!
                 0 => {
                     assert_eq!(body["stream_options"]["include_usage"], true);
+                    let affinity = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-session-affinity"))
+                        .map(|(_, v)| v.as_str())
+                        .expect("x-session-affinity header");
+                    assert!(affinity.starts_with("api-"), "got {affinity}");
+                    assert!(body.get("user").is_none());
                     MockReply::Status(
                         400,
                         json!({"error": {"message": "unsupported field: stream_options"}}),
@@ -1059,8 +1005,8 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
 }
 
 #[test]
-fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old_turns() {
-    let dir = temp_dir("cancel-summarize");
+fn cancel_interrupts_running_bash_promptly_and_low_water_trim_archives_old_turns() {
+    let dir = temp_dir("cancel-trim");
     let layout = Layout::new(dir.clone());
     layout.ensure_dirs().expect("dirs");
 
@@ -1068,7 +1014,7 @@ fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old
     let step_bg = Arc::clone(&step);
     let sse = |v: Value| format!("data: {v}\n\n");
     let (base_url, recorded, server) = spawn_mock_http(
-        3,
+        2,
         Box::new(
             move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
                 // Call 0: request a 20s sleep that cancel will abort immediately.
@@ -1083,30 +1029,16 @@ fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old
                     sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
                     "data: [DONE]\n\n".into(),
                 ]),
-                // Call 1: tool-less summary compaction call triggered by CompactionMode::Summarize.
-                1 => {
-                    assert!(
-                        body.get("tools").is_none(),
-                        "summary call must be tool-less"
-                    );
-                    MockReply::Sse(vec![
-                        sse(
-                            json!({"model": "m", "choices": [{"delta": {"content": "Rule: keep ORION-99."}}]}),
-                        ),
-                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
-                        "data: [DONE]\n\n".into(),
-                    ])
-                }
-                // Call 2: main turn after summary compaction; must see the summarized checkpoint!
+                // Call 1: oversized session trimmed to 70% low-water mark with archive notice!
                 _ => {
                     let joined = body["messages"].to_string();
                     assert!(
-                        joined.contains("Rule: keep ORION-99."),
-                        "compacted summary missing: {joined}"
+                        joined.contains(".archive.jsonl"),
+                        "low-water trim archive note missing: {joined}"
                     );
                     MockReply::Sse(vec![
                         sse(
-                            json!({"model": "m", "choices": [{"delta": {"content": "COMPACTED_OK"}}]}),
+                            json!({"model": "m", "choices": [{"delta": {"content": "TRIMMED_OK"}}]}),
                         ),
                         sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
                         "data: [DONE]\n\n".into(),
@@ -1117,11 +1049,10 @@ fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old
     );
 
     let mut cfg = ApiConfig::new(ApiProtocol::OpenAi, base_url, "k", "m", layout.clone());
-    cfg.compaction = CompactionMode::Summarize;
     cfg.max_history_chars = 4_000;
     let engine = ApiEngine::new(cfg);
 
-    // 1) Cancel fires 120ms into the turn -> must abort `sleep 20` in < 1.5s!
+    // 1) Cancel fires 120ms into the turn -> must abort `sleep 20` in < 1.8s!
     let t0 = Instant::now();
     let cancel_after = || {
         if t0.elapsed() >= Duration::from_millis(120) {
@@ -1148,8 +1079,8 @@ fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old
         t0.elapsed()
     );
 
-    // 2) Seed an oversized session (>4000 chars) and run with CompactionMode::Summarize.
-    let big_sid = "api-summarize-1";
+    // 2) Seed an oversized session (>4000 chars) and verify deterministic 70% low-water trim + archive.
+    let big_sid = "api-trim-1";
     let mut big_msgs = Vec::new();
     for i in 0..8 {
         big_msgs.push(json!({"role": "user", "content": format!("Turn {i}: {}", "A".repeat(400))}));
@@ -1172,8 +1103,8 @@ fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old
             on_delta: None,
             poll_interrupt: None,
         })
-        .expect("compacted turn");
-    assert_eq!(r2.response, "COMPACTED_OK");
+        .expect("trimmed turn");
+    assert_eq!(r2.response, "TRIMMED_OK");
     assert!(
         layout
             .sessions_dir()
@@ -1183,6 +1114,6 @@ fn cancel_interrupts_running_bash_promptly_and_summarize_compaction_archives_old
     );
 
     server.join().expect("server");
-    assert_eq!(recorded.lock().expect("rec").len(), 3);
+    assert_eq!(recorded.lock().expect("rec").len(), 2);
     let _ = fs::remove_dir_all(&dir);
 }

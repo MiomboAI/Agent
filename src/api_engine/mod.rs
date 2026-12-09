@@ -1,14 +1,14 @@
 //! Native Rust direct-API engine for OpenAI-compatible and Anthropic-compatible endpoints.
 //!
-//! Modular architecture:
-//! - `wire`: OpenAI Chat Completions & Anthropic Messages codecs, SSE/JSON validation, single-source
-//!   tool schemas, turn-scoped `reasoning_content` handling, and exact inclusive/exclusive usage math
+//! Minimalist modular layout:
+//! - `wire`: Pure OpenAI Chat Completions & Anthropic Messages codecs (SSE & JSON), single-source
+//!   tool schemas, and exact inclusive/exclusive token-usage accounting
 //! - `session`: Single-owner `SessionStore`, bounded LRU cache, per-step atomic checkpoints, crash
 //!   repair for unpaired tool calls, and 70% low-water-mark trimming with `.archive.jsonl` archival
-//! - `tools`: Effect-classified parallel tool execution (`read`, `edit`, `write`, `bash`), true-tail
+//! - `tools`: Effect-classified parallel tool waves (`read`, `edit`, `write`, `bash`), true-tail
 //!   file output spooling (up to 32 MiB), cancel-aware process-group execution, and in-process `ctl`
-//! - `turn`: Unified single step loop, `TurnGovernor` (deadlines, steps, lossless steering, cancel),
-//!   graceful wrap-up on budget exhaustion, opt-in summarising compaction, and compact step meter
+//! - `turn`: Unified straight-line step loop (`call model -> run waves -> checkpoint`),
+//!   `TurnGovernor` (deadlines, steps, lossless steering, cancel), and graceful wrap-up on limits
 
 mod session;
 mod tools;
@@ -24,7 +24,6 @@ use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
-use tools::{DEFAULT_BASH_TIMEOUT_SECS, DEFAULT_MAX_BASH_TIMEOUT_SECS};
 use turn::{run_unified_turn, TurnRuntime};
 use wire::encode_user_message;
 
@@ -50,42 +49,6 @@ pub enum ApiProtocol {
     Anthropic,
 }
 
-/// Strategy used when session history exceeds `max_history_chars`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum CompactionMode {
-    /// Trim oldest complete turns down to a 70% low-water mark, archive them, and notify the model.
-    #[default]
-    Trim,
-    /// Summarize older turns via a tool-less model call preserving constraints/rules, falling back
-    /// to low-water-mark trimming if summarization fails or does not shrink context.
-    Summarize,
-}
-
-/// Frequency at which compact harness meter notes are injected into model context.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum MeterMode {
-    /// Do not inject meter notes into native tool-loop context.
-    Off,
-    /// Inject a concise `[harness]` meter only when step, wall-clock, or context budget pressure is high.
-    #[default]
-    Pressure,
-    /// Inject a concise `[harness]` meter after every tool step.
-    Step,
-}
-
-/// Controls whether captured OpenAI `reasoning_content` is echoed back on subsequent API calls.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ReasoningMode {
-    /// Do not echo `reasoning_content` (preserves cross-turn KV cache and avoids CoT token bloat;
-    /// automatically upgrades to [`ReasoningMode::Turn`] on HTTP 400 if a strict endpoint requires it).
-    #[default]
-    Off,
-    /// Echo `reasoning_content` within the active user turn and strip it on completed prior turns.
-    Turn,
-    /// Echo `reasoning_content` on all assistant messages that contain it.
-    Always,
-}
-
 /// Static configuration for [`ApiEngine`].
 #[derive(Clone)]
 pub struct ApiConfig {
@@ -103,24 +66,12 @@ pub struct ApiConfig {
     pub max_tokens: u32,
     /// Maximum tool-call loop iterations per user turn before graceful wrap-up.
     pub max_tool_steps: usize,
-    /// Maximum stored history character budget per session before low-water-mark compaction.
+    /// Maximum stored history character budget per session before 70% low-water-mark trimming.
     pub max_history_chars: usize,
-    /// Optional explicit message-count cap (`AGENT_MAX_HISTORY_MSGS`), disabled by default.
-    pub max_history_msgs: Option<usize>,
     /// Per-request HTTP read timeout.
     pub http_timeout: Duration,
-    /// Wall-clock deadline for one complete user turn before graceful wrap-up.
+    /// Wall-clock deadline for one complete user turn (also bounds `bash` `timeout_secs`).
     pub turn_timeout: Duration,
-    /// Default timeout for `bash` commands when the model omits `timeout_secs`.
-    pub default_bash_timeout: Duration,
-    /// Maximum allowed `bash` `timeout_secs` (further bounded by remaining turn deadline).
-    pub max_bash_timeout: Duration,
-    /// Context compaction policy when history exceeds `max_history_chars`.
-    pub compaction: CompactionMode,
-    /// Whether to append compact `[harness]` meter lines during tool loops.
-    pub meter_mode: MeterMode,
-    /// Whether to echo captured OpenAI `reasoning_content` back to the provider.
-    pub reasoning_mode: ReasoningMode,
     /// Instance layout (used for `state/sessions/` and the in-process `agent ctl` fast-path).
     pub layout: Layout,
 }
@@ -136,13 +87,7 @@ impl fmt::Debug for ApiConfig {
             .field("max_tokens", &self.max_tokens)
             .field("max_tool_steps", &self.max_tool_steps)
             .field("max_history_chars", &self.max_history_chars)
-            .field("max_history_msgs", &self.max_history_msgs)
             .field("turn_timeout", &self.turn_timeout)
-            .field("default_bash_timeout", &self.default_bash_timeout)
-            .field("max_bash_timeout", &self.max_bash_timeout)
-            .field("compaction", &self.compaction)
-            .field("meter_mode", &self.meter_mode)
-            .field("reasoning_mode", &self.reasoning_mode)
             .field("root", &self.layout.root())
             .finish()
     }
@@ -167,14 +112,8 @@ impl ApiConfig {
             max_tokens: DEFAULT_MAX_TOKENS,
             max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
             max_history_chars: DEFAULT_MAX_HISTORY_CHARS,
-            max_history_msgs: None,
             http_timeout: Duration::from_millis(DEFAULT_HTTP_TIMEOUT_MS),
             turn_timeout: Duration::from_secs(DEFAULT_TURN_TIMEOUT_SECS),
-            default_bash_timeout: Duration::from_secs(DEFAULT_BASH_TIMEOUT_SECS),
-            max_bash_timeout: Duration::from_secs(DEFAULT_MAX_BASH_TIMEOUT_SECS),
-            compaction: CompactionMode::Trim,
-            meter_mode: MeterMode::Pressure,
-            reasoning_mode: ReasoningMode::Off,
             layout,
         }
     }
@@ -222,9 +161,6 @@ impl ApiConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= MIN_MAX_HISTORY_CHARS)
             .unwrap_or(DEFAULT_MAX_HISTORY_CHARS);
-        let max_history_msgs = env_first(&["AGENT_MAX_HISTORY_MSGS"])
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v >= 4);
         let http_timeout_ms = env_first(&["AGENT_HTTP_TIMEOUT_MS"])
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
@@ -239,40 +175,6 @@ impl ApiConfig {
                     .map(|ms| ms / 1_000)
             })
             .unwrap_or(DEFAULT_TURN_TIMEOUT_SECS);
-        let default_bash_timeout_secs = env_first(&["AGENT_BASH_TIMEOUT_SECS"])
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS);
-        let max_bash_timeout_secs = env_first(&["AGENT_BASH_MAX_TIMEOUT_SECS"])
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_BASH_TIMEOUT_SECS);
-        let compaction = match env_first(&["AGENT_COMPACTION"])
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("summarize" | "summarise" | "summary") => CompactionMode::Summarize,
-            _ => CompactionMode::Trim,
-        };
-        let meter_mode = match env_first(&["AGENT_METER"])
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("off" | "none" | "false" | "0") => MeterMode::Off,
-            Some("step" | "all" | "always" | "true" | "1") => MeterMode::Step,
-            _ => MeterMode::Pressure,
-        };
-        let reasoning_mode = match env_first(&["AGENT_SEND_REASONING"])
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("turn" | "active") => ReasoningMode::Turn,
-            Some("always" | "true" | "1") => ReasoningMode::Always,
-            _ => ReasoningMode::Off,
-        };
 
         Ok(Self {
             protocol,
@@ -283,14 +185,8 @@ impl ApiConfig {
             max_tokens,
             max_tool_steps,
             max_history_chars,
-            max_history_msgs,
             http_timeout: Duration::from_millis(http_timeout_ms),
             turn_timeout: Duration::from_secs(turn_timeout_secs),
-            default_bash_timeout: Duration::from_secs(default_bash_timeout_secs),
-            max_bash_timeout: Duration::from_secs(max_bash_timeout_secs),
-            compaction,
-            meter_mode,
-            reasoning_mode,
             layout: layout.clone(),
         })
     }
@@ -452,24 +348,7 @@ impl Engine for ApiEngine {
             "max_tokens": self.cfg.max_tokens,
             "max_tool_steps": self.cfg.max_tool_steps,
             "turn_timeout_secs": self.cfg.turn_timeout.as_secs(),
-            "bash_timeout_secs": self.cfg.default_bash_timeout.as_secs(),
-            "bash_max_timeout_secs": self.cfg.max_bash_timeout.as_secs(),
             "max_history_chars": self.cfg.max_history_chars,
-            "max_history_msgs": self.cfg.max_history_msgs,
-            "compaction": match self.cfg.compaction {
-                CompactionMode::Trim => "trim",
-                CompactionMode::Summarize => "summarize",
-            },
-            "meter": match self.cfg.meter_mode {
-                MeterMode::Off => "off",
-                MeterMode::Pressure => "pressure",
-                MeterMode::Step => "step",
-            },
-            "send_reasoning": match self.cfg.reasoning_mode {
-                ReasoningMode::Off => "off",
-                ReasoningMode::Turn => "turn",
-                ReasoningMode::Always => "always",
-            },
             "tools": ["read", "edit", "write", "bash"],
         })
     }
@@ -647,7 +526,7 @@ mod tests {
                 allow_tools: true,
                 include_stream_usage: true,
                 active_turn_start: 2,
-                reasoning_mode: ReasoningMode::Off,
+                send_active_reasoning: false,
             },
         );
         let wire_off = body_off["messages"].as_array().expect("messages");
@@ -663,7 +542,7 @@ mod tests {
                 allow_tools: true,
                 include_stream_usage: true,
                 active_turn_start: 2,
-                reasoning_mode: ReasoningMode::Turn,
+                send_active_reasoning: true,
             },
         );
         let wire_turn = body_turn["messages"].as_array().expect("messages");
@@ -673,21 +552,6 @@ mod tests {
         assert_eq!(wire_turn[4]["reasoning_content"], "active thought");
         assert_eq!(wire_turn[4]["content"], "");
         assert_eq!(body_turn["stream_options"]["include_usage"], true);
-
-        let body_all = build_request_body(
-            &cfg,
-            Some("Sys"),
-            &msgs,
-            RequestOptions {
-                allow_tools: true,
-                include_stream_usage: true,
-                active_turn_start: 2,
-                reasoning_mode: ReasoningMode::Always,
-            },
-        );
-        let wire_all = body_all["messages"].as_array().expect("messages");
-        assert_eq!(wire_all[2]["reasoning_content"], "old thought");
-        assert_eq!(wire_all[4]["reasoning_content"], "active thought");
     }
 
     #[test]
@@ -730,12 +594,7 @@ mod tests {
         );
         assert!(msgs[4]["content"][0].get("cache_control").is_none());
 
-        let (dropped, _) = trim_history_low_water(
-            &mut msgs,
-            DEFAULT_MAX_HISTORY_CHARS,
-            Some(4),
-            ApiProtocol::Anthropic,
-        );
+        let (dropped, _) = trim_history_low_water(&mut msgs, 200, ApiProtocol::Anthropic);
         assert_eq!(dropped.len(), 4);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"][0]["text"], "turn 2");
@@ -748,13 +607,13 @@ mod tests {
             json!({ "role": "user", "content": "u2" }),
             json!({ "role": "assistant", "content": "a2" }),
         ];
-        let (dropped_oa, _) = trim_history_low_water(&mut oa, 1_000, None, ApiProtocol::OpenAi);
+        let (dropped_oa, _) = trim_history_low_water(&mut oa, 1_000, ApiProtocol::OpenAi);
         assert_eq!(dropped_oa.len(), 4);
         assert_eq!(oa.len(), 2);
         assert_eq!(oa[0]["content"], "u2");
 
         // Latest turn is never dropped even if it alone exceeds the budget.
-        let (dropped_latest, _) = trim_history_low_water(&mut oa, 10, None, ApiProtocol::OpenAi);
+        let (dropped_latest, _) = trim_history_low_water(&mut oa, 10, ApiProtocol::OpenAi);
         assert!(dropped_latest.is_empty());
         assert_eq!(oa.len(), 2);
     }
@@ -782,13 +641,10 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let ctx = ToolContext {
-            default_bash_timeout: Duration::from_secs(60),
-            max_bash_timeout: Duration::from_secs(120),
             turn_deadline: Instant::now() + Duration::from_secs(120),
             cancelled: &cancel,
         };
         let call = |name: &str, input: Value| ToolCall {
-            stream_index: 0,
             id: "t".into(),
             name: name.into(),
             raw_arguments: input.to_string(),

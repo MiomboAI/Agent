@@ -341,11 +341,6 @@ pub(super) fn message_char_len(val: &Value) -> usize {
     }
 }
 
-/// Total estimated character weight of `messages`.
-pub(super) fn history_char_len(messages: &[Value]) -> usize {
-    messages.iter().map(message_char_len).sum()
-}
-
 /// True when `msg` starts a clean user turn (never an Anthropic `tool_result` wrapper).
 pub(super) fn is_clean_turn_start(msg: &Value, protocol: ApiProtocol) -> bool {
     if msg.get("role").and_then(Value::as_str) != Some("user") {
@@ -364,41 +359,24 @@ pub(super) fn is_clean_turn_start(msg: &Value, protocol: ApiProtocol) -> bool {
     }
 }
 
-/// Trim oldest complete turns when history exceeds `max_chars` (or `max_msgs`), cutting down to
+/// Trim oldest complete turns when history exceeds `max_chars`, cutting down to
 /// the 70% low-water mark in one shot so subsequent turns keep KV prompt caching warm.
 /// Never splits an active tool pair or drops the latest turn. Returns the drained messages.
 pub(super) fn trim_history_low_water(
     messages: &mut Vec<Value>,
     max_chars: usize,
-    max_msgs: Option<usize>,
     protocol: ApiProtocol,
 ) -> (Vec<Value>, usize) {
     let sizes: Vec<usize> = messages.iter().map(message_char_len).collect();
     let total_chars: usize = sizes.iter().sum();
-    let over_chars = total_chars > max_chars;
-    let over_msgs = max_msgs.is_some_and(|cap| messages.len() > cap);
-    if !over_chars && !over_msgs {
+    if total_chars <= max_chars {
         return (Vec::new(), 0);
     }
 
-    let target_chars = if over_chars {
-        (max_chars.saturating_mul(TRIM_LOW_WATER_NUM) / TRIM_LOW_WATER_DEN).max(1)
-    } else {
-        max_chars
-    };
-    let target_msgs = max_msgs.map(|cap| {
-        if over_msgs {
-            (cap.saturating_mul(TRIM_LOW_WATER_NUM) / TRIM_LOW_WATER_DEN).max(2)
-        } else {
-            cap
-        }
-    });
-
+    let target_chars = (max_chars.saturating_mul(TRIM_LOW_WATER_NUM) / TRIM_LOW_WATER_DEN).max(1);
     let mut remaining_chars = total_chars;
     let mut start: usize = 0;
-    while remaining_chars > target_chars
-        || target_msgs.is_some_and(|cap| messages.len().saturating_sub(start) > cap)
-    {
+    while remaining_chars > target_chars {
         let Some(next_start) = ((start + 1)..messages.len())
             .find(|&idx| is_clean_turn_start(&messages[idx], protocol))
         else {
@@ -415,30 +393,6 @@ pub(super) fn trim_history_low_water(
     let dropped_chars: usize = sizes[..start].iter().sum();
     let dropped: Vec<Value> = messages.drain(0..start).collect();
     (dropped, dropped_chars)
-}
-
-/// Partition `messages` into `(prefix_to_summarize, recent_to_keep)` on a clean user-turn boundary
-/// so summarising compaction never splits an active tool-call turn.
-pub(super) fn split_for_summary(
-    messages: &[Value],
-    keep_recent_chars: usize,
-    protocol: ApiProtocol,
-) -> Option<(Vec<Value>, Vec<Value>)> {
-    let sizes: Vec<usize> = messages.iter().map(message_char_len).collect();
-    let mut suffix_chars = 0usize;
-    let mut split_at = None;
-    for idx in (1..messages.len()).rev() {
-        suffix_chars = suffix_chars.saturating_add(sizes[idx]);
-        if is_clean_turn_start(&messages[idx], protocol) && suffix_chars >= keep_recent_chars {
-            split_at = Some(idx);
-            break;
-        }
-    }
-    let idx = split_at?;
-    if idx < 2 {
-        return None;
-    }
-    Some((messages[..idx].to_vec(), messages[idx..].to_vec()))
 }
 
 /// Splice synthetic `NO_RESULT` tool outputs after any assistant tool calls left unanswered by a

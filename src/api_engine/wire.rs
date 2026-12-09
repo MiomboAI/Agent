@@ -6,15 +6,15 @@
 //! - Tracks explicit `finish_reason` / `stop_reason` (`MaxTokens`, `Refusal`, `ToolUse`, `EndTurn`)
 //! - Preserves exact provider token-accounting semantics ([`TokenAccounting::Inclusive`] vs
 //!   [`TokenAccounting::Exclusive`]) so prompt-cache hit rates are never double-counted
-//! - Emits single-source tool schemas and speculative mid-stream tool-ready notifications
+//! - Emits single-source tool schemas and pure, side-effect-free response parsing
 
 use crate::api_engine::tools::truncate_chars;
-use crate::api_engine::{ApiConfig, ApiProtocol, ReasoningMode};
+use crate::api_engine::{ApiConfig, ApiProtocol};
 use crate::engine::StreamCallback;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::sync::OnceLock;
 
@@ -57,8 +57,6 @@ pub(super) enum StopReason {
 /// Parsed tool invocation emitted by either OpenAI or Anthropic.
 #[derive(Debug, Clone)]
 pub(super) struct ToolCall {
-    /// Provider stream slot index (used to correlate speculative mid-stream executions safely).
-    pub(super) stream_index: usize,
     pub(super) id: String,
     pub(super) name: String,
     pub(super) raw_arguments: String,
@@ -163,9 +161,6 @@ pub(super) struct StepOutput {
     pub(super) stop_reason: StopReason,
 }
 
-/// Callback invoked as soon as a streamed tool call has complete, valid JSON arguments.
-pub(super) type ToolReadyCallback<'a> = &'a mut dyn FnMut(ToolCall);
-
 struct ToolSpec {
     name: &'static str,
     description: &'static str,
@@ -175,14 +170,14 @@ struct ToolSpec {
 const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "read",
-        description: "Read a UTF-8 file with line numbers (fast, in-process).",
+        description: "Read a UTF-8 file with line numbers.",
         parameters: || {
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path (relative to AGENT_ROOT or absolute)" },
+                    "path": { "type": "string", "description": "File path (relative to workspace or absolute)" },
                     "offset": { "type": "integer", "description": "1-based start line (default 1)" },
-                    "limit": { "type": "integer", "description": "Max lines to read (default 250)" }
+                    "limit": { "type": "integer", "description": "Max lines to read (default 150)" }
                 },
                 "required": ["path"]
             })
@@ -190,13 +185,13 @@ const TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "edit",
-        description: "Replace one unique exact substring in an existing file atomically.",
+        description: "Replace one unique exact substring in a file atomically.",
         parameters: || {
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File path" },
-                    "old_text": { "type": "string", "description": "Exact existing text to replace (must be unique)" },
+                    "old_text": { "type": "string", "description": "Unique exact substring to replace" },
                     "new_text": { "type": "string", "description": "Replacement text" }
                 },
                 "required": ["path", "old_text", "new_text"]
@@ -219,13 +214,13 @@ const TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "bash",
-        description: "Execute a POSIX sh -c command in AGENT_ROOT (also runs `agent ctl ...`). Returns stdout, stderr, and exit_code.",
+        description: "Run a POSIX sh -c command in the workspace (also runs `agent ctl`). Chain inspect/edit/test loops or bulk scripts in one call.",
         parameters: || {
             json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute" },
-                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 120; must be within remaining turn budget)" }
+                    "command": { "type": "string", "description": "Shell command" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, within turn budget)" }
                 },
                 "required": ["command"]
             })
@@ -285,10 +280,10 @@ pub(super) fn anthropic_tools_schema() -> &'static Value {
 pub(super) struct RequestOptions {
     pub(super) allow_tools: bool,
     pub(super) include_stream_usage: bool,
-    /// Index in `messages` where the current user turn starts (used by [`ReasoningMode::Turn`]).
+    /// Index in `messages` where the current user turn starts.
     pub(super) active_turn_start: usize,
-    /// Whether to echo `reasoning_content` on OpenAI Chat requests.
-    pub(super) reasoning_mode: ReasoningMode,
+    /// Echo `reasoning_content` for assistant messages in the active turn (auto-enabled on HTTP 400).
+    pub(super) send_active_reasoning: bool,
 }
 
 /// Build the wire JSON body for either OpenAI Chat Completions or Anthropic Messages.
@@ -305,11 +300,7 @@ pub(super) fn build_request_body(
                 api_messages.push(json!({ "role": "system", "content": sys }));
             }
             for (idx, msg) in messages.iter().enumerate() {
-                let keep_reasoning = match opts.reasoning_mode {
-                    ReasoningMode::Off => false,
-                    ReasoningMode::Turn => idx >= opts.active_turn_start,
-                    ReasoningMode::Always => true,
-                };
+                let keep_reasoning = opts.send_active_reasoning && idx >= opts.active_turn_start;
                 api_messages.push(prepare_openai_wire_message(msg, keep_reasoning));
             }
             let mut body = json!({
@@ -495,11 +486,10 @@ pub(super) fn read_step_response(
     protocol: ApiProtocol,
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
-    on_tool_ready: Option<ToolReadyCallback<'_>>,
 ) -> Result<StepOutput> {
     match protocol {
-        ApiProtocol::OpenAi => read_openai_response(resp, on_delta, on_tool_ready),
-        ApiProtocol::Anthropic => read_anthropic_response(resp, on_delta, on_tool_ready),
+        ApiProtocol::OpenAi => read_openai_response(resp, on_delta),
+        ApiProtocol::Anthropic => read_anthropic_response(resp, on_delta),
     }
 }
 
@@ -579,7 +569,6 @@ fn classify_openai_stop(
 fn read_openai_response(
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
-    mut on_tool_ready: Option<ToolReadyCallback<'_>>,
 ) -> Result<StepOutput> {
     if !is_sse_response(&resp) {
         let text = resp
@@ -602,7 +591,6 @@ fn read_openai_response(
     let mut refused = false;
     // Map tool call stream index -> (id, name, arguments_buf)
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut dispatched: HashSet<usize> = HashSet::new();
     let mut line = String::new();
 
     loop {
@@ -675,36 +663,6 @@ fn read_openai_response(
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
                     let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    if let Some(ref mut ready_cb) = on_tool_ready {
-                        let ready_prev: Vec<usize> = tc_acc
-                            .keys()
-                            .copied()
-                            .filter(|&prev| prev < idx && !dispatched.contains(&prev))
-                            .collect();
-                        for prev in ready_prev {
-                            if let Some((pid, pname, pargs)) = tc_acc.get(&prev) {
-                                if !pname.is_empty() && !pargs.trim().is_empty() {
-                                    let (input, parse_error) = parse_tool_json_args(pargs);
-                                    if parse_error.is_none() {
-                                        dispatched.insert(prev);
-                                        ready_cb(ToolCall {
-                                            stream_index: prev,
-                                            id: if pid.is_empty() {
-                                                format!("call_{prev}")
-                                            } else {
-                                                pid.clone()
-                                            },
-                                            name: pname.clone(),
-                                            raw_arguments: pargs.clone(),
-                                            input,
-                                            parse_error: None,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     let entry = tc_acc
                         .entry(idx)
                         .or_insert_with(|| (String::new(), String::new(), String::new()));
@@ -743,7 +701,6 @@ fn read_openai_response(
         .map(|(idx, (id, name, raw_args))| {
             let (input, parse_error) = parse_tool_json_args(&raw_args);
             ToolCall {
-                stream_index: idx,
                 id: if id.is_empty() {
                     format!("call_{idx}")
                 } else {
@@ -864,7 +821,6 @@ fn classify_anthropic_stop(
 fn read_anthropic_response(
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
-    mut on_tool_ready: Option<ToolReadyCallback<'_>>,
 ) -> Result<StepOutput> {
     if !is_sse_response(&resp) {
         let text = resp
@@ -877,11 +833,9 @@ fn read_anthropic_response(
     enum BlockAcc {
         Text(String),
         Tool {
-            tool_seq: usize,
             id: String,
             name: String,
             json_buf: String,
-            dispatched: bool,
         },
         Ignored,
     }
@@ -894,7 +848,6 @@ fn read_anthropic_response(
     };
     let mut blocks: BTreeMap<usize, BlockAcc> = BTreeMap::new();
     let mut cumulative_text = String::new();
-    let mut next_tool_seq = 0usize;
     let mut saw_tool = false;
     let mut saw_message_stop = false;
     let mut stop_reason_raw: Option<String> = None;
@@ -974,8 +927,6 @@ fn read_anthropic_response(
                     }
                     Some("tool_use") => {
                         saw_tool = true;
-                        let tool_seq = next_tool_seq;
-                        next_tool_seq += 1;
                         let id = cb
                             .and_then(|b| b.get("id"))
                             .and_then(Value::as_str)
@@ -987,11 +938,9 @@ fn read_anthropic_response(
                             .unwrap_or("")
                             .to_string();
                         BlockAcc::Tool {
-                            tool_seq,
                             id,
                             name,
                             json_buf: String::new(),
-                            dispatched: false,
                         }
                     }
                     _ => BlockAcc::Ignored,
@@ -1025,32 +974,6 @@ fn read_anthropic_response(
                     }
                 }
             }
-            Some("content_block_stop") => {
-                let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if let Some(ref mut ready_cb) = on_tool_ready {
-                    if let Some(BlockAcc::Tool {
-                        tool_seq,
-                        id,
-                        name,
-                        json_buf,
-                        dispatched,
-                    }) = blocks.get_mut(&idx)
-                    {
-                        if !*dispatched && !name.is_empty() {
-                            *dispatched = true;
-                            let (input, parse_error) = parse_tool_json_args(json_buf);
-                            ready_cb(ToolCall {
-                                stream_index: *tool_seq,
-                                id: id.clone(),
-                                name: name.clone(),
-                                raw_arguments: json_buf.clone(),
-                                input,
-                                parse_error,
-                            });
-                        }
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -1064,13 +987,7 @@ fn read_anthropic_response(
                     assistant_blocks.push(json!({ "type": "text", "text": t }));
                 }
             }
-            BlockAcc::Tool {
-                tool_seq,
-                id,
-                name,
-                json_buf,
-                ..
-            } => {
+            BlockAcc::Tool { id, name, json_buf } => {
                 let (input, parse_error) = parse_tool_json_args(&json_buf);
                 assistant_blocks.push(json!({
                     "type": "tool_use",
@@ -1079,7 +996,6 @@ fn read_anthropic_response(
                     "input": input,
                 }));
                 tool_calls.push(ToolCall {
-                    stream_index: tool_seq,
                     id,
                     name,
                     raw_arguments: json_buf,
@@ -1160,7 +1076,6 @@ fn parse_anthropic_json(resp: &Value, on_delta: Option<StreamCallback<'_>>) -> R
                 let input = blk.get("input").cloned().unwrap_or_else(|| json!({}));
                 let raw_arguments = serde_json::to_string(&input).unwrap_or_default();
                 tool_calls.push(ToolCall {
-                    stream_index: tool_calls.len(),
                     id,
                     name,
                     raw_arguments,
@@ -1225,8 +1140,7 @@ fn parse_openai_tool_calls(val: Option<&Value>) -> Vec<ToolCall> {
         return Vec::new();
     };
     arr.iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
+        .filter_map(|item| {
             let id = item
                 .get("id")
                 .and_then(Value::as_str)
@@ -1248,7 +1162,6 @@ fn parse_openai_tool_calls(val: Option<&Value>) -> Vec<ToolCall> {
                 _ => ("{}".to_string(), json!({}), None),
             };
             Some(ToolCall {
-                stream_index: idx,
                 id,
                 name,
                 raw_arguments,

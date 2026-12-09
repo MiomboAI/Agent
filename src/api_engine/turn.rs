@@ -1,30 +1,19 @@
-//! Unified single step loop, [`TurnGovernor`], [`Meter`], and opt-in summarising compaction.
-//!
-//! Replaces the duplicated OpenAI and Anthropic loops with one protocol-agnostic turn engine:
-//! - Checkpoints every completed step synchronously via [`SessionStore`]
-//! - Handles `TurnInterrupt::Cancel` and `TurnInterrupt::Steer` at every boundary (including
-//!   step entry AND during long-running tool execution so no steer is ever dropped)
-//! - Treats step and wall-clock budgets as graceful wrap-up stops instead of throwing away work
-//! - Retries transient HTTP errors, premature SSE EOF, and empty replies in-loop without
-//!   re-executing side-effecting tools
+//! Unified straight-line step loop (`call model -> run tool waves -> checkpoint`) and
+//! [`TurnGovernor`] (step/wall-clock limits, lossless live steering, and cancellation).
 
 use crate::api_engine::session::{
-    format_trim_note, history_char_len, split_for_summary, trim_history_low_water, SessionStore,
-    StoredSession, TrimReport, TurnStepStats,
+    format_trim_note, trim_history_low_water, SessionStore, StoredSession, TrimReport,
+    TurnStepStats,
 };
-use crate::api_engine::tools::{
-    classify_tool_effect, execute_one_tool, finish_tool_batch, truncate_chars, ToolContext,
-    ToolEffect,
-};
+use crate::api_engine::tools::{execute_tool_batch, truncate_chars, ToolContext};
 use crate::api_engine::wire::{
     append_steer_message, append_tool_results, build_request_body, encode_harness_note,
-    encode_user_message, read_step_response, RequestOptions, StepOutput, StopReason, ToolCall,
+    read_step_response, RequestOptions, StepOutput, StopReason,
 };
-use crate::api_engine::{ApiConfig, ApiProtocol, CompactionMode, MeterMode, ReasoningMode};
+use crate::api_engine::{ApiConfig, ApiProtocol};
 use crate::engine::{TurnInterrupt, TurnRequest};
 use crate::error::{Error, Result};
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use serde_json::Value;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -37,15 +26,6 @@ const MAX_EOF_RETRIES: usize = 2;
 const CANCEL_WATCH_POLL: Duration = Duration::from_millis(25);
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-const COMPACTION_PROMPT: &str = "\
-Summarize the conversation above into a concise working-memory checkpoint so the conversation can continue cleanly. \
-Preserve verbatim:\n\
-1. Standing rules, constraints, persona boundaries, and user preferences (with who stated them).\n\
-2. Concrete decisions made, file paths changed, commands run, and verified outcomes.\n\
-3. Open tasks, active workers, blockers, and exact IDs/codes needed next.\n\
-Be terse and factual; omit noisy command logs already resolved.";
-
-/// Reason a turn stopped gracefully before the model ended naturally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BudgetStop {
     MaxSteps(usize),
@@ -53,8 +33,7 @@ enum BudgetStop {
 }
 
 /// Coordinates wall-clock deadline, step limit, cancellation, and lossless live steering for one turn.
-pub(super) struct TurnGovernor<'a> {
-    started: Instant,
+struct TurnGovernor<'a> {
     deadline: Instant,
     turn_budget_secs: u64,
     max_steps: usize,
@@ -64,15 +43,13 @@ pub(super) struct TurnGovernor<'a> {
 }
 
 impl<'a> TurnGovernor<'a> {
-    pub(super) fn new(
+    fn new(
         turn_budget: Duration,
         max_steps: usize,
         poll_interrupt: Option<crate::engine::InterruptCallback<'a>>,
     ) -> Self {
-        let started = Instant::now();
         Self {
-            started,
-            deadline: started + turn_budget,
+            deadline: Instant::now() + turn_budget,
             turn_budget_secs: turn_budget.as_secs().max(1),
             max_steps,
             cancelled: AtomicBool::new(false),
@@ -81,34 +58,29 @@ impl<'a> TurnGovernor<'a> {
         }
     }
 
-    /// Poll the kernel interrupt hook once, recording any `Cancel` or buffering any `Steer`
-    /// so no steer message can ever be lost.
-    pub(super) fn poll(&self) {
+    fn poll(&self) {
         if self.cancelled.load(Ordering::Relaxed) {
             return;
         }
         if let Some(cb) = self.poll_interrupt {
             if let Some(sig) = cb() {
                 match sig {
-                    TurnInterrupt::Cancel => {
-                        self.cancelled.store(true, Ordering::Relaxed);
-                    }
-                    TurnInterrupt::Steer(text) => {
-                        self.pending_steers
-                            .lock()
-                            .expect("steer buffer lock poisoned")
-                            .push(text);
-                    }
+                    TurnInterrupt::Cancel => self.cancelled.store(true, Ordering::Relaxed),
+                    TurnInterrupt::Steer(text) => self
+                        .pending_steers
+                        .lock()
+                        .expect("steer buffer lock poisoned")
+                        .push(text),
                 }
             }
         }
     }
 
-    pub(super) fn is_cancelled(&self) -> bool {
+    fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    pub(super) fn take_steers(&self) -> Vec<String> {
+    fn take_steers(&self) -> Vec<String> {
         let mut guard = self
             .pending_steers
             .lock()
@@ -125,40 +97,8 @@ impl<'a> TurnGovernor<'a> {
         }
         None
     }
-
-    fn elapsed_secs(&self) -> u64 {
-        self.started.elapsed().as_secs()
-    }
 }
 
-/// Format one compact, append-only harness meter note (omits `$` unless priced).
-pub(super) fn format_meter_line(
-    step: usize,
-    max_steps: usize,
-    session: &StoredSession,
-    elapsed_secs: u64,
-    turn_budget_secs: u64,
-) -> String {
-    let u = &session.usage;
-    let ctx = if u.last_context_tokens > 0 {
-        format!("{} tok", u.last_context_tokens)
-    } else {
-        format!("~{} chars", history_char_len(&session.messages))
-    };
-    let cache_part = match u.cache_hit_pct {
-        Some(pct) if u.cache_read_tokens > 0 => {
-            format!(" (cached {}, {pct:.1}%)", u.cache_read_tokens)
-        }
-        _ if u.cache_read_tokens > 0 => format!(" (cached {})", u.cache_read_tokens),
-        _ => String::new(),
-    };
-    format!(
-        "[harness] step {step}/{max_steps} | context {ctx} | session in {}{cache_part} out {} | {elapsed_secs}s / {turn_budget_secs}s",
-        u.input_tokens, u.output_tokens
-    )
-}
-
-/// Mutable per-turn session & accounting state shared across steps and wrap-up.
 struct TurnState<'a> {
     session_id: &'a str,
     session: &'a mut StoredSession,
@@ -167,7 +107,7 @@ struct TurnState<'a> {
     served_model: Option<String>,
 }
 
-/// HTTP transport and runtime flags shared across calls inside [`run_unified_turn`].
+/// HTTP transport and auto-detected protocol flags shared across calls inside [`run_unified_turn`].
 pub(super) struct TurnRuntime<'a> {
     pub(super) cfg: &'a ApiConfig,
     pub(super) http: &'a ureq::Agent,
@@ -177,11 +117,14 @@ pub(super) struct TurnRuntime<'a> {
 }
 
 impl TurnRuntime<'_> {
-    fn post_stream_raw(&self, url: &str, body: &Value) -> Result<ureq::Response> {
+    fn post_stream_raw(&self, url: &str, session_id: &str, body: &Value) -> Result<ureq::Response> {
         let payload = serde_json::to_string(body)?;
         let mut backoff_ms = 250u64;
         for attempt in 0..3 {
             let mut req = self.http.post(url).set("Content-Type", "application/json");
+            if !session_id.is_empty() {
+                req = req.set("x-session-affinity", session_id);
+            }
             match self.cfg.protocol {
                 ApiProtocol::OpenAi => {
                     req = req.set("Authorization", &format!("Bearer {}", self.cfg.api_key));
@@ -229,41 +172,31 @@ impl TurnRuntime<'_> {
         Err(Error::msg("LLM API request retries exhausted"))
     }
 
-    fn effective_reasoning_mode(&self) -> ReasoningMode {
-        if self.cfg.reasoning_mode == ReasoningMode::Off
-            && self.reasoning_required.load(Ordering::Relaxed)
-        {
-            ReasoningMode::Turn
-        } else {
-            self.cfg.reasoning_mode
-        }
-    }
-
-    /// Execute one model API call with automatic `stream_options` / `reasoning_content` 400 fallback
-    /// and premature-EOF retry.
+    /// Execute one pure model API call with automatic `stream_options` / `reasoning_content` 400
+    /// fallback and premature-EOF retry (zero side-effecting tools run before stream completion).
     fn call_model_step(
         &self,
         url: &str,
+        session_id: &str,
         session: &StoredSession,
         opts: RequestOptions,
         req: &TurnRequest<'_>,
-        tool_ctx: &ToolContext<'_>,
-        allow_speculative_tools: bool,
-    ) -> Result<(StepOutput, Vec<String>)> {
+    ) -> Result<StepOutput> {
         let mut eof_retries = 0usize;
         loop {
             let mut effective_opts = opts;
             effective_opts.include_stream_usage = opts.include_stream_usage
                 && self.cfg.protocol == ApiProtocol::OpenAi
                 && self.stream_options_supported.load(Ordering::Relaxed);
-            effective_opts.reasoning_mode = self.effective_reasoning_mode();
+            effective_opts.send_active_reasoning = self.cfg.protocol == ApiProtocol::OpenAi
+                && self.reasoning_required.load(Ordering::Relaxed);
             let body = build_request_body(
                 self.cfg,
                 session.system.as_deref(),
                 &session.messages,
                 effective_opts,
             );
-            let resp = match self.post_stream_raw(url, &body) {
+            let resp = match self.post_stream_raw(url, session_id, &body) {
                 Ok(r) => r,
                 Err(err)
                     if effective_opts.include_stream_usage
@@ -276,7 +209,7 @@ impl TurnRuntime<'_> {
                 }
                 Err(err)
                     if self.cfg.protocol == ApiProtocol::OpenAi
-                        && effective_opts.reasoning_mode == ReasoningMode::Off
+                        && !effective_opts.send_active_reasoning
                         && err.to_string().contains("API HTTP 400")
                         && err.to_string().contains("reasoning_content") =>
                 {
@@ -286,49 +219,7 @@ impl TurnRuntime<'_> {
                 Err(err) => return Err(err),
             };
 
-            let layout = &self.cfg.layout;
-            let (step_out, outputs) = thread::scope(|scope| -> Result<_> {
-                let mut in_flight: BTreeMap<usize, thread::ScopedJoinHandle<'_, String>> =
-                    BTreeMap::new();
-                let mut saw_file_write = false;
-                let mut on_ready = |call: ToolCall| {
-                    if !allow_speculative_tools || saw_file_write {
-                        return;
-                    }
-                    let eff = classify_tool_effect(&call, req.workdir, layout.root(), req.env);
-                    if matches!(eff, ToolEffect::FileWrite(_)) {
-                        saw_file_write = true;
-                        return;
-                    }
-                    let stream_idx = call.stream_index;
-                    in_flight.entry(stream_idx).or_insert_with(|| {
-                        scope.spawn(move || execute_one_tool(&call, req, layout, tool_ctx))
-                    });
-                };
-
-                let ready_cb = allow_speculative_tools
-                    .then_some(&mut on_ready as crate::api_engine::wire::ToolReadyCallback<'_>);
-                let step_out = read_step_response(self.cfg.protocol, resp, req.on_delta, ready_cb)?;
-                if step_out.stop_reason == StopReason::PrematureEof
-                    || step_out.stop_reason == StopReason::Refusal
-                {
-                    // Drain any speculative handles safely before discarding the incomplete response.
-                    for (_, h) in in_flight {
-                        let _ = h.join();
-                    }
-                    return Ok((step_out, Vec::new()));
-                }
-                if step_out.tool_calls.is_empty() {
-                    for (_, h) in in_flight {
-                        let _ = h.join();
-                    }
-                    return Ok((step_out, Vec::new()));
-                }
-                let outputs =
-                    finish_tool_batch(&step_out.tool_calls, in_flight, req, layout, tool_ctx);
-                Ok((step_out, outputs))
-            })?;
-
+            let step_out = read_step_response(self.cfg.protocol, resp, req.on_delta)?;
             if step_out.stop_reason == StopReason::PrematureEof && eof_retries < MAX_EOF_RETRIES {
                 eof_retries += 1;
                 thread::sleep(Duration::from_millis(250 * eof_retries as u64));
@@ -339,133 +230,41 @@ impl TurnRuntime<'_> {
                     "LLM SSE stream ended prematurely without completion marker",
                 ));
             }
-            return Ok((step_out, outputs));
+            return Ok(step_out);
         }
     }
 
-    /// Pre-request context planner: keeps history within budget before every API call, using
-    /// either opt-in summarising compaction or 70% low-water-mark trimming with archival + notice.
-    fn enforce_context_budget(
-        &self,
-        url: &str,
-        session_id: &str,
-        session: &mut StoredSession,
-        active_turn_start: &mut usize,
-        stats: &mut TurnStepStats,
-    ) {
-        let over_chars = history_char_len(&session.messages) > self.cfg.max_history_chars;
-        let over_msgs = self
-            .cfg
-            .max_history_msgs
-            .is_some_and(|cap| session.messages.len() > cap);
-        if !over_chars && !over_msgs {
-            return;
-        }
-
-        // Opt-in summarising compaction (Freehand `compaction.py` pattern for weaker models).
-        if self.cfg.compaction == CompactionMode::Summarize && over_chars {
-            let keep_recent = (self.cfg.max_history_chars / 3).max(2_000);
-            if let Some((prefix, recent)) =
-                split_for_summary(&session.messages, keep_recent, self.cfg.protocol)
-            {
-                let prefix_chars = history_char_len(&prefix);
-                if let Some((summary, summary_usage)) = self.run_summary_call(url, &prefix) {
-                    stats.add_step(summary_usage);
-                    session.usage.record_step(summary_usage);
-                    if !summary.trim().is_empty() && summary.len() < prefix_chars {
-                        let archive = self.store.archive_messages(session_id, &prefix);
-                        let note = match archive {
-                            Some(p) => format!(
-                                "[Context checkpoint summarized from {} earlier messages; full archive at {}]",
-                                prefix.len(),
-                                p.display()
-                            ),
-                            None => format!(
-                                "[Context checkpoint summarized from {} earlier messages]",
-                                prefix.len()
-                            ),
-                        };
-                        let mut compacted = Vec::with_capacity(recent.len() + 2);
-                        compacted.push(encode_user_message(self.cfg.protocol, &note));
-                        compacted.push(match self.cfg.protocol {
-                            ApiProtocol::OpenAi => {
-                                json!({ "role": "assistant", "content": summary })
-                            }
-                            ApiProtocol::Anthropic => json!({
-                                "role": "assistant",
-                                "content": [{ "type": "text", "text": summary }],
-                            }),
-                        });
-                        let removed = prefix.len();
-                        let added = 2usize;
-                        compacted.extend(recent);
-                        session.messages = compacted;
-                        *active_turn_start = active_turn_start
-                            .saturating_sub(removed)
-                            .saturating_add(added)
-                            .min(session.messages.len());
-                        self.store.save_checkpoint(session_id, session);
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Default (or fallback): 70% low-water-mark trim on clean user-turn boundaries + archive + note.
+    /// Keep history within `max_history_chars` using a 70% low-water-mark cut + lossless archive.
+    fn enforce_context_budget(&self, state: &mut TurnState<'_>) {
         let (dropped, dropped_chars) = trim_history_low_water(
-            &mut session.messages,
+            &mut state.session.messages,
             self.cfg.max_history_chars,
-            self.cfg.max_history_msgs,
             self.cfg.protocol,
         );
-        if !dropped.is_empty() {
-            let dropped_count = dropped.len();
-            let archive_path = self.store.archive_messages(session_id, &dropped);
-            *active_turn_start = active_turn_start
-                .saturating_sub(dropped_count)
-                .min(session.messages.len());
-            let note = format_trim_note(&TrimReport {
-                dropped_messages: dropped_count,
-                dropped_chars,
-                archive_path,
-            });
-            session
-                .messages
-                .insert(0, encode_harness_note(self.cfg.protocol, &note));
-            *active_turn_start = active_turn_start.saturating_add(1);
-            self.store.save_checkpoint(session_id, session);
+        if dropped.is_empty() {
+            return;
         }
+        let dropped_count = dropped.len();
+        let archive_path = self.store.archive_messages(state.session_id, &dropped);
+        state.active_turn_start = state
+            .active_turn_start
+            .saturating_sub(dropped_count)
+            .min(state.session.messages.len());
+        let note = format_trim_note(&TrimReport {
+            dropped_messages: dropped_count,
+            dropped_chars,
+            archive_path,
+        });
+        state
+            .session
+            .messages
+            .insert(0, encode_harness_note(self.cfg.protocol, &note));
+        state.active_turn_start = state.active_turn_start.saturating_add(1);
+        self.store.save_checkpoint(state.session_id, state.session);
     }
 
-    fn run_summary_call(
-        &self,
-        url: &str,
-        prefix: &[Value],
-    ) -> Option<(String, crate::api_engine::wire::StepUsage)> {
-        let mut msgs = prefix.to_vec();
-        msgs.push(encode_user_message(self.cfg.protocol, COMPACTION_PROMPT));
-        let body = build_request_body(
-            self.cfg,
-            Some("You create concise, high-fidelity conversation checkpoints."),
-            &msgs,
-            RequestOptions {
-                allow_tools: false,
-                include_stream_usage: self.cfg.protocol == ApiProtocol::OpenAi
-                    && self.stream_options_supported.load(Ordering::Relaxed),
-                active_turn_start: msgs.len(),
-                reasoning_mode: ReasoningMode::Off,
-            },
-        );
-        let resp = self.post_stream_raw(url, &body).ok()?;
-        let out = read_step_response(self.cfg.protocol, resp, None, None).ok()?;
-        if out.stop_reason == StopReason::PrematureEof || out.stop_reason == StopReason::Refusal {
-            return None;
-        }
-        Some((out.text, out.usage))
-    }
-
-    /// Perform one tool-less wrap-up call when step or wall-clock budget expires so all completed
-    /// work is preserved and summarized for the user instead of discarded.
+    /// Perform one tool-less wrap-up call when step or wall-clock budget expires so completed work
+    /// is preserved and summarized for the user instead of discarded.
     fn graceful_wrap_up(
         &self,
         url: &str,
@@ -486,27 +285,19 @@ impl TurnRuntime<'_> {
             .push(encode_harness_note(self.cfg.protocol, &prompt));
         self.store.save_checkpoint(state.session_id, state.session);
 
-        let dummy_cancel = AtomicBool::new(false);
-        let dummy_ctx = ToolContext {
-            default_bash_timeout: self.cfg.default_bash_timeout,
-            max_bash_timeout: self.cfg.max_bash_timeout,
-            turn_deadline: Instant::now() + Duration::from_secs(30),
-            cancelled: &dummy_cancel,
-        };
         match self.call_model_step(
             url,
+            state.session_id,
             state.session,
             RequestOptions {
                 allow_tools: false,
                 include_stream_usage: true,
                 active_turn_start: state.active_turn_start,
-                reasoning_mode: self.effective_reasoning_mode(),
+                send_active_reasoning: false,
             },
             req,
-            &dummy_ctx,
-            false,
         ) {
-            Ok((out, _)) if !out.text.trim().is_empty() => {
+            Ok(out) if !out.text.trim().is_empty() => {
                 state.stats.add_step(out.usage);
                 state.session.usage.record_step(out.usage);
                 if let Some(m) = out.served_model {
@@ -545,11 +336,10 @@ pub(super) fn run_unified_turn(
     let mut empty_retries = 0usize;
     let mut completed_steps = 0usize;
 
-    // Checkpoint the newly appended user prompt immediately before hitting the API.
     rt.store.save_checkpoint(state.session_id, state.session);
 
     loop {
-        // 1) Poll at step entry — honor BOTH Cancel AND Steer (never drop a step-entry steer!).
+        // 1) Poll at step entry — honor BOTH Cancel AND Steer (never drop a step-entry steer).
         gov.poll();
         if gov.is_cancelled() {
             rt.store.save_checkpoint(state.session_id, state.session);
@@ -567,74 +357,30 @@ pub(super) fn run_unified_turn(
             rt.store.save_checkpoint(state.session_id, state.session);
         }
 
-        // 2) Check turn step & wall-clock budgets -> graceful wrap-up instead of fatal discard!
+        // 2) Check turn step & wall-clock budgets -> graceful wrap-up instead of fatal discard.
         if let Some(stop) = gov.check_budget(completed_steps) {
             let reply = rt.graceful_wrap_up(&url, &mut state, stop, req);
             return Ok((reply, state.served_model, state.stats));
         }
 
-        // 3) Pre-request context planning (low-water-mark trim or opt-in summarisation).
-        rt.enforce_context_budget(
+        // 3) Keep history within budget (70% low-water-mark trim + archive).
+        rt.enforce_context_budget(&mut state);
+
+        // 4) Pure model call (complete SSE/JSON before executing any side-effecting tool).
+        let step_out = match rt.call_model_step(
             &url,
             state.session_id,
             state.session,
-            &mut state.active_turn_start,
-            &mut state.stats,
-        );
-
-        // 4) Run one model step + effect-safe tool execution with live cancel watching.
-        let tool_ctx = ToolContext {
-            default_bash_timeout: rt.cfg.default_bash_timeout,
-            max_bash_timeout: rt.cfg.max_bash_timeout,
-            turn_deadline: gov.deadline,
-            cancelled: &gov.cancelled,
-        };
-        let step_done = (Mutex::new(false), Condvar::new());
-        let call_res = thread::scope(|watch_scope| {
-            let _watcher = req.poll_interrupt.map(|_| {
-                watch_scope.spawn(|| {
-                    let (lock, cvar) = &step_done;
-                    let mut done = lock.lock().expect("step_done lock poisoned");
-                    while !*done && !gov.is_cancelled() {
-                        let (guard, _) = cvar
-                            .wait_timeout(done, CANCEL_WATCH_POLL)
-                            .expect("step_done cvar poisoned");
-                        done = guard;
-                        if !*done {
-                            // Drop lock before calling user interrupt callback.
-                            drop(done);
-                            gov.poll();
-                            done = lock.lock().expect("step_done lock poisoned");
-                        }
-                    }
-                })
-            });
-            let res = rt.call_model_step(
-                &url,
-                state.session,
-                RequestOptions {
-                    allow_tools: true,
-                    include_stream_usage: true,
-                    active_turn_start: state.active_turn_start,
-                    reasoning_mode: rt.effective_reasoning_mode(),
-                },
-                req,
-                &tool_ctx,
-                true,
-            );
-            {
-                let (lock, cvar) = &step_done;
-                let mut done = lock.lock().expect("step_done lock poisoned");
-                *done = true;
-                cvar.notify_all();
-            }
-            res
-        });
-
-        let (step_out, outputs) = match call_res {
-            Ok(pair) => pair,
+            RequestOptions {
+                allow_tools: true,
+                include_stream_usage: true,
+                active_turn_start: state.active_turn_start,
+                send_active_reasoning: false,
+            },
+            req,
+        ) {
+            Ok(out) => out,
             Err(err) => {
-                // Save checkpoint before returning error so earlier completed tool steps survive!
                 rt.store.save_checkpoint(state.session_id, state.session);
                 return Err(err);
             }
@@ -656,7 +402,7 @@ pub(super) fn run_unified_turn(
             return Ok((msg, state.served_model, state.stats));
         }
 
-        // 5) Final assistant message (no tool calls)
+        // 5) Final assistant message (no tool calls).
         if step_out.tool_calls.is_empty() {
             if step_out.text.trim().is_empty()
                 && step_out.stop_reason != StopReason::MaxTokens
@@ -674,7 +420,14 @@ pub(super) fn run_unified_turn(
             return Ok((reply, state.served_model, state.stats));
         }
 
-        // 6) Record completed assistant tool-call turn + tool results + optional meter/steer, then checkpoint!
+        // 6) Execute tool waves with live cancel watching, record results, and checkpoint.
+        let tool_ctx = ToolContext {
+            turn_deadline: gov.deadline,
+            cancelled: &gov.cancelled,
+        };
+        let outputs =
+            run_tools_with_cancel_watch(&step_out.tool_calls, req, &rt.cfg.layout, &tool_ctx, &gov);
+
         completed_steps += 1;
         state.session.messages.push(step_out.assistant_message);
 
@@ -688,24 +441,10 @@ pub(super) fn run_unified_turn(
             note_parts
                 .push("[harness] previous assistant response was cut off at max_tokens".into());
         }
-        let emit_meter = !cancelled_after_tools
-            && match rt.cfg.meter_mode {
-                MeterMode::Off => false,
-                MeterMode::Step => true,
-                MeterMode::Pressure => {
-                    completed_steps.saturating_mul(2) >= rt.cfg.max_tool_steps
-                        || gov.elapsed_secs().saturating_mul(2) >= gov.turn_budget_secs
-                        || history_char_len(&state.session.messages).saturating_mul(10)
-                            >= rt.cfg.max_history_chars.saturating_mul(7)
-                }
-            };
-        if emit_meter {
-            note_parts.push(format_meter_line(
-                completed_steps,
-                rt.cfg.max_tool_steps,
-                state.session,
-                gov.elapsed_secs(),
-                gov.turn_budget_secs,
+        let remaining_steps = rt.cfg.max_tool_steps.saturating_sub(completed_steps);
+        if !cancelled_after_tools && remaining_steps > 0 && remaining_steps <= 2 {
+            note_parts.push(format!(
+                "[harness] {remaining_steps} tool step(s) left before wrap-up"
             ));
         }
         let note = (!note_parts.is_empty()).then(|| note_parts.join("\n"));
@@ -728,4 +467,42 @@ pub(super) fn run_unified_turn(
             ));
         }
     }
+}
+
+fn run_tools_with_cancel_watch(
+    calls: &[crate::api_engine::wire::ToolCall],
+    req: &TurnRequest<'_>,
+    layout: &crate::store::Layout,
+    tool_ctx: &ToolContext<'_>,
+    gov: &TurnGovernor<'_>,
+) -> Vec<String> {
+    if req.poll_interrupt.is_none() {
+        return execute_tool_batch(calls, req, layout, tool_ctx);
+    }
+    let tools_done = (Mutex::new(false), Condvar::new());
+    thread::scope(|scope| {
+        let _watcher = scope.spawn(|| {
+            let (lock, cvar) = &tools_done;
+            let mut done = lock.lock().expect("tools_done lock poisoned");
+            while !*done && !gov.is_cancelled() {
+                let (guard, _) = cvar
+                    .wait_timeout(done, CANCEL_WATCH_POLL)
+                    .expect("tools_done cvar poisoned");
+                done = guard;
+                if !*done {
+                    drop(done);
+                    gov.poll();
+                    done = lock.lock().expect("tools_done lock poisoned");
+                }
+            }
+        });
+        let outputs = execute_tool_batch(calls, req, layout, tool_ctx);
+        {
+            let (lock, cvar) = &tools_done;
+            let mut done = lock.lock().expect("tools_done lock poisoned");
+            *done = true;
+            cvar.notify_all();
+        }
+        outputs
+    })
 }
