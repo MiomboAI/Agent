@@ -61,7 +61,7 @@ def _append_capped(buf: bytearray, chunk: bytes) -> None:
 
 
 def execute_engine(
-    entrypoint: Path | None,
+    entrypoint: Path | list[str] | None,
     prompt: str,
     cwd: str,
     env: dict[str, str],
@@ -69,10 +69,17 @@ def execute_engine(
     log_path: Path | None = None,
     on_activity: Callable[[str], None] | None = None,
 ) -> tuple[int, dict[str, Any], str]:
-    """Run a headless engine plugin (or non-interactive `shell`), streaming progress live."""
+    """Run a headless engine plugin, native command, or non-interactive `shell`, streaming progress live."""
     is_shell = entrypoint is None
+    if is_shell:
+        shell_bin = "/bin/bash" if Path("/bin/bash").is_file() else "sh"
+        cmd = [shell_bin, "-c", prompt]
+    elif isinstance(entrypoint, (list, tuple)):
+        cmd = [str(part) for part in entrypoint]
+    else:
+        cmd = [str(entrypoint)]
     proc = subprocess.Popen(
-        ["sh", "-c", prompt] if is_shell else [str(entrypoint)],
+        cmd,
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL if is_shell else subprocess.PIPE,

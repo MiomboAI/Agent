@@ -36,6 +36,7 @@ if __package__ in (None, ""):
     from harness_bench.tasks_hard import HARD_TASKS  # type: ignore
     from harness_bench.tasks_holdout import HOLDOUT_TASKS  # type: ignore
     from harness_bench.tasks_multitask import MULTITASK_TASKS  # type: ignore
+    from harness_bench.tasks_workers import WORKER_TASKS  # type: ignore
 else:
     from . import BenchTask
     from .proxy import LoggingApiProxy, load_fireworks_key, summarize_calls
@@ -46,9 +47,10 @@ else:
     from .tasks_hard import HARD_TASKS
     from .tasks_holdout import HOLDOUT_TASKS
     from .tasks_multitask import MULTITASK_TASKS
+    from .tasks_workers import WORKER_TASKS
 
 ALL_TASKS: list[BenchTask] = (
-    CODING_TASKS + AGENTIC_TASKS + ECOSYSTEM_TASKS + MULTITASK_TASKS + HOLDOUT_TASKS + HARD_TASKS
+    CODING_TASKS + AGENTIC_TASKS + ECOSYSTEM_TASKS + MULTITASK_TASKS + HOLDOUT_TASKS + HARD_TASKS + WORKER_TASKS
 )
 TASK_BY_ID: dict[str, BenchTask] = {t.id: t for t in ALL_TASKS}
 
@@ -74,6 +76,7 @@ def _cleanup_workspace_artifacts(ws: Path) -> None:
     for extra in (
         ws.parent / f".turn_timings_{ws.name}.json",
         ws.parent / f".cancel_meta_{ws.name}.json",
+        ws.parent / f".worker_meta_{ws.name}.json",
         ws.parent / f".mcp_srv_{ws.name}",
     ):
         if extra.is_dir():
@@ -271,6 +274,13 @@ def _run_task_pair(
                     detail = f"run_err={run_err} | {detail}"
                 rscore = rubric_score(checks) if not run_err else 0.0
                 stats = summarize_calls(calls, wall_ms)
+                wmeta_path = ws.parent / f".worker_meta_{ws.name}.json"
+                wmeta = {}
+                if wmeta_path.is_file():
+                    try:
+                        wmeta = json.loads(wmeta_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
                 rec: dict[str, Any] = {
                     "round": rnd,
                     "model": m_alias,
@@ -282,6 +292,7 @@ def _run_task_pair(
                     "rubric_score": round(rscore, 4),
                     "checks": checks,
                     "detail": detail,
+                    "workers_used": wmeta.get("workers", []),
                     **stats,
                 }
                 if not passed:
