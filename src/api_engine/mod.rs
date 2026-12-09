@@ -220,7 +220,8 @@ pub struct ApiEngine {
     http: ureq::Agent,
     store: SessionStore,
     stream_options_supported: AtomicBool,
-    reasoning_required: AtomicBool,
+    send_active_reasoning: AtomicBool,
+    vision_supported: AtomicBool,
 }
 
 impl fmt::Debug for ApiEngine {
@@ -258,7 +259,8 @@ impl ApiEngine {
             http,
             store,
             stream_options_supported: AtomicBool::new(true),
-            reasoning_required: AtomicBool::new(false),
+            send_active_reasoning: AtomicBool::new(true),
+            vision_supported: AtomicBool::new(true),
         }
     }
 
@@ -305,7 +307,8 @@ impl Engine for ApiEngine {
             http: &self.http,
             store: &self.store,
             stream_options_supported: &self.stream_options_supported,
-            reasoning_required: &self.reasoning_required,
+            send_active_reasoning: &self.send_active_reasoning,
+            vision_supported: &self.vision_supported,
         };
         let (response, served_model, turn_stats) =
             run_unified_turn(&rt, &session_id, &mut session, active_turn_start, req)?;
@@ -527,6 +530,7 @@ mod tests {
                 include_stream_usage: true,
                 active_turn_start: 2,
                 send_active_reasoning: false,
+                send_images: true,
             },
         );
         let wire_off = body_off["messages"].as_array().expect("messages");
@@ -543,6 +547,7 @@ mod tests {
                 include_stream_usage: true,
                 active_turn_start: 2,
                 send_active_reasoning: true,
+                send_images: true,
             },
         );
         let wire_turn = body_turn["messages"].as_array().expect("messages");
@@ -594,8 +599,9 @@ mod tests {
         );
         assert!(msgs[4]["content"][0].get("cache_control").is_none());
 
-        let (dropped, _) = trim_history_low_water(&mut msgs, 200, ApiProtocol::Anthropic);
-        assert_eq!(dropped.len(), 4);
+        let trim_ant = trim_history_low_water(&mut msgs, 200, ApiProtocol::Anthropic);
+        assert_eq!(trim_ant.dropped.len(), 4);
+        assert!(!trim_ant.pinned_root);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"][0]["text"], "turn 2");
 
@@ -607,15 +613,42 @@ mod tests {
             json!({ "role": "user", "content": "u2" }),
             json!({ "role": "assistant", "content": "a2" }),
         ];
-        let (dropped_oa, _) = trim_history_low_water(&mut oa, 1_000, ApiProtocol::OpenAi);
-        assert_eq!(dropped_oa.len(), 4);
+        let trim_oa = trim_history_low_water(&mut oa, 1_000, ApiProtocol::OpenAi);
+        assert_eq!(trim_oa.dropped.len(), 4);
+        assert!(!trim_oa.pinned_root);
         assert_eq!(oa.len(), 2);
         assert_eq!(oa[0]["content"], "u2");
 
-        // Latest turn is never dropped even if it alone exceeds the budget.
-        let (dropped_latest, _) = trim_history_low_water(&mut oa, 10, ApiProtocol::OpenAi);
-        assert!(dropped_latest.is_empty());
+        // Latest tiny turn is never dropped even if it alone exceeds the budget.
+        let trim_latest = trim_history_low_water(&mut oa, 10, ApiProtocol::OpenAi);
+        assert!(trim_latest.dropped.is_empty());
         assert_eq!(oa.len(), 2);
+
+        // Long single turn with many tool steps + [harness] notes MUST keep messages[0] pinned
+        // and trim oldest complete assistant+tool step groups down to 70% low-water mark!
+        let mut long_single = vec![json!({ "role": "user", "content": "ROOT_TASK_PROMPT" })];
+        for i in 0..6 {
+            long_single.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{ "id": format!("c{i}") }]
+            }));
+            long_single.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": "Z".repeat(800),
+            }));
+        }
+        long_single.push(json!({
+            "role": "user",
+            "content": "[harness] 2 tool step(s) left before wrap-up"
+        }));
+        let trim_single = trim_history_low_water(&mut long_single, 2_500, ApiProtocol::OpenAi);
+        assert!(trim_single.pinned_root);
+        assert!(!trim_single.dropped.is_empty());
+        assert_eq!(long_single[0]["content"], "ROOT_TASK_PROMPT");
+        assert_eq!(long_single[1]["role"], "assistant");
+        assert!(long_single.len() >= 5);
     }
 
     #[test]
@@ -656,7 +689,8 @@ mod tests {
             &req,
             &layout,
             &ctx,
-        );
+        )
+        .text;
         assert!(refused.contains("positive integer"), "got {refused}");
         assert!(!refused.contains("nope"), "command should not have run");
 
@@ -669,7 +703,8 @@ mod tests {
             &req,
             &layout,
             &ctx,
-        );
+        )
+        .text;
         assert!(clamped_ok.contains("exit_code: 0"), "got {clamped_ok}");
         assert!(
             clamped_ok.contains("alpha beta"),
@@ -683,7 +718,8 @@ mod tests {
             &req,
             &layout,
             &ctx,
-        );
+        )
+        .text;
         let dt = t0.elapsed();
         assert!(b.contains("exit_code: 124"), "got {b}");
         assert!(

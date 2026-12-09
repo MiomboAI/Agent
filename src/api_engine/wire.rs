@@ -8,7 +8,7 @@
 //!   [`TokenAccounting::Exclusive`]) so prompt-cache hit rates are never double-counted
 //! - Emits single-source tool schemas and pure, side-effect-free response parsing
 
-use crate::api_engine::tools::truncate_chars;
+use crate::api_engine::tools::{truncate_chars, ToolOutput};
 use crate::api_engine::{ApiConfig, ApiProtocol};
 use crate::engine::StreamCallback;
 use crate::error::{Error, Result};
@@ -167,20 +167,35 @@ struct ToolSpec {
     parameters: fn() -> Value,
 }
 
-const TOOL_SPECS: &[ToolSpec] = &[ToolSpec {
-    name: "bash",
-    description: "Run a bash -c command in the workspace (also runs `agent ctl`). Chain inspect/edit/verify steps into one command; emit parallel calls for independent commands; detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
-    parameters: || {
-        json!({
-            "type": "object",
-            "properties": {
-                "command": { "type": "string", "description": "Shell command" },
-                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
-            },
-            "required": ["command"]
-        })
+const TOOL_SPECS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "bash",
+        description: "Run a bash -c command in the workspace (also runs `agent ctl`). Chain inspect/edit/verify steps into one command; emit parallel calls for independent commands; detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
+        parameters: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command" },
+                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
+                },
+                "required": ["command"]
+            })
+        },
     },
-}];
+    ToolSpec {
+        name: "view_image",
+        description: "Visually inspect a local image file (PNG, JPEG, WebP, or GIF; max 4 MiB).",
+        parameters: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the image file" }
+                },
+                "required": ["path"]
+            })
+        },
+    },
+];
 
 pub(super) fn openai_tools_schema() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
@@ -236,8 +251,10 @@ pub(super) struct RequestOptions {
     pub(super) include_stream_usage: bool,
     /// Index in `messages` where the current user turn starts.
     pub(super) active_turn_start: usize,
-    /// Echo `reasoning_content` for assistant messages in the active turn (auto-enabled on HTTP 400).
+    /// Echo `reasoning_content` for assistant messages in the active turn (auto-downgraded on HTTP 400).
     pub(super) send_active_reasoning: bool,
+    /// Include multimodal image blocks (auto-downgraded to text stubs on HTTP 400).
+    pub(super) send_images: bool,
 }
 
 /// Build the wire JSON body for either OpenAI Chat Completions or Anthropic Messages.
@@ -255,7 +272,12 @@ pub(super) fn build_request_body(
             }
             for (idx, msg) in messages.iter().enumerate() {
                 let keep_reasoning = opts.send_active_reasoning && idx >= opts.active_turn_start;
-                api_messages.push(prepare_openai_wire_message(msg, keep_reasoning));
+                let wire = prepare_openai_wire_message(msg, keep_reasoning);
+                api_messages.push(if opts.send_images {
+                    wire
+                } else {
+                    strip_images_in_value(&wire)
+                });
             }
             let mut body = json!({
                 "model": cfg.model,
@@ -278,7 +300,12 @@ pub(super) fn build_request_body(
             body
         }
         ApiProtocol::Anthropic => {
-            let cached_messages = with_anthropic_cache_breakpoint(messages);
+            let wire_messages: Vec<Value> = if opts.send_images {
+                messages.to_vec()
+            } else {
+                messages.iter().map(strip_images_in_value).collect()
+            };
+            let cached_messages = with_anthropic_cache_breakpoint(&wire_messages);
             let mut body = json!({
                 "model": cfg.model,
                 "max_tokens": cfg.max_tokens,
@@ -302,6 +329,47 @@ pub(super) fn build_request_body(
             }
             body
         }
+    }
+}
+
+/// True when any message in `messages` contains a multimodal image block (`image_url` or `image`).
+pub(super) fn messages_contain_images(messages: &[Value]) -> bool {
+    messages.iter().any(value_contains_image)
+}
+
+fn value_contains_image(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("image_url" | "image")
+            ) || map.values().any(value_contains_image)
+        }
+        Value::Array(arr) => arr.iter().any(value_contains_image),
+        _ => false,
+    }
+}
+
+fn strip_images_in_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            if matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("image_url" | "image")
+            ) {
+                return json!({
+                    "type": "text",
+                    "text": "[image omitted: model/endpoint does not support vision]",
+                });
+            }
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), strip_images_in_value(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_images_in_value).collect()),
+        _ => val.clone(),
     }
 }
 
@@ -337,30 +405,50 @@ pub(super) fn encode_user_message(protocol: ApiProtocol, text: &str) -> Value {
     }
 }
 
-/// Encode a harness note (meter, truncation notice, budget wrap-up) in protocol-native format.
-pub(super) fn encode_harness_note(protocol: ApiProtocol, note: &str) -> Value {
-    encode_user_message(protocol, note)
-}
-
-/// Append tool results (and an optional steer text block for Anthropic) to `messages`.
+/// Append tool results (including multimodal image attachments and optional steer/note) to `messages`.
 pub(super) fn append_tool_results(
     protocol: ApiProtocol,
     messages: &mut Vec<Value>,
     calls: &[ToolCall],
-    outputs: Vec<String>,
+    outputs: Vec<ToolOutput>,
     steer: Option<String>,
     note: Option<String>,
 ) {
     match protocol {
         ApiProtocol::OpenAi => {
+            let mut images = Vec::new();
             for (call, output) in calls.iter().zip(outputs) {
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
-                    "content": output,
+                    "content": output.text,
                 }));
+                if let Some(img) = output.image {
+                    images.push(img);
+                }
             }
-            if let Some(n) = note {
+            if !images.is_empty() {
+                let labels = images
+                    .iter()
+                    .map(|img| img.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let header = match note {
+                    Some(n) => format!("[harness] attached image(s): {labels}\n{n}"),
+                    None => format!("[harness] attached image(s): {labels}"),
+                };
+                let mut parts = Vec::with_capacity(images.len() + 1);
+                parts.push(json!({ "type": "text", "text": header }));
+                for img in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.media_type, img.data_b64),
+                        }
+                    }));
+                }
+                messages.push(json!({ "role": "user", "content": parts }));
+            } else if let Some(n) = note {
                 messages.push(json!({ "role": "user", "content": n }));
             }
             if let Some(s) = steer {
@@ -372,10 +460,24 @@ pub(super) fn append_tool_results(
                 .iter()
                 .zip(outputs)
                 .map(|(call, output)| {
+                    let content = match output.image {
+                        Some(img) => json!([
+                            { "type": "text", "text": output.text },
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.media_type,
+                                    "data": img.data_b64,
+                                }
+                            }
+                        ]),
+                        None => Value::String(output.text),
+                    };
                     json!({
                         "type": "tool_result",
                         "tool_use_id": call.id,
-                        "content": output,
+                        "content": content,
                     })
                 })
                 .collect();

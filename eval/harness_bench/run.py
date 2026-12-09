@@ -28,36 +28,77 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from harness_bench import BenchTask  # type: ignore
-    from harness_bench.proxy import LoggingApiProxy, load_fireworks_key, summarize_calls  # type: ignore
+    from harness_bench.proxy import (  # type: ignore
+        LoggingApiProxy,
+        load_provider_credentials,
+        summarize_calls,
+    )
     from harness_bench.runners import DEFAULT_AGENT_BIN, DEFAULT_FREEHAND_SRC, run_agent_v3, run_freehand  # type: ignore
     from harness_bench.tasks_agentic import AGENTIC_TASKS  # type: ignore
     from harness_bench.tasks_coding import CODING_TASKS  # type: ignore
     from harness_bench.tasks_ecosystem import ECOSYSTEM_TASKS  # type: ignore
     from harness_bench.tasks_hard import HARD_TASKS  # type: ignore
     from harness_bench.tasks_holdout import HOLDOUT_TASKS  # type: ignore
+    from harness_bench.tasks_multimodal import MULTIMODAL_TASKS  # type: ignore
     from harness_bench.tasks_multitask import MULTITASK_TASKS  # type: ignore
     from harness_bench.tasks_workers import WORKER_TASKS  # type: ignore
 else:
     from . import BenchTask
-    from .proxy import LoggingApiProxy, load_fireworks_key, summarize_calls
+    from .proxy import (
+        LoggingApiProxy,
+        load_provider_credentials,
+        summarize_calls,
+    )
     from .runners import DEFAULT_AGENT_BIN, DEFAULT_FREEHAND_SRC, run_agent_v3, run_freehand
     from .tasks_agentic import AGENTIC_TASKS
     from .tasks_coding import CODING_TASKS
     from .tasks_ecosystem import ECOSYSTEM_TASKS
     from .tasks_hard import HARD_TASKS
     from .tasks_holdout import HOLDOUT_TASKS
+    from .tasks_multimodal import MULTIMODAL_TASKS
     from .tasks_multitask import MULTITASK_TASKS
     from .tasks_workers import WORKER_TASKS
 
 ALL_TASKS: list[BenchTask] = (
-    CODING_TASKS + AGENTIC_TASKS + ECOSYSTEM_TASKS + MULTITASK_TASKS + HOLDOUT_TASKS + HARD_TASKS + WORKER_TASKS
+    CODING_TASKS
+    + AGENTIC_TASKS
+    + ECOSYSTEM_TASKS
+    + MULTITASK_TASKS
+    + HOLDOUT_TASKS
+    + HARD_TASKS
+    + WORKER_TASKS
+    + MULTIMODAL_TASKS
 )
 TASK_BY_ID: dict[str, BenchTask] = {t.id: t for t in ALL_TASKS}
 
-MODEL_ALIASES: dict[str, str] = {
-    "kimi": "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
-    "deepseek": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+MODEL_ALIASES: dict[str, tuple[str, str]] = {
+    "kimi": ("fireworks", "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast"),
+    "kimi-direct": ("moonshotai", "kimi-k3"),
+    "deepseek": ("fireworks", "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"),
+    "deepseek-direct": ("deepseek", "deepseek-reasoner"),
+    "deepseek-reasoner": ("deepseek", "deepseek-reasoner"),
+    "deepseek-chat": ("deepseek", "deepseek-chat"),
+    "glm": ("zai-coding", "glm-5.4"),
+    "glm-5.4": ("zai-coding", "glm-5.4"),
+    "glm-direct": ("zai", "glm-5.4"),
+    "mimo": ("xiaomi", "mimo-v2.6-flash"),
+    "mimo-pro": ("xiaomi", "mimo-v2.6-pro"),
+    "grok": ("xai", "grok-4.7"),
 }
+
+
+def resolve_model_spec(m_alias: str) -> tuple[str, str, str]:
+    """Return `(model_id, api_key, upstream_base)` for the given model alias or raw model ID."""
+    if m_alias in MODEL_ALIASES:
+        provider, model_id = MODEL_ALIASES[m_alias]
+    elif m_alias.lower().startswith("glm-"):
+        provider, model_id = "zai-coding", m_alias
+    elif m_alias.lower().startswith("deepseek-"):
+        provider, model_id = "deepseek", m_alias
+    else:
+        provider, model_id = "fireworks", m_alias
+    api_key, upstream_base = load_provider_credentials(provider)
+    return model_id, api_key, upstream_base
 
 
 def rubric_score(checks: dict[str, bool]) -> float:
@@ -221,6 +262,7 @@ def print_scorecard(records: list[dict[str, Any]]) -> None:
 
 def _run_task_pair(
     api_key: str,
+    upstream_base: str,
     rnd: int,
     m_alias: str,
     model_id: str,
@@ -231,7 +273,7 @@ def _run_task_pair(
     print_lock: threading.Lock,
 ) -> list[dict[str, Any]]:
     """Run all arms for one (round, model, task) back-to-back through a dedicated isolated proxy."""
-    proxy = LoggingApiProxy(api_key)
+    proxy = LoggingApiProxy(api_key, upstream_base=upstream_base)
     out_records: list[dict[str, Any]] = []
     try:
         for arm in arm_order:
@@ -359,7 +401,7 @@ def main() -> int:
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     agent_bin = Path(args.agent_bin)
     fh_src = Path(args.freehand_src)
-    api_key = load_fireworks_key()
+    model_specs = {m: resolve_model_spec(m) for m in models}
     print_lock = threading.Lock()
 
     jobs: list[tuple[int, str, str, BenchTask, list[str]]] = []
@@ -367,22 +409,35 @@ def main() -> int:
         # Counterbalance arm order across odd/even rounds to cancel route/cache-order bias.
         arm_order = list(arms) if (rnd % 2 == 1) else list(reversed(arms))
         for m_alias in models:
-            model_id = MODEL_ALIASES.get(m_alias, m_alias)
+            model_id = model_specs[m_alias][0]
             for task in selected:
                 jobs.append((rnd, m_alias, model_id, task, arm_order))
 
     records: list[dict[str, Any]] = []
     if args.concurrency <= 1:
         for rnd, m_alias, model_id, task, arm_order in jobs:
+            _, api_key, upstream_base = model_specs[m_alias]
             records.extend(
-                _run_task_pair(api_key, rnd, m_alias, model_id, task, arm_order, agent_bin, fh_src, print_lock)
+                _run_task_pair(
+                    api_key, upstream_base, rnd, m_alias, model_id, task, arm_order, agent_bin, fh_src, print_lock
+                )
             )
     else:
         ordered: list[list[dict[str, Any]] | None] = [None] * len(jobs)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
             futs = {
                 pool.submit(
-                    _run_task_pair, api_key, rnd, m_alias, model_id, task, arm_order, agent_bin, fh_src, print_lock
+                    _run_task_pair,
+                    model_specs[m_alias][1],
+                    model_specs[m_alias][2],
+                    rnd,
+                    m_alias,
+                    model_id,
+                    task,
+                    arm_order,
+                    agent_bin,
+                    fh_src,
+                    print_lock,
                 ): idx
                 for idx, (rnd, m_alias, model_id, task, arm_order) in enumerate(jobs)
             }
