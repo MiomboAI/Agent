@@ -8,28 +8,106 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """Upstream OpenAI-compatible API endpoint and credential lookup spec."""
+
+    name: str
+    base_url: str
+    auth_key: str
+    env_vars: tuple[str, ...]
+
+
 DEFAULT_UPSTREAM_BASE = "https://api.fireworks.ai/inference/v1"
 
+PROVIDERS: dict[str, ProviderSpec] = {
+    "fireworks": ProviderSpec(
+        "fireworks",
+        DEFAULT_UPSTREAM_BASE,
+        "fireworks",
+        ("FIREWORKS_API_KEY", "AGENT_API_KEY"),
+    ),
+    "deepseek": ProviderSpec(
+        "deepseek",
+        "https://api.deepseek.com/v1",
+        "deepseek",
+        ("DEEPSEEK_API_KEY",),
+    ),
+    "zai-coding": ProviderSpec(
+        "zai-coding",
+        "https://api.z.ai/api/coding/paas/v4",
+        "zai",
+        ("ZAI_API_KEY",),
+    ),
+    "zai-coding-cn": ProviderSpec(
+        "zai-coding-cn",
+        "https://open.bigmodel.cn/api/coding/paas/v4",
+        "zai-coding-cn",
+        ("ZAI_CODING_CN_API_KEY", "ZAI_API_KEY"),
+    ),
+    "zai": ProviderSpec(
+        "zai",
+        "https://api.z.ai/api/paas/v4",
+        "zai",
+        ("ZAI_API_KEY",),
+    ),
+    "moonshotai": ProviderSpec(
+        "moonshotai",
+        "https://api.moonshot.ai/v1",
+        "moonshotai",
+        ("MOONSHOT_API_KEY",),
+    ),
+    "xiaomi": ProviderSpec(
+        "xiaomi",
+        "https://api.xiaomimimo.com/v1",
+        "xiaomi",
+        ("XIAOMI_API_KEY",),
+    ),
+    "xai": ProviderSpec(
+        "xai",
+        "https://api.x.ai/v1",
+        "xai",
+        ("XAI_API_KEY",),
+    ),
+}
 
-def load_fireworks_key() -> str:
-    """Resolve Fireworks API key from env or local Pi auth store (never prints key)."""
-    for env_name in ("FIREWORKS_API_KEY", "AGENT_API_KEY"):
+
+def _load_auth_key(provider_substr: str, env_names: tuple[str, ...]) -> str:
+    for env_name in env_names:
         val = os.environ.get(env_name, "").strip()
         if val:
             return val
     auth_path = Path.home() / ".pi" / "agent" / "auth.json"
     if auth_path.is_file():
         auth = json.loads(auth_path.read_text(encoding="utf-8"))
-        for k, v in auth.items():
-            if "fireworks" in k.lower():
-                key = v.get("key") or v.get("apiKey") or v.get("access") if isinstance(v, dict) else v
-                if key:
-                    return str(key)
-    raise RuntimeError("No Fireworks API key found in env or ~/.pi/agent/auth.json")
+        # Prefer exact key match before substring match.
+        for candidate in (provider_substr, *(k for k in auth if provider_substr in k.lower())):
+            v = auth.get(candidate)
+            if v is None:
+                continue
+            key = v.get("key") or v.get("apiKey") or v.get("access") if isinstance(v, dict) else v
+            if key:
+                return str(key)
+    raise RuntimeError(f"No API key for {provider_substr!r} found in env or ~/.pi/agent/auth.json")
+
+
+def load_provider_credentials(provider: str) -> tuple[str, str]:
+    """Return `(api_key, base_url)` for a named provider (never prints keys)."""
+    spec = PROVIDERS.get(provider)
+    if spec is None:
+        raise KeyError(f"Unknown provider {provider!r}; valid: {sorted(PROVIDERS)}")
+    return _load_auth_key(spec.auth_key, spec.env_vars), spec.base_url
+
+
+def load_fireworks_key() -> str:
+    """Resolve Fireworks API key from env or local Pi auth store (never prints key)."""
+    return load_provider_credentials("fireworks")[0]
 
 
 class LoggingApiProxy:
@@ -163,7 +241,11 @@ class LoggingApiProxy:
                 dt_ms = (time.perf_counter() - t0) * 1000
                 pt = int(usage.get("prompt_tokens") or 0)
                 ct = int(usage.get("completion_tokens") or 0)
-                cached = int(((usage.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0)
+                cached = int(
+                    ((usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+                    or usage.get("prompt_cache_hit_tokens")
+                    or 0
+                )
                 rtok = int(((usage.get("completion_tokens_details") or {}).get("reasoning_tokens")) or 0)
                 tools_summary = [
                     {"name": name, "args_preview": args[:100]}

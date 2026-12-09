@@ -88,7 +88,7 @@ class AgentV3HarborAgent(BaseAgent):
         self.api_base = str(self.overrides.pop("api_base", "https://api.fireworks.ai/inference/v1"))
         self.max_turns = int(self.overrides.pop("max_turns", 100))
         self.max_output_tokens = int(self.overrides.pop("max_output_tokens", 16384))
-        self.turn_timeout_s = int(self.overrides.pop("turn_timeout_s", 840))
+        self.turn_timeout_s = int(self.overrides.pop("turn_timeout_s", 870))
         self.http_timeout_ms = int(self.overrides.pop("http_timeout_ms", 180_000))
         self.max_history_chars = int(self.overrides.pop("max_history_chars", 400_000))
         self._user = "root"
