@@ -282,10 +282,12 @@ pub(super) fn build_request_body(
             let mut body = json!({
                 "model": cfg.model,
                 "messages": api_messages,
-                "max_tokens": cfg.max_tokens,
                 "stream": true,
             });
             if let Some(obj) = body.as_object_mut() {
+                if let Some(max_tok) = cfg.max_tokens {
+                    obj.insert("max_tokens".into(), json!(max_tok));
+                }
                 if opts.allow_tools {
                     obj.insert("tools".into(), openai_tools_schema().clone());
                     obj.insert("tool_choice".into(), json!("auto"));
@@ -308,7 +310,7 @@ pub(super) fn build_request_body(
             let cached_messages = with_anthropic_cache_breakpoint(&wire_messages);
             let mut body = json!({
                 "model": cfg.model,
-                "max_tokens": cfg.max_tokens,
+                "max_tokens": cfg.max_tokens.unwrap_or(super::DEFAULT_ANTHROPIC_MAX_TOKENS),
                 "messages": cached_messages,
                 "stream": true,
             });

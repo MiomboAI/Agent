@@ -33,7 +33,13 @@ if __package__ in (None, ""):
         load_provider_credentials,
         summarize_calls,
     )
-    from harness_bench.runners import DEFAULT_AGENT_BIN, DEFAULT_FREEHAND_SRC, run_agent_v3, run_freehand  # type: ignore
+    from harness_bench.runners import (  # type: ignore
+        DEFAULT_AGENT_BIN,
+        DEFAULT_FREEHAND_SRC,
+        run_agent_v3,
+        run_freehand,
+        run_openclaw,
+    )
     from harness_bench.tasks_agentic import AGENTIC_TASKS  # type: ignore
     from harness_bench.tasks_coding import CODING_TASKS  # type: ignore
     from harness_bench.tasks_ecosystem import ECOSYSTEM_TASKS  # type: ignore
@@ -50,7 +56,7 @@ else:
         load_provider_credentials,
         summarize_calls,
     )
-    from .runners import DEFAULT_AGENT_BIN, DEFAULT_FREEHAND_SRC, run_agent_v3, run_freehand
+    from .runners import DEFAULT_AGENT_BIN, DEFAULT_FREEHAND_SRC, run_agent_v3, run_freehand, run_openclaw
     from .tasks_agentic import AGENTIC_TASKS
     from .tasks_coding import CODING_TASKS
     from .tasks_ecosystem import ECOSYSTEM_TASKS
@@ -313,6 +319,16 @@ def _run_task_pair(
                         harness_cfg=h_cfg,
                         interrupt_spec=task.interrupt_spec,
                     )
+                elif arm == "openclaw":
+                    replies, wall_ms, run_err = run_openclaw(
+                        proxy.url,
+                        model_id,
+                        ws,
+                        prompts,
+                        timeout_s=task.timeout_s,
+                        harness_cfg=h_cfg,
+                        interrupt_spec=task.interrupt_spec,
+                    )
                 else:
                     raise ValueError(f"Unknown arm: {arm}")
 
@@ -376,7 +392,7 @@ def main() -> int:
         default="deepseek-direct",
         help="Comma-separated model aliases (deepseek-direct,deepseek,kimi,kimi-direct,glm,mimo,grok) or full IDs",
     )
-    ap.add_argument("--arms", default="agent_v3,freehand", help="Comma-separated arms: agent_v3,freehand")
+    ap.add_argument("--arms", default="agent_v3,freehand", help="Comma-separated arms: agent_v3,freehand,openclaw")
     ap.add_argument("--split", choices=["all", "dev", "holdout"], default="all", help="Task split filter")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs (overrides --split)")
     ap.add_argument("--categories", default="", help="Filter by category")

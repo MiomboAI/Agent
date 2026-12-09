@@ -30,7 +30,8 @@ use wire::encode_user_message;
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
-const DEFAULT_MAX_TOKENS: u32 = 16_384;
+/// Default completion token cap for Anthropic Messages API (which requires `max_tokens`).
+pub(super) const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_TOOL_STEPS: usize = 40;
 /// Default stored session history character budget (~100k tokens at ~4 chars/token).
 const DEFAULT_MAX_HISTORY_CHARS: usize = 400_000;
@@ -62,8 +63,10 @@ pub struct ApiConfig {
     pub model: String,
     /// Optional reasoning effort (`none`, `low`, `medium`, `high`, etc.).
     pub effort: Option<String>,
-    /// Maximum completion tokens per API call.
-    pub max_tokens: u32,
+    /// Optional maximum completion tokens per API call (`None` omits `max_tokens` on OpenAI so
+    /// providers use the model's native output ceiling; Anthropic always requires a value and
+    /// defaults to 16,384).
+    pub max_tokens: Option<u32>,
     /// Maximum tool-call loop iterations per user turn before graceful wrap-up.
     pub max_tool_steps: usize,
     /// Maximum stored history character budget per session before 70% low-water-mark trimming.
@@ -109,7 +112,10 @@ impl ApiConfig {
             api_key: api_key.into(),
             model: model.into(),
             effort: None,
-            max_tokens: DEFAULT_MAX_TOKENS,
+            max_tokens: match protocol {
+                ApiProtocol::OpenAi => None,
+                ApiProtocol::Anthropic => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
+            },
             max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
             max_history_chars: DEFAULT_MAX_HISTORY_CHARS,
             http_timeout: Duration::from_millis(DEFAULT_HTTP_TIMEOUT_MS),
@@ -149,10 +155,24 @@ impl ApiConfig {
         };
 
         let effort = env_first(&["AGENT_EFFORT", "AGENT_REASONING_EFFORT"]);
-        let max_tokens = env_first(&["AGENT_MAX_TOKENS"])
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_TOKENS);
+        let max_tokens = match env_first(&["AGENT_MAX_TOKENS"]).as_deref() {
+            Some(v)
+                if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("none") || v == "0" =>
+            {
+                match protocol {
+                    ApiProtocol::OpenAi => None,
+                    ApiProtocol::Anthropic => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
+                }
+            }
+            Some(v) => v.parse::<u32>().ok().filter(|&n| n > 0).or(match protocol {
+                ApiProtocol::OpenAi => None,
+                ApiProtocol::Anthropic => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
+            }),
+            None => match protocol {
+                ApiProtocol::OpenAi => None,
+                ApiProtocol::Anthropic => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
+            },
+        };
         let max_tool_steps = env_first(&["AGENT_MAX_TOOL_STEPS"])
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
