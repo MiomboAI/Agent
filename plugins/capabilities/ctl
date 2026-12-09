@@ -669,7 +669,7 @@ def main() -> int:
                 "server": server,
                 "server_info": init_res.get("serverInfo"),
                 "tools": tools_res.get("tools") or [],
-            }, indent=2, ensure_ascii=False))
+            }, separators=(",", ":"), ensure_ascii=False))
         elif cmd == "mcp-call":
             if len(rest) < 2:
                 raise ValueError("usage: agent ctl capabilities mcp-call <server> <tool> [json-args]")
@@ -699,7 +699,7 @@ def main() -> int:
             _, result = _mcp_session(
                 mcps[server], root, "tools/call", {"name": tool, "arguments": tool_args}
             )
-            print(json.dumps({"server": server, "tool": tool, "result": result}, indent=2, ensure_ascii=False))
+            print(json.dumps({"server": server, "tool": tool, "result": result}, separators=(",", ":"), ensure_ascii=False))
         elif cmd == "doctor":
             probe = "--probe" in rest
             skills, warnings = discover_skills(root)

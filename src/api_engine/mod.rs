@@ -349,7 +349,7 @@ impl Engine for ApiEngine {
             "max_tool_steps": self.cfg.max_tool_steps,
             "turn_timeout_secs": self.cfg.turn_timeout.as_secs(),
             "max_history_chars": self.cfg.max_history_chars,
-            "tools": ["read", "edit", "write", "bash"],
+            "tools": ["bash"],
         })
     }
 }
@@ -619,9 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn native_file_tools_honest_timeout_and_process_group_kill_work_cleanly() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn bash_tool_honest_timeout_clamping_brace_expansion_and_process_group_kill() {
         let dir = std::env::temp_dir().join(format!(
             "agent-v3-tools-test-{}-{}",
             std::process::id(),
@@ -652,62 +650,31 @@ mod tests {
             parse_error: None,
         };
 
-        let w = execute_one_tool(
-            &call(
-                "write",
-                json!({"path": "sub/run.sh", "content": "#!/bin/sh\necho OLD\n"}),
-            ),
-            &req,
-            &layout,
-            &ctx,
-        );
-        assert!(w.contains("wrote sub/run.sh"), "got {w}");
-        let script_path = dir.join("sub/run.sh");
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let r = execute_one_tool(
-            &call("read", json!({"path": "sub/run.sh"})),
-            &req,
-            &layout,
-            &ctx,
-        );
-        assert!(r.contains("   2: echo OLD"), "got {r}");
-
-        let e = execute_one_tool(
-            &call(
-                "edit",
-                json!({"path": "sub/run.sh", "old_text": "echo OLD", "new_text": "echo NEW"}),
-            ),
-            &req,
-            &layout,
-            &ctx,
-        );
-        assert!(e.contains("edited sub/run.sh"), "got {e}");
-        assert_eq!(
-            fs::metadata(&script_path)
-                .expect("meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
-        assert_eq!(
-            fs::read_to_string(&script_path).expect("read"),
-            "#!/bin/sh\necho NEW\n"
-        );
-
-        // Out-of-range timeout is refused honestly without executing.
+        // Non-positive timeout is refused honestly without executing.
         let refused = execute_one_tool(
+            &call("bash", json!({"command": "echo nope", "timeout_secs": 0})),
+            &req,
+            &layout,
+            &ctx,
+        );
+        assert!(refused.contains("positive integer"), "got {refused}");
+        assert!(!refused.contains("nope"), "command should not have run");
+
+        // Large positive timeout clamps cleanly to remaining turn budget instead of refusing.
+        let clamped_ok = execute_one_tool(
             &call(
                 "bash",
-                json!({"command": "echo nope", "timeout_secs": 9999}),
+                json!({"command": "echo {alpha,beta}", "timeout_secs": 9999}),
             ),
             &req,
             &layout,
             &ctx,
         );
-        assert!(refused.contains("must be between"), "got {refused}");
-        assert!(!refused.contains("nope"), "command should not have run");
+        assert!(clamped_ok.contains("exit_code: 0"), "got {clamped_ok}");
+        assert!(
+            clamped_ok.contains("alpha beta"),
+            "expected bash brace expansion, got {clamped_ok}"
+        );
 
         // Process-group kill: `sleep 5` with timeout_secs=1 must finish in <1.8s.
         let t0 = Instant::now();

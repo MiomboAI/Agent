@@ -167,66 +167,20 @@ struct ToolSpec {
     parameters: fn() -> Value,
 }
 
-const TOOL_SPECS: &[ToolSpec] = &[
-    ToolSpec {
-        name: "read",
-        description: "Read a UTF-8 file with line numbers.",
-        parameters: || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "File path (relative to workspace or absolute)" },
-                    "offset": { "type": "integer", "description": "1-based start line (default 1)" },
-                    "limit": { "type": "integer", "description": "Max lines to read (default 150)" }
-                },
-                "required": ["path"]
-            })
-        },
+const TOOL_SPECS: &[ToolSpec] = &[ToolSpec {
+    name: "bash",
+    description: "Run a bash -c command in the workspace (also runs `agent ctl`). Chain inspect/edit/verify steps into one command; emit parallel calls for independent commands; detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
+    parameters: || {
+        json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "Shell command" },
+                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 120)" }
+            },
+            "required": ["command"]
+        })
     },
-    ToolSpec {
-        name: "edit",
-        description: "Replace one unique exact substring in a file atomically.",
-        parameters: || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "File path" },
-                    "old_text": { "type": "string", "description": "Unique exact substring to replace" },
-                    "new_text": { "type": "string", "description": "Replacement text" }
-                },
-                "required": ["path", "old_text", "new_text"]
-            })
-        },
-    },
-    ToolSpec {
-        name: "write",
-        description: "Create or overwrite a file atomically (creates parent dirs).",
-        parameters: || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "File path" },
-                    "content": { "type": "string", "description": "Full file contents" }
-                },
-                "required": ["path", "content"]
-            })
-        },
-    },
-    ToolSpec {
-        name: "bash",
-        description: "Run a POSIX sh -c command in the workspace (also runs `agent ctl`). Chain inspect/edit/test loops or bulk scripts in one call.",
-        parameters: || {
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string", "description": "Shell command" },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, within turn budget)" }
-                },
-                "required": ["command"]
-            })
-        },
-    },
-];
+}];
 
 pub(super) fn openai_tools_schema() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
