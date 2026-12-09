@@ -33,6 +33,7 @@ if __package__ in (None, ""):
     from harness_bench.tasks_agentic import AGENTIC_TASKS  # type: ignore
     from harness_bench.tasks_coding import CODING_TASKS  # type: ignore
     from harness_bench.tasks_ecosystem import ECOSYSTEM_TASKS  # type: ignore
+    from harness_bench.tasks_hard import HARD_TASKS  # type: ignore
     from harness_bench.tasks_holdout import HOLDOUT_TASKS  # type: ignore
     from harness_bench.tasks_multitask import MULTITASK_TASKS  # type: ignore
 else:
@@ -42,10 +43,13 @@ else:
     from .tasks_agentic import AGENTIC_TASKS
     from .tasks_coding import CODING_TASKS
     from .tasks_ecosystem import ECOSYSTEM_TASKS
+    from .tasks_hard import HARD_TASKS
     from .tasks_holdout import HOLDOUT_TASKS
     from .tasks_multitask import MULTITASK_TASKS
 
-ALL_TASKS: list[BenchTask] = CODING_TASKS + AGENTIC_TASKS + ECOSYSTEM_TASKS + MULTITASK_TASKS + HOLDOUT_TASKS
+ALL_TASKS: list[BenchTask] = (
+    CODING_TASKS + AGENTIC_TASKS + ECOSYSTEM_TASKS + MULTITASK_TASKS + HOLDOUT_TASKS + HARD_TASKS
+)
 TASK_BY_ID: dict[str, BenchTask] = {t.id: t for t in ALL_TASKS}
 
 MODEL_ALIASES: dict[str, str] = {
@@ -69,6 +73,7 @@ def _cleanup_workspace_artifacts(ws: Path) -> None:
     shutil.rmtree(ws, ignore_errors=True)
     for extra in (
         ws.parent / f".turn_timings_{ws.name}.json",
+        ws.parent / f".cancel_meta_{ws.name}.json",
         ws.parent / f".mcp_srv_{ws.name}",
     ):
         if extra.is_dir():
@@ -242,6 +247,7 @@ def _run_task_pair(
                         timeout_s=task.timeout_s,
                         max_steps=task.max_steps,
                         harness_cfg=h_cfg,
+                        interrupt_spec=task.interrupt_spec,
                     )
                 elif arm == "freehand":
                     replies, wall_ms, run_err = run_freehand(
@@ -253,6 +259,7 @@ def _run_task_pair(
                         timeout_s=task.timeout_s,
                         max_steps=task.max_steps,
                         harness_cfg=h_cfg,
+                        interrupt_spec=task.interrupt_spec,
                     )
                 else:
                     raise ValueError(f"Unknown arm: {arm}")
@@ -304,7 +311,7 @@ def _run_task_pair(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Harness-agnostic coding & agentic eval benchmark")
     ap.add_argument("--self-check", action="store_true", help="Run $0 verifier sanity check on selected tasks")
-    ap.add_argument("--models", default="kimi", help="Comma-separated model aliases (kimi,deepseek) or full IDs")
+    ap.add_argument("--models", default="deepseek", help="Comma-separated model aliases (deepseek,kimi) or full IDs")
     ap.add_argument("--arms", default="agent_v3,freehand", help="Comma-separated arms: agent_v3,freehand")
     ap.add_argument("--split", choices=["all", "dev", "holdout"], default="all", help="Task split filter")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs (overrides --split)")

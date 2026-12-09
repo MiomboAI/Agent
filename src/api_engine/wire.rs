@@ -175,7 +175,7 @@ const TOOL_SPECS: &[ToolSpec] = &[ToolSpec {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Shell command" },
-                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 120)" }
+                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
             },
             "required": ["command"]
         })

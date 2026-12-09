@@ -32,3 +32,8 @@ class BenchTask:
     # Optional hook returning {"skills": {name: skill_md}, "mcp_servers": {name: spec}}
     # installed strictly into each harness's native config dir (never inside ws).
     harness_env: HarnessEnvFn | None = None
+    # Optional mid-turn interrupt spec: {"turn": 1, "wait_file": ".started", "delay_s": 1.0}
+    # When set, the runner watches for `ws / wait_file` during `turn`, waits `delay_s`,
+    # fires the harness's native cancel signal, records cancel latency outside `ws`, and
+    # proceeds to the remaining turns.
+    interrupt_spec: dict[str, Any] | None = None
