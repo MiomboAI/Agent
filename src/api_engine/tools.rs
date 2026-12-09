@@ -26,7 +26,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_BASH_TIMEOUT_SECS: u64 = 60;
 const INLINE_OUTPUT_CAP_BYTES: usize = 12 * 1024;
 const INLINE_HEAD_BYTES: usize = 4 * 1024;
 const INLINE_TAIL_BYTES: usize = 6 * 1024;
