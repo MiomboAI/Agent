@@ -68,7 +68,12 @@ def run_agent_v3(
             env_lines.append(f"{k}={v}")
     (root / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
 
-    env = {**os.environ, "AGENT_ROOT": str(root), "AGENT_WORKDIR": str(ws)}
+    env = {
+        **os.environ,
+        "AGENT_ROOT": str(root),
+        "AGENT_WORKDIR": str(ws),
+        "AGENT_WORKERS_NATIVE_ONLY": "1",
+    }
     proc = subprocess.Popen(
         [str(agent_bin), "kernel"],
         cwd=str(ws),
@@ -93,10 +98,17 @@ def run_agent_v3(
         timings: list[dict[str, float]] = []
         timings_path = ws.parent / f".turn_timings_{ws.name}.json"
         cancel_meta_path = ws.parent / f".cancel_meta_{ws.name}.json"
+        worker_meta_path = ws.parent / f".worker_meta_{ws.name}.json"
         cancel_meta: dict[str, object] = {"triggered": False, "cancel_latency_ms": None}
         t0 = time.perf_counter()
         for i, prompt in enumerate(prompts):
+            # Drain any unsolicited async/proactive outbox replies (e.g. worker completion signals)
+            # emitted prior to submitting turn `i` so they never get confused with turn `i`'s reply.
+            for p in sorted(out_dir.iterdir()):
+                if p not in seen and not p.name.startswith("."):
+                    seen.add(p)
             turn_wall_start = time.time()
+            turn_sent_ms = int(turn_wall_start * 1000)
             turn_perf_start = time.perf_counter()
             ev_id = f"ev-{i}-{int(time.time() * 1e6)}"
             tmp = root / "state" / "inbox" / f".{ev_id}.tmp"
@@ -110,7 +122,7 @@ def run_agent_v3(
                         "sender": "owner",
                         "trust": "owner",
                         "text": prompt,
-                        "ts_ms": int(time.time() * 1000),
+                        "ts_ms": turn_sent_ms,
                     }
                 ),
                 encoding="utf-8",
@@ -153,6 +165,8 @@ def run_agent_v3(
                     seen.add(p)
                     if d.get("partial"):
                         continue
+                    if int(d.get("ts_ms") or 0) < turn_sent_ms:
+                        continue
                     got = str(d.get("text") or "")
                     break
                 if got is not None:
@@ -176,8 +190,45 @@ def run_agent_v3(
         timings_path.write_text(json.dumps(timings), encoding="utf-8")
         if interrupt_spec is not None:
             cancel_meta_path.write_text(json.dumps(cancel_meta), encoding="utf-8")
+        workers_summary: list[dict[str, object]] = []
+        wroot = root / "state" / "workers"
+        if wroot.is_dir():
+            for entry in sorted(wroot.iterdir()):
+                mpath = entry / "meta.json"
+                if mpath.is_file():
+                    try:
+                        m = json.loads(mpath.read_text(encoding="utf-8"))
+                        workers_summary.append(
+                            {
+                                "name": m.get("name"),
+                                "engine": m.get("engine"),
+                                "status": m.get("status"),
+                                "duration_ms": m.get("duration_ms"),
+                            }
+                        )
+                    except Exception:
+                        pass
+        worker_meta_path.write_text(
+            json.dumps({"count": len(workers_summary), "workers": workers_summary}),
+            encoding="utf-8",
+        )
         return replies, (time.perf_counter() - t0) * 1000, None
     finally:
+        # Cleanly terminate any detached worker process groups spawned under this isolated root.
+        wroot = root / "state" / "workers"
+        if wroot.is_dir():
+            for entry in wroot.iterdir():
+                for fname in ("meta.json", "spawn.json"):
+                    mpath = entry / fname
+                    if not mpath.is_file():
+                        continue
+                    try:
+                        m = json.loads(mpath.read_text(encoding="utf-8"))
+                        pgid = m.get("pgid") or m.get("pid")
+                        if isinstance(pgid, int) and pgid > 1 and pgid != os.getpgrp():
+                            os.killpg(pgid, signal.SIGKILL)
+                    except Exception:
+                        pass
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)
             try:
