@@ -269,18 +269,144 @@ def read_prompt() -> str:
     return sys.stdin.read()
 
 
+def normalize_usage(
+    *,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    cache_read_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+    cost_usd: float | None = None,
+) -> dict[str, Any] | None:
+    """Build a compact normalized per-turn usage dictionary, or None when empty."""
+    out: dict[str, Any] = {}
+    for key, val in (
+        ("input_tokens", input_tokens),
+        ("output_tokens", output_tokens),
+        ("cache_read_tokens", cache_read_tokens),
+        ("cache_write_tokens", cache_write_tokens),
+    ):
+        if isinstance(val, (int, float)) and val > 0:
+            out[key] = int(val)
+    if isinstance(cost_usd, (int, float)) and cost_usd > 0:
+        out["cost_usd"] = round(float(cost_usd), 6)
+    return out or None
+
+
+def extract_usage(raw: Any, *, cost_usd: float | None = None) -> dict[str, Any] | None:
+    """Extract normalized usage fields defensively from any CLI engine's JSON usage payload."""
+    if not isinstance(raw, dict):
+        return normalize_usage(cost_usd=cost_usd)
+
+    def _first_num(obj: dict[str, Any], *keys: str) -> float | None:
+        for k in keys:
+            v = obj.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return float(v)
+        return None
+
+    inp = _first_num(raw, "input_tokens", "inputTokens", "input", "prompt_tokens", "promptTokens")
+    outp = _first_num(raw, "output_tokens", "outputTokens", "output", "completion_tokens", "completionTokens")
+    cr = _first_num(
+        raw,
+        "cache_read_tokens",
+        "cache_read_input_tokens",
+        "cacheReadInputTokens",
+        "cacheRead",
+        "cached_input_tokens",
+        "cached_tokens",
+        "cachedTokens",
+    )
+    cw = _first_num(
+        raw,
+        "cache_write_tokens",
+        "cache_creation_input_tokens",
+        "cacheCreationInputTokens",
+        "cacheWrite",
+    )
+    if cr is None and isinstance(raw.get("prompt_tokens_details"), dict):
+        cr = _first_num(raw["prompt_tokens_details"], "cached_tokens")
+    if cr is None and isinstance(raw.get("input_tokens_details"), dict):
+        cr = _first_num(raw["input_tokens_details"], "cached_tokens")
+    cost = cost_usd
+    if cost is None:
+        cost = _first_num(raw, "cost_usd", "total_cost_usd", "costUSD", "totalCostUSD")
+    if cost is None and isinstance(raw.get("cost"), dict):
+        cost = _first_num(raw["cost"], "total", "total_usd", "usd")
+    return normalize_usage(
+        input_tokens=int(inp) if inp is not None else None,
+        output_tokens=int(outp) if outp is not None else None,
+        cache_read_tokens=int(cr) if cr is not None else None,
+        cache_write_tokens=int(cw) if cw is not None else None,
+        cost_usd=cost,
+    )
+
+
+def merge_usage(acc: dict[str, Any], delta: dict[str, Any] | None) -> dict[str, Any]:
+    """Accumulate per-step usage dicts within a single multi-step CLI turn."""
+    if not delta:
+        return acc
+    for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+        if k in delta:
+            acc[k] = int(acc.get(k, 0)) + int(delta[k])
+    if "cost_usd" in delta:
+        acc["cost_usd"] = round(float(acc.get("cost_usd", 0.0)) + float(delta["cost_usd"]), 6)
+    return acc
+
+
 def emit_turn(
     response: str,
     session_id: str | None = None,
     served_model: str | None = None,
+    usage: dict[str, Any] | None = None,
 ) -> None:
     payload: dict[str, Any] = {"response": response}
     if session_id:
         payload["session_id"] = session_id
     if served_model:
         payload["served_model"] = served_model
+    if isinstance(usage, dict) and usage:
+        payload["usage"] = usage
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+class StreamEmitter:
+    """Live reply streaming for engine plugins.
+
+    When the kernel sets `AGENT_STREAM=1`, emits throttled `{"partial": "<cumulative text>"}` stdout
+    lines ahead of the final `emit_turn` line; the kernel relays them to the comms plugin as in-place
+    message edits. A no-op otherwise (detached workers, evals, CLI use).
+    """
+
+    def __init__(self, min_interval: float = 0.25) -> None:
+        self.enabled = os.environ.get("AGENT_STREAM", "").strip() == "1"
+        self.text = ""
+        self._min = min_interval
+        self._last = 0.0
+        self._sent = ""
+
+    def reset(self) -> None:
+        """Start a new assistant message (e.g. after a tool step); the next partial replaces the old text."""
+        self.text = ""
+
+    def append(self, delta: str) -> None:
+        if self.enabled and delta:
+            self.text += delta
+            self._maybe_emit()
+
+    def set(self, text: str) -> None:
+        """Replace the streamed text wholesale (for engines that only report whole messages)."""
+        if self.enabled and text:
+            self.text = text
+            self._maybe_emit(force=True)
+
+    def _maybe_emit(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if self.text and self.text != self._sent and (force or now - self._last >= self._min):
+            sys.stdout.write(json.dumps({"partial": self.text}, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            self._sent = self.text
+            self._last = now
 
 
 def emit_progress(message: str) -> None:
@@ -295,9 +421,75 @@ def emit_progress(message: str) -> None:
     sys.stderr.flush()
 
 
-def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
+def extract_error_message(obj: Any) -> str | None:
+    """Find a human-readable upstream error in one CLI JSON event/result (any engine's shape)."""
+    if not isinstance(obj, dict):
+        return None
+    candidates: list[Any] = [obj]
+    for key in ("message", "payload", "item", "result"):
+        if isinstance(obj.get(key), dict):
+            candidates.append(obj[key])
+    for c in candidates:
+        err = c.get("error")
+        if isinstance(err, str) and err.strip():
+            return err.strip()
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("detail")
+            if isinstance(msg, str) and msg.strip():
+                name = err.get("name") or err.get("code") or err.get("type")
+                return f"{name}: {msg.strip()}" if isinstance(name, str) and name else msg.strip()
+        for key in ("errorMessage", "error_message"):
+            if isinstance(c.get(key), str) and c[key].strip():
+                return c[key].strip()
+        if str(c.get("type") or "").lower() in ("error", "turn.failed") and isinstance(c.get("message"), str):
+            return c["message"].strip()
+        if c.get("is_error") is True and isinstance(c.get("result"), str) and c["result"].strip():
+            return c["result"].strip()
+    return None
+
+
+def _error_from_text(text: str) -> str | None:
+    """Scan CLI stdout (one JSON doc or JSONL) from the end for the most recent upstream error."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    docs: list[str] = [stripped]
+    docs.extend(reversed([ln.strip() for ln in stripped.splitlines() if ln.strip().startswith("{")]))
+    for doc in docs:
+        try:
+            msg = extract_error_message(json.loads(doc))
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if msg:
+            return msg
+    return None
+
+
+def _report_cli_failure(argv: list[str], rc: int, upstream: str | None, tail: str) -> None:
+    """Write one concise, human-readable failure line LAST on stderr (the kernel keeps the stderr tail)."""
+    engine = Path(argv[0]).name
+    if upstream:
+        clean = " ".join(upstream.split())
+        sys.stderr.write(f"{engine}: {clean[:400]}\n")
+    else:
+        detail = f": {tail[-500:]}" if tail else ""
+        sys.stderr.write(f"engine exited with code {rc}: {argv[0]}{detail}\n")
+
+
+class CliStreamError(RuntimeError):
+    """Raised by `run_cli_stream(..., capture_stderr=True)` when the engine CLI exits non-zero."""
+
+    def __init__(self, returncode: int, stderr: str, stdout_tail: str) -> None:
+        super().__init__(f"engine exited with code {returncode}")
+        self.returncode = returncode
+        self.stderr = stderr
+        self.stdout_tail = stdout_tail
+
+
+def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator[dict[str, Any]]:
     """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time."""
     import subprocess
+    import threading
 
     workdir = os.environ.get("AGENT_WORKDIR") or os.getcwd()
     proc = subprocess.Popen(
@@ -305,10 +497,29 @@ def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
         cwd=workdir,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if capture_stderr else None,
         text=True,
         bufsize=1,
     )
+    err_chunks: list[str] = []
+    err_thread = None
+    if capture_stderr and proc.stderr is not None:
+        def _drain_err() -> None:
+            try:
+                err_chunks.append(proc.stderr.read(65536))  # type: ignore[union-attr]
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+
+        err_thread = threading.Thread(target=_drain_err, daemon=True)
+        err_thread.start()
+
     tail_lines: list[str] = []
+    last_error: str | None = None
     assert proc.stdout is not None
     try:
         for raw_line in proc.stdout:
@@ -325,15 +536,68 @@ def run_cli_stream(argv: list[str]) -> Iterator[dict[str, Any]]:
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict):
+                last_error = extract_error_message(obj) or last_error
                 yield obj
     finally:
         proc.stdout.close()
         rc = proc.wait()
+        if err_thread is not None:
+            err_thread.join(timeout=1.0)
     if rc != 0:
         tail = "\n".join(tail_lines)[-500:]
-        detail = f": {tail}" if tail else ""
-        sys.stderr.write(f"engine exited with code {rc}: {argv[0]}{detail}\n")
+        if capture_stderr:
+            raise CliStreamError(rc or 1, "".join(err_chunks).strip(), tail)
+        _report_cli_failure(argv, rc, last_error, tail)
         sys.exit(rc or 1)
+
+
+def run_messages_stream(argv: list[str], engine: str, stream: "StreamEmitter") -> tuple[str, str | None, str | None, dict[str, Any] | None]:
+    """Run a CLI that emits Anthropic-Messages-style NDJSON (claude `stream-json`, grok
+    `streaming-messages-json`): relay text deltas to `stream`, surface tool progress, and return
+    `(reply_text, session_id, served_model, usage)` from the final `result` event."""
+    sid: str | None = None
+    result_ev: dict[str, Any] | None = None
+    for ev in run_cli_stream(argv):
+        if isinstance(ev.get("session_id"), str):
+            sid = ev["session_id"]
+        etype = ev.get("type")
+        if etype == "stream_event":
+            se = ev.get("event") or {}
+            stype = se.get("type")
+            if stype == "message_start":
+                stream.reset()
+            elif stype == "content_block_delta":
+                delta = se.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    stream.append(str(delta.get("text") or ""))
+            elif stype == "content_block_start":
+                block = se.get("content_block") or {}
+                if block.get("type") == "tool_use" and block.get("name"):
+                    emit_progress(f"tool: {block['name']}")
+        elif etype == "result":
+            result_ev = ev
+    if result_ev is None:
+        sys.stderr.write(f"no result in {engine} output\n")
+        sys.exit(1)
+    text = result_ev.get("result")
+    if result_ev.get("is_error") or not isinstance(text, str) or not text:
+        sub = result_ev.get("subtype")
+        detail = extract_error_message(result_ev) or f"no result in {engine} output{f' (subtype {sub})' if sub else ''}"
+        sys.stderr.write(f"{engine}: {' '.join(str(detail).split())[:400]}\n")
+        sys.exit(1)
+    cost = result_ev.get("total_cost_usd")
+    cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+    usage: dict[str, Any] = {}
+    usage_map = result_ev.get("modelUsage")
+    if isinstance(result_ev.get("usage"), dict):
+        merge_usage(usage, extract_usage(result_ev["usage"], cost_usd=cost))
+    elif isinstance(usage_map, dict):
+        for entry in usage_map.values():
+            merge_usage(usage, extract_usage(entry))
+        if cost and not usage.get("cost_usd"):
+            merge_usage(usage, extract_usage({}, cost_usd=cost))
+    served = next(iter(usage_map.keys()), None) if isinstance(usage_map, dict) and usage_map else None
+    return text, (result_ev.get("session_id") or sid), served, (usage or None)
 
 
 def run_cli(argv: list[str]) -> str:
@@ -349,9 +613,8 @@ def run_cli(argv: list[str]) -> str:
         text=True,
     )
     if proc.returncode != 0:
-        tail = (proc.stdout or "").strip()[-500:]
-        detail = f": {tail}" if tail else ""
-        sys.stderr.write(f"engine exited with code {proc.returncode}: {argv[0]}{detail}\n")
+        out = proc.stdout or ""
+        _report_cli_failure(argv, proc.returncode, _error_from_text(out), out.strip())
         sys.exit(proc.returncode or 1)
     return proc.stdout
 

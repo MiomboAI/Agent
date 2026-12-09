@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_turn, engine_config, first_json_object, read_prompt, run_cli
+from agent_plugin import StreamEmitter, emit_turn, engine_config, read_prompt, run_messages_stream
 
 ROOT_ALLOWED_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Skill,Agent"
 
@@ -15,7 +15,12 @@ effort = cfg["effort"]
 session_id = cfg["session_id"]
 perm_mode = os.environ.get("AGENT_CLAUDE_PERMISSION_MODE", "").strip()
 
-argv = [cfg["binary"], "-p", prompt, "--model", model, "--output-format", "json"]
+# `stream-json` + `--include-partial-messages` streams text deltas live; `--verbose` is required by
+# the CLI for stream-json in print mode. The final `result` event carries reply, session, and usage.
+argv = [
+    cfg["binary"], "-p", prompt, "--model", model,
+    "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+]
 if perm_mode:
     argv.extend(["--permission-mode", perm_mode])
 elif os.geteuid() == 0:
@@ -28,13 +33,5 @@ if session_id:
     argv.extend(["--resume", session_id])
 argv.extend(cfg["extra_args"])
 
-parsed = first_json_object(run_cli(argv), "claude")
-result = parsed.get("result")
-if not isinstance(result, str) or not result:
-    sub = parsed.get("subtype")
-    sys.stderr.write(f"no result in claude output{f' (subtype {sub})' if sub else ''}\n")
-    sys.exit(1)
-
-usage = parsed.get("modelUsage")
-served = next(iter(usage.keys()), None) if isinstance(usage, dict) else None
-emit_turn(response=result, session_id=parsed.get("session_id") or session_id, served_model=served or model)
+text, sid, served, usage = run_messages_stream(argv, "claude", StreamEmitter())
+emit_turn(response=text, session_id=sid or session_id, served_model=served or model, usage=usage)

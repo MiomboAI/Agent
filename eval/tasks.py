@@ -965,5 +965,6 @@ ALL_TASKS: tuple[EvalTask, ...] = (
 )
 
 from tasks_scenarios import build_scenario_tasks as _build_scenario_tasks  # noqa: E402
+from tasks_v3 import build_v3_tasks as _build_v3_tasks  # noqa: E402
 
-ALL_TASKS = ALL_TASKS + _build_scenario_tasks(EvalTask)
+ALL_TASKS = ALL_TASKS + _build_scenario_tasks(EvalTask) + _build_v3_tasks(EvalTask)

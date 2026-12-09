@@ -61,6 +61,7 @@ SCRUB_FRONTEND_ENV = {
     "AGENT_SERVICE_TIER",
     "AGENT_SESSION_ID",
     "AGENT_COMMAND",
+    "AGENT_STREAM",  # live-streaming is for the front-end turn only, never detached workers
 }
 
 SPECIAL_KEYS: dict[str, str] = {
@@ -176,6 +177,49 @@ def read_tail_text(path: Path, max_bytes: int = 128 * 1024) -> str:
         if nl >= 0:
             text = text[nl + 1 :]
     return text
+
+
+def resolve_subagent_defaults(
+    root: Path,
+    engine: str,
+    model: str | None,
+    effort: str | None,
+) -> tuple[str, str | None, str | None]:
+    """Resolve `auto`/`default` engine and inherit `SUBAGENT_MODEL`/`SUBAGENT_EFFORT` safely."""
+    load_env(root)
+    sub_engine = (
+        os.environ.get("SUBAGENT_ENGINE", "").strip()
+        or os.environ.get("AGENT_SUBAGENT_ENGINE", "").strip()
+    ).lower()
+    front_engine = os.environ.get("AGENT_ENGINE", "").strip().lower()
+    resolved = engine.strip().lower()
+    if resolved in ("auto", "default"):
+        resolved = sub_engine or front_engine
+        if not resolved or resolved in ("openai", "anthropic", "command"):
+            avail = discover_engine_names(root)
+            if not avail:
+                raise ValueError("workers: `auto` engine requires SUBAGENT_ENGINE or an installed engine plugin")
+            resolved = avail[0]
+    if resolved in ("shell", "pty"):
+        return resolved, model, effort
+
+    applies = (bool(sub_engine) and resolved == sub_engine) or (
+        not sub_engine and bool(front_engine) and resolved == front_engine
+    )
+    if applies:
+        if not model:
+            model = (
+                os.environ.get("SUBAGENT_MODEL", "").strip()
+                or os.environ.get("AGENT_SUBAGENT_MODEL", "").strip()
+                or None
+            )
+        if not effort:
+            effort = (
+                os.environ.get("SUBAGENT_EFFORT", "").strip()
+                or os.environ.get("AGENT_SUBAGENT_EFFORT", "").strip()
+                or None
+            )
+    return resolved, model, effort
 
 
 def build_worker_env(
@@ -335,6 +379,9 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
     import secrets
     import subprocess
 
+    engine, opts["model"], opts["effort"] = resolve_subagent_defaults(
+        root, engine, opts["model"], opts["effort"]
+    )
     prompt = resolve_prompt(opts, prompt_parts, engine=engine)
     find_engine_entrypoint(root, engine)
 
@@ -603,6 +650,9 @@ def cmd_run(root: Path, args: list[str]) -> None:
     engine = positional[0].strip().lower()
     if engine == "pty":
         raise ValueError("use `workers spawn pty ...` for interactive PTY sessions")
+    engine, opts["model"], opts["effort"] = resolve_subagent_defaults(
+        root, engine, opts["model"], opts["effort"]
+    )
     prompt = resolve_prompt(opts, positional[1:], engine=engine)
     entrypoint = find_engine_entrypoint(root, engine)
     cwd = str(Path(opts["cwd"] or os.getcwd()).resolve())

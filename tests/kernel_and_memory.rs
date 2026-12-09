@@ -99,21 +99,25 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
                     response: "  ".into(),
                     session_id: None,
                     served_model: None,
+                    usage: None,
                 }),
                 1 => Ok(TurnResult {
                     response: "Noted: Blue Bottle latte preference.".into(),
                     session_id: Some("sess-42".into()),
                     served_model: Some("neon".into()),
+                    usage: None,
                 }),
                 2 => Ok(TurnResult {
                     response: "SILENCE".into(),
                     session_id: Some("sess-42".into()),
                     served_model: None,
+                    usage: None,
                 }),
                 _ => Ok(TurnResult {
                     response: "Second visible reply.".into(),
                     session_id: Some("sess-42".into()),
                     served_model: None,
+                    usage: None,
                 }),
             }
         }))
@@ -345,6 +349,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
                     response: "Thread B finished.".into(),
                     session_id: Some("sess-beta".into()),
                     served_model: Some("test-model".into()),
+                    usage: None,
                 });
             }
             // Write a realistic ApiEngine session transcript for Thread A (including a tool call!)
@@ -364,6 +369,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
                 response: "Checked prod-db-2 cleanly.".into(),
                 session_id: Some("sess-alpha".into()),
                 served_model: Some("test-model".into()),
+                usage: None,
             })
         }))
     };
@@ -514,6 +520,7 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
                 response: "ok".into(),
                 session_id: Some("s1".into()),
                 served_model: None,
+                usage: None,
             })
         }))
     };
@@ -584,6 +591,345 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
     assert!(
         sys2.contains("Opt-in comms hint"),
         "configured comms plugin must appear in default system prompt, got:\n{sys2}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn plugin_engine_accumulates_usage_telemetry_and_honors_mid_turn_cancel() {
+    use agent::ctl::{dispatch_ctl, CtlDispatch};
+    use std::os::unix::fs::PermissionsExt;
+
+    let layout = temp_layout("plugin_usage_cancel");
+    layout.ensure_dirs().expect("dirs");
+
+    let eng_script = layout.root().join("fake_usage_engine.py");
+    fs::write(
+        &eng_script,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+prompt = sys.stdin.read()
+if "SLEEP_FOR_CANCEL" in prompt:
+    time.sleep(15)
+    print(json.dumps({"response": "should have been cancelled"}))
+else:
+    print(json.dumps({
+        "response": "telemetry-ok",
+        "session_id": "cli-sess-1",
+        "served_model": "fake-cli-model",
+        "usage": {"input_tokens": 1000, "output_tokens": 250, "cache_read_tokens": 500, "cost_usd": 0.0025},
+    }))
+"#,
+    )
+    .expect("write fake engine");
+    fs::set_permissions(&eng_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let engine: Arc<dyn Engine> = Arc::new(PluginEngine::new(
+        &eng_script,
+        Vec::new(),
+        Duration::from_secs(20),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+
+    let inbox = InboxSpool::new(layout.inbox_dir());
+    let addr = Address::try_new("cli:usage").expect("addr");
+    for n in 1..=2 {
+        inbox
+            .push(&Event {
+                id: format!("u-{n}"),
+                addr: addr.clone(),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                trust: Some(TrustTier::Owner),
+                text: format!("ping {n}"),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut usage_ok = false;
+    while Instant::now() < deadline {
+        if let Ok(CtlDispatch::InProcess(raw)) =
+            dispatch_ctl(&layout, &["session".into(), "cli:usage".into()], None)
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if val["usage"]["turns"].as_u64() == Some(2) {
+                    assert_eq!(val["usage"]["input_tokens"].as_u64(), Some(2000));
+                    assert_eq!(val["usage"]["output_tokens"].as_u64(), Some(500));
+                    assert_eq!(val["usage"]["cache_read_tokens"].as_u64(), Some(1000));
+                    assert!(val["usage"]["cache_hit_pct"].as_f64().unwrap_or(0.0) > 30.0);
+                    assert!(
+                        (val["usage"]["cost_usd"].as_f64().unwrap_or(0.0) - 0.005).abs() < 1e-6
+                    );
+                    usage_ok = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        usage_ok,
+        "expected accumulated CLI usage telemetry across 2 turns"
+    );
+
+    // Push slow turn and cancel mid-flight via `agent ctl cancel` -> must abort subprocess group swiftly!
+    let cancel_addr = Address::try_new("cli:slow").expect("addr");
+    inbox
+        .push(&Event {
+            id: "slow-1".into(),
+            addr: cancel_addr,
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
+            text: "SLEEP_FOR_CANCEL".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push slow");
+
+    let active_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < active_deadline {
+        if let Ok(raw) = fs::read_to_string(layout.active_turns_path()) {
+            if raw.contains("cli:slow") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let cancel_t0 = Instant::now();
+    let _ = dispatch_ctl(&layout, &["cancel".into(), "cli:slow".into()], None).expect("cancel");
+
+    let mut got_cancel_reply = false;
+    while Instant::now() < cancel_t0 + Duration::from_secs(5) {
+        if let Ok(entries) = fs::read_dir(layout.outbox_dir("cli")) {
+            for ent in entries.flatten() {
+                if let Ok(raw) = fs::read_to_string(ent.path()) {
+                    if raw.contains("cli:slow") && raw.contains("cancelled") {
+                        got_cancel_reply = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if got_cancel_reply {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        got_cancel_reply && cancel_t0.elapsed() < Duration::from_secs(4),
+        "expected CLI plugin subprocess to abort swiftly on ctl cancel"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn reset_command_drops_session_without_engine_call_and_failed_turns_are_logged() {
+    let layout = temp_layout("reset_cmd");
+    layout.ensure_dirs().expect("dirs");
+    let calls = Arc::new(Mutex::new(Vec::<(Option<String>, bool, String)>::new()));
+    let engine = {
+        let calls = Arc::clone(&calls);
+        Arc::new(MockEngine::from_fn(move |req| {
+            calls.lock().expect("calls").push((
+                req.session_id.map(str::to_string),
+                req.system.is_some(),
+                req.prompt.to_string(),
+            ));
+            if req.prompt.contains("BOOM") {
+                return Err(agent::error::Error::msg("upstream quota exhausted"));
+            }
+            Ok(TurnResult {
+                response: "ok".into(),
+                session_id: Some("sess-1".into()),
+                served_model: Some("mock".into()),
+                usage: None,
+            })
+        }))
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    let inbox = InboxSpool::new(layout.inbox_dir());
+    let addr = Address::try_new("cli:reset").expect("addr");
+    let push = |id: &str, text: &str, trust: TrustTier| {
+        inbox
+            .push(&Event {
+                id: id.into(),
+                addr: addr.clone(),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                trust: Some(trust),
+                text: text.into(),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    };
+    let threads = agent::store::ThreadStore::new(layout.threads_dir());
+    let sid = || {
+        threads
+            .load(&addr)
+            .expect("load")
+            .and_then(|r| r.session_id)
+    };
+
+    push("m1", "hello", TrustTier::Owner);
+    wait_outbox(&layout, "cli", 1, Duration::from_secs(5));
+    assert_eq!(sid().as_deref(), Some("sess-1"));
+
+    // Owner `/reset` (case/whitespace-insensitive) drops the session WITHOUT an engine call.
+    push("m2", "  /RESET ", TrustTier::Owner);
+    let outs = wait_outbox(&layout, "cli", 2, Duration::from_secs(5));
+    assert!(
+        outs[1].text.contains("Session reset"),
+        "got {:?}",
+        outs[1].text
+    );
+    assert_eq!(sid(), None);
+    assert_eq!(
+        calls.lock().expect("calls").len(),
+        1,
+        "reset must not call the engine"
+    );
+
+    // Next message starts fresh: no session id, full system prompt resent.
+    push("m3", "hello again", TrustTier::Owner);
+    wait_outbox(&layout, "cli", 3, Duration::from_secs(5));
+    {
+        let c = calls.lock().expect("calls");
+        assert_eq!(c[1].0, None);
+        assert!(c[1].1, "fresh session must resend system prompt");
+    }
+
+    // External senders cannot reset.
+    push("m4", "/reset", TrustTier::External);
+    let outs = wait_outbox(&layout, "cli", 4, Duration::from_secs(5));
+    assert!(
+        outs[3].text.contains("Only an owner or lead"),
+        "got {:?}",
+        outs[3].text
+    );
+    assert_eq!(sid().as_deref(), Some("sess-1"));
+
+    // Failed turns are recorded in L2 memory, not just stderr.
+    push("m5", "BOOM please", TrustTier::Owner);
+    let outs = wait_outbox(&layout, "cli", 5, Duration::from_secs(5));
+    assert!(outs[4].text.starts_with("(turn failed:"));
+    let log = fs::read_to_string(layout.root().join("state/memory/events.jsonl")).expect("events");
+    assert!(
+        log.contains("(turn failed: upstream quota exhausted)"),
+        "failure must be logged"
+    );
+    assert!(log.contains("Session reset."), "reset ack must be logged");
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn plugin_engine_streams_partials_to_outbox_then_finalizes_same_message() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let layout = temp_layout("plugin_stream");
+    layout.ensure_dirs().expect("dirs");
+    let script = layout.root().join("fake_stream_engine.py");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+sys.stdin.read()
+words = ["Streaming ", "replies ", "arrive ", "word ", "by ", "word ", "so ", "Slack ", "feels ", "live ", "and ", "fast."]
+text = ""
+if os.environ.get("AGENT_STREAM") == "1":
+    for w in words:
+        text += w
+        print(json.dumps({"partial": text}), flush=True)
+        time.sleep(0.12)
+print(json.dumps({"response": "".join(words), "session_id": "st-1"}), flush=True)
+"#,
+    )
+    .expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let engine: Arc<dyn Engine> = Arc::new(PluginEngine::new(
+        &script,
+        Vec::new(),
+        Duration::from_secs(20),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "s1".into(),
+            addr: Address::try_new("cli:stream").expect("addr"),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
+            text: "stream please".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push");
+
+    // Partials are written then consumed by comms plugins; here nothing consumes them, so all remain.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut outs = Vec::new();
+    while Instant::now() < deadline {
+        outs = wait_outbox(&layout, "cli", 1, Duration::from_millis(200));
+        if outs.iter().any(|o| !o.partial) {
+            break;
+        }
+    }
+    let partials: Vec<_> = outs.iter().filter(|o| o.partial).collect();
+    let finals: Vec<_> = outs.iter().filter(|o| !o.partial).collect();
+    assert!(
+        !partials.is_empty(),
+        "expected live partial outbox messages, got {outs:?}"
+    );
+    assert_eq!(finals.len(), 1, "exactly one final message");
+    assert_eq!(
+        finals[0].text,
+        "Streaming replies arrive word by word so Slack feels live and fast."
+    );
+    let sid = partials[0].stream_id.clone().expect("stream id");
+    assert!(partials
+        .iter()
+        .all(|p| p.stream_id.as_deref() == Some(sid.as_str())));
+    assert_eq!(
+        finals[0].stream_id.as_deref(),
+        Some(sid.as_str()),
+        "final edits the streamed message in place"
     );
 
     stop.store(true, Ordering::Relaxed);

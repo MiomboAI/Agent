@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Long-running Slack Comms plugin (`agent plugin slack`).
 
-- Reads inbound Slack Socket Mode events and writes normalized JSON atomically to `state/inbox/`
-- Polls `state/outbox/slack/` and delivers replies with full rich formatting + one-hop bot guard
+- Reads inbound Slack Socket Mode events (`events_api` + `interactive` `block_actions`)
+  with cached display-name resolution, private file/image downloads, attachment/Block Kit
+  extraction, and first-mention mid-thread context hydration
+- Polls `state/outbox/slack/` and delivers replies with full rich formatting (`mrkdwn`,
+  native `markdown` table blocks, Block Kit `blocks`/`attachments`, 3-step file uploads,
+  and one-hop bot guard)
+- Watches `run/active.json` to show live thread thinking status via `assistant.threads.setStatus`
+  (degrading silently if the Slack app lacks `assistant:write`)
 - Optionally maintains the Slack scheduled-message liveness lease (`LIVENESS_CHANNEL_ID`)
-- Stays connected across kernel reloads automatically because the filesystem spool buffers everything
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agent_plugin import WebSocketClient, agent_root, load_env, poll_outbox, push_inbox
+from inbound import SlackUserCache, enrich_inbound_event, route_slack_interaction, route_slack_slash_command
 from slack_lib import (
     Lease,
     SlackApi,
@@ -34,7 +40,30 @@ from slack_lib import (
 PING_INTERVAL = 30.0
 READ_DEADLINE = 60.0
 LEASE_INTERVAL = 300.0
+STATUS_POLL_SECS = 0.5
 DEDUP_CAP = 512
+
+
+def _load_status_lines(root: Path) -> list[str]:
+    path = root / "status-lines.json"
+    if not path.is_file():
+        return ["Thinking..."]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            lines = [str(x).strip() for x in data if isinstance(x, str) and str(x).strip()]
+            if lines:
+                return lines[:10]
+        elif isinstance(data, dict):
+            for key in ("thinking", "working", "lines"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    lines = [str(x).strip() for x in val if isinstance(x, str) and str(x).strip()]
+                    if lines:
+                        return lines[:10]
+    except Exception:
+        pass
+    return ["Thinking..."]
 
 
 def main() -> None:
@@ -58,6 +87,9 @@ def main() -> None:
     )
     lease = Lease.from_env(api, agent_name)
     bot_user_id = api.auth_user_id()
+    user_cache = SlackUserCache(api)
+    user_cache.refresh_bulk()
+    status_lines = _load_status_lines(root)
     print(f"slack plugin authenticated as {bot_user_id}", file=sys.stderr, flush=True)
 
     stop = threading.Event()
@@ -78,9 +110,13 @@ def main() -> None:
                     text = str(msg.get("text") or "")
                     if msg.get("reply_to_bot"):
                         text = strip_allowlisted_bot_mentions(text, bot_allowlist)
+                    blocks = msg.get("blocks") if isinstance(msg.get("blocks"), list) else None
+                    attachments = msg.get("attachments") if isinstance(msg.get("attachments"), list) else None
                     stream_id = msg.get("stream_id")
                     partial = bool(msg.get("partial"))
-                    if isinstance(stream_id, str) and stream_id:
+                    if blocks is not None or attachments is not None:
+                        api.post_rich(target, text, blocks=blocks, attachments=attachments)
+                    elif isinstance(stream_id, str) and stream_id:
                         existing = stream_ts.get(stream_id)
                         if partial:
                             if existing:
@@ -114,6 +150,50 @@ def main() -> None:
     outbox_thread = threading.Thread(target=outbox_loop, daemon=True)
     outbox_thread.start()
 
+    def status_loop() -> None:
+        """Mirror in-flight kernel turns (`run/active.json`) to Slack thread thinking status."""
+        if os.environ.get("SLACK_DISABLE_STATUS", "").strip().lower() in ("1", "true", "yes"):
+            return
+        active_path = root / "run" / "active.json"
+        active_threads: set[tuple[str, str]] = set()
+        unsupported = False
+        while not stop.is_set() and not unsupported:
+            desired: set[tuple[str, str]] = set()
+            if active_path.is_file():
+                try:
+                    snap = json.loads(active_path.read_text(encoding="utf-8"))
+                    for turn in snap.get("active") or []:
+                        addr = str(turn.get("addr") or "")
+                        if not addr.startswith("slack:"):
+                            continue
+                        try:
+                            target = parse_slack_addr(addr, bridge_channel)
+                        except ValueError:
+                            continue
+                        if target.thread_ts:
+                            desired.add((target.channel, target.thread_ts))
+                except Exception:
+                    pass
+            for ch, tts in desired - active_threads:
+                try:
+                    api.set_thread_status(ch, tts, status_lines[0], loading_messages=status_lines)
+                    active_threads.add((ch, tts))
+                except Exception as exc:
+                    err_s = str(exc).lower()
+                    if any(code in err_s for code in ("missing_scope", "not_allowed_token_type", "unknown_method")):
+                        unsupported = True
+                        break
+            for ch, tts in list(active_threads - desired):
+                active_threads.discard((ch, tts))
+                try:
+                    api.set_thread_status(ch, tts, "")
+                except Exception:
+                    pass
+            stop.wait(STATUS_POLL_SECS)
+
+    status_thread = threading.Thread(target=status_loop, daemon=True)
+    status_thread.start()
+
     lease_thread = None
     if lease is not None:
         def lease_loop() -> None:
@@ -135,6 +215,16 @@ def main() -> None:
     dedup_order: collections.deque[tuple[str, str]] = collections.deque()
     dedup_set: set[tuple[str, str]] = set()
     backoff = 5.0
+
+    def _dedup_push(key: tuple[str, str], norm: dict) -> None:
+        if key in dedup_set:
+            return
+        dedup_set.add(key)
+        dedup_order.append(key)
+        if len(dedup_order) > DEDUP_CAP:
+            dedup_set.discard(dedup_order.popleft())
+        push_inbox(root, norm)
+        last_activity[0] = time.monotonic()
 
     while not stop.is_set():
         ws = None
@@ -177,7 +267,46 @@ def main() -> None:
                         env_id = data.get("envelope_id")
                         if isinstance(env_id, str) and env_id:
                             ws.send_text(json.dumps({"envelope_id": env_id}))
-                        inner = (data.get("payload") or {}).get("event")
+                        envelope_payload = data.get("payload") or {}
+                        if msg_type == "slash_commands" and isinstance(envelope_payload, dict):
+                            routed_cmd = route_slack_slash_command(
+                                envelope_payload,
+                                bridge_channel,
+                                owner_ids=owner_ids,
+                                owner_only=owner_only,
+                                user_cache=user_cache,
+                            )
+                            if routed_cmd is not None:
+                                _dedup_push((f"cmd:{routed_cmd['addr']}", routed_cmd["id"]), routed_cmd)
+                            continue
+                        if msg_type == "interactive" and isinstance(envelope_payload, dict):
+                            routed_act = route_slack_interaction(
+                                envelope_payload,
+                                bot_user_id,
+                                bridge_channel,
+                                bot_allowlist,
+                                owner_ids=owner_ids,
+                                owner_only=owner_only,
+                                user_cache=user_cache,
+                            )
+                            if routed_act is not None:
+                                norm, meta = routed_act
+                                key = (f"act:{meta['channel']}", meta["action_ts"])
+                                _dedup_push(key, norm)
+                                if meta.get("is_choice") and meta.get("channel") and meta.get("message_ts"):
+                                    try:
+                                        api.update_choices_resolved(
+                                            meta["channel"],
+                                            meta["message_ts"],
+                                            str(meta.get("question") or ""),
+                                            str(meta.get("chosen") or ""),
+                                            str(meta.get("user_name") or meta.get("user_id") or ""),
+                                        )
+                                    except Exception as exc:
+                                        print(f"slack: choice message update failed: {exc}", file=sys.stderr, flush=True)
+                            continue
+
+                        inner = envelope_payload.get("event") if isinstance(envelope_payload, dict) else None
                         if isinstance(inner, dict):
                             routed = route_slack_event(
                                 inner,
@@ -191,12 +320,15 @@ def main() -> None:
                                 norm, ch, ts = routed
                                 key = (ch, ts)
                                 if key not in dedup_set:
-                                    dedup_set.add(key)
-                                    dedup_order.append(key)
-                                    if len(dedup_order) > DEDUP_CAP:
-                                        dedup_set.discard(dedup_order.popleft())
-                                    push_inbox(root, norm)
-                                    last_activity[0] = time.monotonic()
+                                    enrich_inbound_event(
+                                        norm,
+                                        inner,
+                                        root=root,
+                                        api=api,
+                                        user_cache=user_cache,
+                                        bot_token=api.bot_token,
+                                    )
+                                    _dedup_push(key, norm)
         except Exception as exc:
             if not stop.is_set():
                 print(f"slack socket ended: {exc}", file=sys.stderr, flush=True)
@@ -210,6 +342,7 @@ def main() -> None:
             backoff = min(60.0, backoff * 2.0)
 
     outbox_thread.join(timeout=2.0)
+    status_thread.join(timeout=1.0)
     if lease_thread is not None:
         lease_thread.join(timeout=2.0)
 

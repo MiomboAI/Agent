@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 DEFAULT_API_BASE = "https://slack.com/api"
@@ -37,7 +38,6 @@ _PROSE_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\[([^\]]+)\]\((https?:[^)\s]+)\)"), r"<\2|\1>"),
     (re.compile(r"(?i)<br\s*/?>"), "\n"),
 ]
-_UPLOAD_SEQ = 0
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +104,16 @@ def route_slack_event(
     user = event.get("user")
     if not isinstance(user, str) or not user or user == bot_user_id:
         return None
-    if event.get("subtype") is not None:
+    raw_text = event.get("text") if isinstance(event.get("text"), str) else ""
+    has_rich_payload = bool(
+        (isinstance(event.get("files"), list) and event["files"])
+        or (isinstance(event.get("attachments"), list) and event["attachments"])
+        or (isinstance(event.get("blocks"), list) and event["blocks"])
+    )
+    subtype = event.get("subtype")
+    # Allow file_share and thread_broadcast subtypes (ordinary user posts with uploads/broadcasts);
+    # keep ignoring edits, joins, leaves, deletions, bot_message noise.
+    if subtype is not None and subtype not in ("file_share", "thread_broadcast"):
         return None
 
     etype = event.get("type") or ""
@@ -119,11 +128,12 @@ def route_slack_event(
     else:
         return None
 
-    raw_text = event.get("text") if isinstance(event.get("text"), str) else ""
     mentioned_ids = [m.group(1) for m in _MENTION_RE.finditer(raw_text)]
     mentions_self = is_app_mention or (bot_user_id in mentioned_ids)
     from_bot = event.get("bot_id") is not None
     if from_bot and (user not in bot_allowlist or not mentions_self):
+        return None
+    if not raw_text.strip() and not has_rich_payload:
         return None
     trust: str | None = None
     if from_bot:
@@ -374,6 +384,80 @@ class SlackApi:
             raise RuntimeError("apps.connections.open: missing url")
         return url
 
+    def upload_file(
+        self,
+        target: SlackTarget,
+        source: Path | bytes | str,
+        *,
+        filename: str | None = None,
+        title: str | None = None,
+        initial_comment: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload any file (image, PDF, markdown, diff, CSV, binary) via Slack's 3-step external upload API."""
+        if isinstance(source, Path):
+            raw = source.read_bytes()
+            fname = filename or source.name
+        elif isinstance(source, bytes):
+            raw = source
+            fname = filename or "attachment.bin"
+        else:
+            raw = source.encode("utf-8")
+            fname = filename or "attachment.txt"
+
+        if not raw:
+            raise ValueError("cannot upload empty file to Slack")
+
+        # Step 1: request an external upload URL (form-urlencoded per Slack spec).
+        step1_params = {"filename": fname, "length": str(len(raw))}
+        step1_body = urllib.parse.urlencode(step1_params).encode("utf-8")
+        step1_headers = {
+            "Authorization": f"Bearer {self.bot_token}",
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+        }
+        step1 = self._request(
+            "files.getUploadURLExternal",
+            lambda: urllib.request.Request(
+                f"{self.base_url}/files.getUploadURLExternal",
+                data=step1_body,
+                headers=step1_headers,
+                method="POST",
+            ),
+        )
+        upload_url = str(step1.get("upload_url") or "").strip()
+        file_id = str(step1.get("file_id") or "").strip()
+        if not upload_url or not file_id:
+            raise RuntimeError("files.getUploadURLExternal: missing upload_url or file_id")
+
+        # Step 2: upload raw bytes to the signed Slack upload URL.
+        up_req = urllib.request.Request(
+            upload_url,
+            data=raw,
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(up_req, timeout=60) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"upload_url returned HTTP {resp.status}")
+                resp.read()
+        except urllib.error.HTTPError as err:
+            body_err = err.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"upload_url failed ({err.code}): {body_err}") from err
+        except urllib.error.URLError as err:
+            raise RuntimeError(f"upload_url transport error: {err}") from err
+
+        # Step 3: complete upload and share into target channel / thread.
+        complete_body: dict[str, Any] = {
+            "files": [{"id": file_id, "title": title or fname}],
+            "channel_id": target.channel,
+        }
+        if target.thread_ts:
+            complete_body["thread_ts"] = target.thread_ts
+        if initial_comment:
+            complete_body["initial_comment"] = initial_comment
+        done = self.post("files.completeUploadExternal", complete_body)
+        return {"posted": True, "file_id": file_id, "filename": fname, "files": done.get("files") or []}
+
     def upload_text_file(
         self,
         channel: str,
@@ -382,37 +466,194 @@ class SlackApi:
         content: str,
         initial_comment: str,
     ) -> dict[str, Any]:
-        global _UPLOAD_SEQ
-        _UPLOAD_SEQ += 1
-        boundary = f"----agent-py-{int(time.time()*1000)}-{_UPLOAD_SEQ}"
-        parts: list[bytes] = []
+        return self.upload_file(
+            SlackTarget(channel=channel, thread_ts=thread_ts),
+            content,
+            filename=filename,
+            title=filename,
+            initial_comment=initial_comment,
+        )
 
-        def add_field(name: str, value: str, fname: str | None = None) -> None:
-            parts.append(f"--{boundary}\r\n".encode("ascii"))
-            if fname:
-                parts.append(
-                    f'Content-Disposition: form-data; name="{name}"; filename="{fname}"\r\n'
-                    f"Content-Type: text/markdown\r\n\r\n".encode("utf-8")
-                )
-            else:
-                parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
-            parts.append(value.encode("utf-8"))
-            parts.append(b"\r\n")
-
-        add_field("file", content, filename)
-        add_field("filename", filename)
-        add_field("channels", channel)
-        if thread_ts:
-            add_field("thread_ts", thread_ts)
-        add_field("initial_comment", initial_comment)
-        parts.append(f"--{boundary}--\r\n".encode("ascii"))
-        body = b"".join(parts)
-        url = f"{self.base_url}/files.uploadV2"
-        headers = {
-            "Authorization": f"Bearer {self.bot_token}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
+    def post_rich(
+        self,
+        target: SlackTarget,
+        text: str = "",
+        *,
+        blocks: list[dict[str, Any]] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        unfurl_links: bool = False,
+        unfurl_media: bool = True,
+    ) -> dict[str, Any]:
+        """Post a rich Slack message with explicit Block Kit `blocks` and/or `attachments`."""
+        fallback = text.strip() or "(rich message)"
+        body: dict[str, Any] = {
+            "channel": target.channel,
+            "text": fallback,
+            "unfurl_links": unfurl_links,
+            "unfurl_media": unfurl_media,
         }
-        return self._request("files.uploadV2", lambda: urllib.request.Request(url, data=body, headers=headers, method="POST"))
+        if target.thread_ts:
+            body["thread_ts"] = target.thread_ts
+        if blocks is not None:
+            body["blocks"] = blocks
+        if attachments is not None:
+            body["attachments"] = attachments
+        data = self.post("chat.postMessage", body)
+        return {"posted": True, "ts": data.get("ts"), "channel": data.get("channel") or target.channel}
+
+    def send_choices(
+        self,
+        target: SlackTarget,
+        question: str,
+        options: list[str],
+        *,
+        addr: str | None = None,
+        action_prefix: str = "agent_choice",
+    ) -> dict[str, Any]:
+        """Post an interactive Block Kit button prompt whose clicks route back via `block_actions`."""
+        clean_q = question.strip()
+        clean_opts = [o.strip() for o in options if o.strip()]
+        if not clean_q:
+            raise ValueError("choices question must not be empty")
+        if len(clean_opts) < 2 or len(clean_opts) > 25:
+            raise ValueError("choices requires between 2 and 25 options")
+        elements: list[dict[str, Any]] = []
+        for idx, opt in enumerate(clean_opts):
+            val_obj: dict[str, Any] = {"index": idx, "label": opt, "question": clean_q[:300]}
+            if addr:
+                val_obj["addr"] = addr
+            val_str = json.dumps(val_obj, separators=(",", ":"), ensure_ascii=False)
+            if len(val_str) > 1950:
+                val_obj["question"] = clean_q[:120]
+                val_str = json.dumps(val_obj, separators=(",", ":"), ensure_ascii=False)[:1950]
+            btn: dict[str, Any] = {
+                "type": "button",
+                "action_id": f"{action_prefix}_{idx}",
+                "text": {"type": "plain_text", "text": opt[:75], "emoji": True},
+                "value": val_str,
+            }
+            if idx == 0:
+                btn["style"] = "primary"
+            elements.append(btn)
+        # Slack actions block allows up to 25 elements per block (keep 5 per row for readability).
+        blocks: list[dict[str, Any]] = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": to_slack_mrkdwn(clean_q)}},
+        ]
+        for start in range(0, len(elements), 5):
+            blocks.append({"type": "actions", "elements": elements[start : start + 5]})
+        return self.post_rich(target, text=clean_q, blocks=blocks)
+
+    def update_choices_resolved(
+        self,
+        channel: str,
+        ts: str,
+        question: str,
+        chosen: str,
+        by_user: str,
+    ) -> dict[str, Any]:
+        """Replace choice buttons with a clean confirmation record after a click."""
+        summary = f"{to_slack_mrkdwn(question)}\n\n✓ *{chosen}* _(chosen by {by_user})_"
+        blocks = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": to_slack_mrkdwn(question)}},
+            {
+                "type": "context",
+                "elements": [{"type": "mrkdwn", "text": f"✓ Selected *{chosen}* by {by_user}"}],
+            },
+        ]
+        return self.update_message(channel, ts, summary, blocks=blocks)
+
+    def update_message(
+        self,
+        channel: str,
+        ts: str,
+        text: str = "",
+        *,
+        blocks: list[dict[str, Any]] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"channel": channel, "ts": ts, "text": text or "(updated)"}
+        if blocks is not None:
+            body["blocks"] = blocks
+        if attachments is not None:
+            body["attachments"] = attachments
+        data = self.post("chat.update", body)
+        return {"updated": True, "ts": data.get("ts") or ts, "channel": channel}
+
+    def delete_message(self, channel: str, ts: str) -> dict[str, Any]:
+        self.post("chat.delete", {"channel": channel, "ts": ts})
+        return {"deleted": True, "ts": ts, "channel": channel}
+
+    def post_ephemeral(
+        self,
+        target: SlackTarget,
+        user_id: str,
+        text: str = "",
+        *,
+        blocks: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "channel": target.channel,
+            "user": user_id,
+            "text": to_slack_mrkdwn(text) if text else "(ephemeral)",
+        }
+        if target.thread_ts:
+            body["thread_ts"] = target.thread_ts
+        if blocks is not None:
+            body["blocks"] = blocks
+        data = self.post("chat.postEphemeral", body)
+        return {"posted": True, "ephemeral": True, "message_ts": data.get("message_ts")}
+
+    def add_reaction(self, channel: str, ts: str, emoji: str) -> dict[str, Any]:
+        clean = emoji.strip().strip(":")
+        if not clean:
+            raise ValueError("emoji name must not be empty")
+        self.post("reactions.add", {"channel": channel, "timestamp": ts, "name": clean})
+        return {"reacted": True, "emoji": clean, "ts": ts}
+
+    def remove_reaction(self, channel: str, ts: str, emoji: str) -> dict[str, Any]:
+        clean = emoji.strip().strip(":")
+        if not clean:
+            raise ValueError("emoji name must not be empty")
+        self.post("reactions.remove", {"channel": channel, "timestamp": ts, "name": clean})
+        return {"unreacted": True, "emoji": clean, "ts": ts}
+
+    def schedule_message(
+        self,
+        target: SlackTarget,
+        post_at: int,
+        text: str,
+        *,
+        blocks: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "channel": target.channel,
+            "post_at": int(post_at),
+            "text": to_slack_mrkdwn(text),
+        }
+        if target.thread_ts:
+            body["thread_ts"] = target.thread_ts
+        if blocks is not None:
+            body["blocks"] = blocks
+        data = self.post("chat.scheduleMessage", body)
+        return {
+            "scheduled": True,
+            "scheduled_message_id": data.get("scheduled_message_id"),
+            "post_at": data.get("post_at") or post_at,
+        }
+
+    def set_thread_status(
+        self,
+        channel: str,
+        thread_ts: str,
+        status: str,
+        *,
+        loading_messages: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"channel_id": channel, "thread_ts": thread_ts, "status": status}
+        if loading_messages:
+            body["loading_messages"] = loading_messages[:10]
+        self.post("assistant.threads.setStatus", body)
+        return {"ok": True, "channel": channel, "thread_ts": thread_ts, "status": status}
 
     def send_rendered(self, target: SlackTarget, text: str) -> dict[str, Any]:
         plan = plan_post(text)
@@ -437,7 +678,7 @@ class SlackApi:
             self.upload_text_file(target.channel, target.thread_ts, filename, plan["full"], plan["lead"])
             return {"posted": True, "file": filename}
         except Exception as exc:
-            print(f"slack: files.uploadV2 failed ({exc}); falling back to chunks", file=sys.stderr)
+            print(f"slack: file upload failed ({exc}); falling back to chunks", file=sys.stderr)
             res = self._post_chunks(target, plan["chunks"])
             res["fallback"] = True
             return res
@@ -482,7 +723,7 @@ class SlackApi:
             self.upload_text_file(target.channel, target.thread_ts, filename, plan["full"], "Full output attached:")
             return {"posted": True, "ts": existing_ts, "file": filename, "updated": True}
         except Exception as exc:
-            print(f"slack: files.uploadV2 failed ({exc}); falling back to chunks", file=sys.stderr)
+            print(f"slack: file upload failed ({exc}); falling back to chunks", file=sys.stderr)
             res = self._post_chunks(target, plan["chunks"][1:])
             res["fallback"] = True
             return res

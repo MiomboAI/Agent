@@ -250,11 +250,15 @@ impl KernelCore {
         self: &Arc<Self>,
         addr: &Address,
         session_id: Option<&str>,
+        allow_steer: bool,
     ) -> Option<TurnInterrupt> {
         let cancel_path = self.layout.cancel_marker_path(addr);
         if cancel_path.exists() {
             let _ = fs::remove_file(&cancel_path);
             return Some(TurnInterrupt::Cancel);
+        }
+        if !allow_steer {
+            return None;
         }
         // Pull any freshly spooled inbox files so an urgent owner steer arrives mid-turn.
         self.enqueue_new_inbox_files();
@@ -268,6 +272,7 @@ impl KernelCore {
                     sp.event.kind == EventKind::Message
                         && !sp.event.ambient
                         && (sp.event.trust == Some(TrustTier::Owner) || !sp.event.from_bot)
+                        && !is_reset_command(&sp.event.text)
                 });
             if should_steer {
                 guard.queues.get_mut(addr).and_then(VecDeque::pop_front)
@@ -330,6 +335,10 @@ impl KernelCore {
         }) {
             eprintln!("kernel: failed appending inbound memory log: {err}");
         }
+        if event.kind == EventKind::Message && !event.ambient && is_reset_command(&event.text) {
+            self.handle_reset_command(event, session_id);
+            return;
+        }
         let (system, prompt) = self.build_turn_prompts(event, session_id.is_none());
         let env = vec![
             (
@@ -379,7 +388,8 @@ impl KernelCore {
         };
         let can_stream =
             !event.addr.is_system() && !event.ambient && event.kind == EventKind::Message;
-        let interrupt_cb = || self.poll_turn_interrupt(&event.addr, session_id);
+        let allow_steer = self.engine.supports_steer();
+        let interrupt_cb = || self.poll_turn_interrupt(&event.addr, session_id, allow_steer);
         let req = TurnRequest {
             system: system.as_deref(),
             prompt: &prompt,
@@ -390,16 +400,34 @@ impl KernelCore {
             poll_interrupt: Some(&interrupt_cb as crate::engine::InterruptCallback<'_>),
         };
 
+        let turn_started = Instant::now();
         let mut outcome = self.engine.run_turn(&req);
+        if let Err(ref err) = outcome {
+            if is_transient_rate_limit(&err.to_string()) {
+                eprintln!(
+                    "kernel: transient rate limit on {}; retrying once after 3s",
+                    event.addr
+                );
+                thread::sleep(Duration::from_secs(3));
+                outcome = self.engine.run_turn(&req);
+            }
+        }
         if let Ok(ref turn) = outcome {
             if strip_think_blocks(&turn.response).trim().is_empty() {
                 outcome = self.engine.run_turn(&req);
             }
         }
+        let turn_duration_ms = turn_started.elapsed().as_millis() as u64;
 
         let used_stream_id = stream_emitted.load(Ordering::Relaxed).then_some(stream_id);
         match outcome {
             Ok(turn) => {
+                let prev_usage = existing.as_ref().and_then(|r| r.usage.as_ref());
+                let merged_usage = turn
+                    .usage
+                    .as_ref()
+                    .map(|u| merge_thread_usage(prev_usage, u, turn_duration_ms))
+                    .or_else(|| prev_usage.cloned());
                 let record = ThreadRecord {
                     addr: event.addr.clone(),
                     session_id: turn
@@ -407,6 +435,7 @@ impl KernelCore {
                         .or_else(|| existing.and_then(|r| r.session_id)),
                     last_model: turn.served_model,
                     updated_ms: now_ms(),
+                    usage: merged_usage,
                 };
                 if let Err(err) = self.threads.save(&record) {
                     eprintln!("kernel: failed saving thread {}: {err}", event.addr);
@@ -428,12 +457,70 @@ impl KernelCore {
             }
             Err(err) => {
                 eprintln!("kernel: turn failed on {}: {err}", event.addr);
+                let failure = format!("(turn failed: {err})");
+                self.log_outbound(
+                    event,
+                    session_id,
+                    existing.as_ref().and_then(|r| r.last_model.as_deref()),
+                    &failure,
+                );
                 if (event.kind == EventKind::Message && !event.ambient) || used_stream_id.is_some()
                 {
-                    self.deliver_reply(event, &format!("(turn failed: {err})"), used_stream_id);
+                    self.deliver_reply(event, &failure, used_stream_id);
                 }
             }
         }
+    }
+
+    /// Append one outbound entry (reply, failure, or control acknowledgement) to the L2 event log.
+    fn log_outbound(
+        &self,
+        event: &Event,
+        session_id: Option<&str>,
+        model: Option<&str>,
+        text: &str,
+    ) {
+        if let Err(err) = self.event_log.append(NewMemoryEntry {
+            addr: &event.addr,
+            direction: LogDirection::Out,
+            kind: event.kind,
+            sender: "agent",
+            trust: None,
+            session_id,
+            model,
+            text,
+            ts_ms: now_ms(),
+        }) {
+            eprintln!("kernel: failed appending outbound memory log: {err}");
+        }
+    }
+
+    /// Handle a `/reset` message: drop this address's engine session without calling the engine.
+    /// Humans with no trust config, owners, and leads may reset; peers and externals may not.
+    fn handle_reset_command(&self, event: &Event, session_id: Option<&str>) {
+        let allowed = match event.trust {
+            Some(TrustTier::Owner | TrustTier::Lead) => true,
+            None => !event.from_bot,
+            Some(TrustTier::Peer | TrustTier::External) => false,
+        };
+        if !allowed {
+            if event.from_bot {
+                return; // never answer bots on control commands (no loops)
+            }
+            let msg = "Only an owner or lead can reset this conversation.";
+            self.log_outbound(event, session_id, None, msg);
+            self.deliver_reply(event, msg, None);
+            return;
+        }
+        let msg = match self.threads.reset_session(&event.addr) {
+            Ok(_) => "Session reset. Your next message starts a fresh conversation.".to_string(),
+            Err(err) => {
+                eprintln!("kernel: /reset failed on {}: {err}", event.addr);
+                format!("(reset failed: {err})")
+            }
+        };
+        self.log_outbound(event, session_id, None, &msg);
+        self.deliver_reply(event, &msg, None);
     }
 
     fn build_turn_prompts(&self, event: &Event, is_first_turn: bool) -> (Option<String>, String) {
@@ -687,6 +774,90 @@ fn push_prompt_hint(hints: &mut Vec<String>, plugin: &PluginInfo) {
     {
         hints.push(format!("- {hint}"));
     }
+}
+
+/// True when a message is the `/reset` control command (case-insensitive, surrounding whitespace ignored).
+fn is_reset_command(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("/reset")
+}
+
+/// Detect transient concurrency/burst rate limits (HTTP 429/503) while excluding permanent quota exhaustion or cancellations.
+fn is_transient_rate_limit(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("cancelled")
+        || lower.contains("quota")
+        || lower.contains("weekly")
+        || lower.contains("billing")
+        || lower.contains("insufficient")
+    {
+        return false;
+    }
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("速率限制")
+        || lower.contains("overloaded")
+        || lower.contains("503")
+}
+
+/// Merge one per-turn plugin `usage` JSON object into cumulative thread telemetry.
+fn merge_thread_usage(
+    prev: Option<&serde_json::Value>,
+    turn_usage: &serde_json::Value,
+    duration_ms: u64,
+) -> serde_json::Value {
+    let get_u64 = |val: Option<&serde_json::Value>, key: &str| -> u64 {
+        val.and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let get_f64 = |val: Option<&serde_json::Value>, key: &str| -> Option<f64> {
+        val.and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_f64)
+    };
+    let turns = get_u64(prev, "turns").saturating_add(1);
+    let last_in = get_u64(Some(turn_usage), "input_tokens");
+    let last_out = get_u64(Some(turn_usage), "output_tokens");
+    let last_cr = get_u64(Some(turn_usage), "cache_read_tokens");
+    let last_cw = get_u64(Some(turn_usage), "cache_write_tokens");
+    let total_in = get_u64(prev, "input_tokens").saturating_add(last_in);
+    let total_out = get_u64(prev, "output_tokens").saturating_add(last_out);
+    let total_cr = get_u64(prev, "cache_read_tokens").saturating_add(last_cr);
+    let total_cw = get_u64(prev, "cache_write_tokens").saturating_add(last_cw);
+    let denom = total_in.saturating_add(total_cr);
+    let cache_hit_pct = (denom > 0 && total_cr > 0)
+        .then(|| ((total_cr as f64 / denom as f64) * 1000.0).round() / 10.0);
+    let last_cost = get_f64(Some(turn_usage), "cost_usd");
+    let prev_cost = get_f64(prev, "cost_usd");
+    let total_cost = match (prev_cost, last_cost) {
+        (Some(a), Some(b)) => Some(((a + b) * 1_000_000.0).round() / 1_000_000.0),
+        (None, Some(b)) => Some((b * 1_000_000.0).round() / 1_000_000.0),
+        (Some(a), None) => Some(a),
+        (None, None) => None,
+    };
+    let mut out = json!({
+        "turns": turns,
+        "input_tokens": total_in,
+        "output_tokens": total_out,
+        "cache_read_tokens": total_cr,
+        "cache_write_tokens": total_cw,
+        "last_input_tokens": last_in,
+        "last_output_tokens": last_out,
+        "last_cache_read_tokens": last_cr,
+        "last_duration_ms": duration_ms,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(pct) = cache_hit_pct {
+            obj.insert("cache_hit_pct".into(), json!(pct));
+        }
+        if let Some(c) = total_cost {
+            obj.insert("cost_usd".into(), json!(c));
+        }
+        if let Some(lc) = last_cost {
+            obj.insert("last_cost_usd".into(), json!(lc));
+        }
+    }
+    out
 }
 
 fn comms_plugin_is_configured(

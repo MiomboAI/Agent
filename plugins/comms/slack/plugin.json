@@ -2,11 +2,12 @@
   "name": "slack",
   "kind": "comms",
   "runtime": "python3",
-  "description": "Zero-dependency Slack Socket Mode comms plugin with full rich formatting (mrkdwn, markdown table blocks, mention-safe chunking, files.uploadV2, bot allowlist one-hop guard, and opt-in liveness lease)",
+  "description": "Zero-dependency Slack Socket Mode comms plugin with full rich messages (Block Kit, interactive choices & block_actions, 3-step file/image uploads, attachments, cached sender names, mid-thread context, reactions, ephemerals, thread thinking status, bot allowlist one-hop guard, and opt-in liveness lease)",
   "entrypoints": {
     "listen": "listen",
     "ctl": "ctl"
   },
+  "prompt_hint": "Slack rich comms (`agent ctl comms slack`): `post <addr> [text] [--blocks-json JSON|@file] [--attachments-json JSON|@file]` (Block Kit cards/tables/images/dividers), `choices <addr> <question> <opt1> <opt2> [...]` (interactive buttons whose clicks return to this thread), `upload <addr> <path> [--title T] [--comment C]` (images/PDFs/files), `react|unreact <addr> <ts> <emoji>`, `update|delete <addr> <ts>`, `ephemeral <addr> <user_id> <text>`, `schedule <addr> <+secs|unix_ts> <text>`.",
   "env": {
     "required": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
     "optional": [
@@ -14,6 +15,7 @@
       "SLACK_OWNER_IDS",
       "SLACK_OWNER_ONLY",
       "SLACK_BOT_ALLOWLIST",
+      "SLACK_DISABLE_STATUS",
       "LIVENESS_CHANNEL_ID",
       "LIVENESS_LEASE_MINUTES",
       "AGENT_NAME",

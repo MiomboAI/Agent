@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import emit_turn, engine_config, first_json_object, read_prompt, run_cli
+from agent_plugin import emit_turn, engine_config, extract_usage, first_json_object, read_prompt, run_cli
 
 cfg = engine_config(__file__)
 prompt = read_prompt()
@@ -31,8 +31,10 @@ if parsed.get("status") != "SUCCESS":
     sys.stderr.write(f"agy status {parsed.get('status')}{detail}\n")
     sys.exit(1)
 
+turn_usage = extract_usage(parsed.get("usage") or parsed.get("stats"))
 emit_turn(
     response=str(parsed.get("response") or ""),
     session_id=parsed.get("conversation_id") or session_id,
     served_model=parsed.get("model") or model,
+    usage=turn_usage,
 )

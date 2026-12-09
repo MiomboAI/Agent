@@ -400,7 +400,7 @@ class TestAllSevenEnginePlugins(unittest.TestCase):
                 ("agy", "AGY_BIN", "--dangerously-skip-permissions", "Gemini 4 Neon (High)",
                  '{"status":"SUCCESS","response":"agy-ok","conversation_id":"c1"}', "agy-ok", "c1"),
                 ("claude", "CLAUDE_BIN", "--allowedTools" if os.geteuid() == 0 else "--dangerously-skip-permissions", "claude-sonnet-5-5",
-                 '{"result":"cl-ok","session_id":"c2","modelUsage":{"claude-sonnet-5-5":{}}}', "cl-ok", "c2"),
+                 '{"type":"result","subtype":"success","is_error":false,"result":"cl-ok","session_id":"c2","modelUsage":{"claude-sonnet-5-5":{}}}', "cl-ok", "c2"),
                 ("codex", "CODEX_BIN", "--dangerously-bypass-approvals-and-sandbox", "gpt-6.2-sol",
                  '{"type":"thread.started","thread_id":"c3"}\n{"type":"item.completed","item":{"type":"agent_message","text":"cx-ok"}}\n', "cx-ok", "c3"),
                 ("pi", "PI_BIN", "--approve", "zai/glm-5.3-flash",
@@ -408,7 +408,7 @@ class TestAllSevenEnginePlugins(unittest.TestCase):
                 ("kimi", "KIMI_BIN", "-p", "kimi-code/k3.1-pro-highspeed",
                  '{"role":"assistant","content":"km-ok"}\n{"type":"session.resume_hint","session_id":"c5"}\n', "km-ok", "c5"),
                 ("grok", "GROK_BIN", "--always-approve", "grok-4.7",
-                 '{"text":"gk-ok","sessionId":"c6","modelUsage":{"grok-4.7":{}}}', "gk-ok", "c6"),
+                 '{"type":"result","subtype":"success","is_error":false,"result":"gk-ok","session_id":"c6","modelUsage":{"grok-4.7":{}}}', "gk-ok", "c6"),
                 ("muse", "MUSE_BIN", "--yolo", "muse-wonder-full-1.0",
                  '{"stream":{"kind":"session","id":"c7"}}\n{"payload_type":"run.terminal.completed","payload":{"terminal":"completed","text":"ms-ok"}}\n', "ms-ok", "c7"),
             ]
@@ -619,7 +619,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
 
             cli_specs = [
                 ("claude", "CLAUDE_BIN", "claude-sonnet-5-5",
-                 '{"result":"claude-done","session_id":"sid-claude-1","modelUsage":{"claude-sonnet-5-5":{}}}'),
+                 '{"type":"result","subtype":"success","is_error":false,"result":"claude-done","session_id":"sid-claude-1","modelUsage":{"claude-sonnet-5-5":{}}}'),
                 ("codex", "CODEX_BIN", "gpt-6.2-sol",
                  '{"type":"thread.started","thread_id":"sid-codex-1"}\\n{"type":"item.completed","item":{"type":"agent_message","text":"codex-done"}}'),
                 ("kimi", "KIMI_BIN", "kimi-code/k3.1-pro-highspeed",
@@ -1402,7 +1402,9 @@ class TestHeartbeatPlugin(unittest.TestCase):
             "broken_plugin_self_repair",
         ):
             self.assertIn(tid, listed)
-        self.assertEqual(len([ln for ln in listed.splitlines() if ln.strip()]), 25)
+        self.assertIn("slack_rich_outbound_all_types", listed)
+        self.assertIn("trust_peer_spoofing_defense", listed)
+        self.assertEqual(len([ln for ln in listed.splitlines() if ln.strip()]), 32)
         out_json = Path(tempfile.mkdtemp(prefix="agent-eval-smoke-")) / "report.json"
         try:
             proc = subprocess.run(
@@ -2041,6 +2043,450 @@ class TestClonePlugin(unittest.TestCase):
                         pass
                 time.sleep(0.3)
             shutil.rmtree(base, ignore_errors=True)
+
+
+class TestSlackRichMessagesAndInteractive(unittest.TestCase):
+    def test_rich_outbound_3step_upload_choices_reactions_and_inbound_enrichment(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
+        import inbound
+        import slack_lib
+
+        calls: list[tuple[str, Any]] = []
+        uploaded_blobs: list[bytes] = []
+
+        class MockSlack(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/api/users.list"):
+                    body = {
+                        "ok": True,
+                        "members": [
+                            {"id": "U0OWNER", "name": "derek", "profile": {"display_name": "Derek"}, "is_bot": False},
+                            {"id": "U0PEER1", "name": "geordi", "profile": {"display_name": "Geordi"}, "is_bot": True},
+                        ],
+                        "response_metadata": {"next_cursor": ""},
+                    }
+                    self._send_json(body)
+                elif self.path.startswith("/api/conversations.replies"):
+                    body = {
+                        "ok": True,
+                        "messages": [
+                            {"ts": "100.1", "user": "U0OWNER", "text": "Deploying release v3.1 to staging."},
+                            {"ts": "100.2", "user": "U0PEER1", "text": "Smoke checks green on staging."},
+                            {"ts": "100.3", "user": "U0OWNER", "text": "<@UBOT> please summarize"},
+                        ],
+                    }
+                    self._send_json(body)
+                elif self.path == "/files/private/notes.txt":
+                    raw = b"DEPLOYMENT_TOKEN=alpha-77\nstatus=ready\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif self.path == "/files/private/no-scope.png":
+                    html = b"<html><body>Sign in to Slack</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                else:
+                    self._send_json({"ok": False, "error": "not_found"}, status=404)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                if self.path == "/upload-target":
+                    uploaded_blobs.append(raw)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"OK")
+                    return
+                method = self.path.removeprefix("/api/")
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                payload: Any = json.loads(raw.decode("utf-8")) if "json" in ctype and raw else raw.decode("utf-8")
+                calls.append((method, payload))
+                if method == "files.getUploadURLExternal":
+                    host, port = self.server.server_address
+                    self._send_json({
+                        "ok": True,
+                        "upload_url": f"http://{host}:{port}/upload-target",
+                        "file_id": "F_EXT_001",
+                    })
+                elif method == "files.completeUploadExternal":
+                    self._send_json({"ok": True, "files": [{"id": "F_EXT_001"}]})
+                elif method == "chat.postMessage":
+                    self._send_json({"ok": True, "ts": "200.5", "channel": payload.get("channel")})
+                elif method == "chat.update":
+                    self._send_json({"ok": True, "ts": payload.get("ts")})
+                elif method == "chat.delete":
+                    self._send_json({"ok": True})
+                elif method == "chat.postEphemeral":
+                    self._send_json({"ok": True, "message_ts": "200.9"})
+                elif method == "chat.scheduleMessage":
+                    self._send_json({"ok": True, "scheduled_message_id": "Q_SCHED_1", "post_at": payload.get("post_at")})
+                elif method in ("reactions.add", "reactions.remove", "assistant.threads.setStatus"):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"ok": False, "error": "unknown_method"})
+
+            def _send_json(self, obj: dict[str, Any], status: int = 200) -> None:
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockSlack)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-slack-rich-"))
+        try:
+            host, port = srv.server_address
+            base_url = f"http://{host}:{port}/api"
+            api = slack_lib.SlackApi("xoxb-test", base_url=base_url)
+            target = slack_lib.SlackTarget("C0BRIDGE", "100.1")
+
+            # 1) 3-step file upload via files.getUploadURLExternal + completeUploadExternal
+            report_file = root / "report.md"
+            report_file.write_text("# Audit\nAll 11 agents healthy.\n", encoding="utf-8")
+            up_res = api.upload_file(target, report_file, title="Fleet Audit", initial_comment="Attached report")
+            self.assertEqual(up_res["file_id"], "F_EXT_001")
+            self.assertEqual(uploaded_blobs[-1], b"# Audit\nAll 11 agents healthy.\n")
+            methods = [m for m, _ in calls]
+            self.assertIn("files.getUploadURLExternal", methods)
+            self.assertIn("files.completeUploadExternal", methods)
+
+            # 2) Rich Block Kit post, choices, react/unreact, update, delete, ephemeral, schedule, status
+            api.post_rich(
+                target,
+                "Status summary",
+                blocks=[{"type": "header", "text": {"type": "plain_text", "text": "Fleet Health"}}],
+                attachments=[{"color": "#36a64f", "text": "11/11 online"}],
+            )
+            api.send_choices(target, "Ship v3.1 now?", ["Approve", "Hold"], addr="slack:channel:C0BRIDGE:100.1")
+            api.add_reaction("C0BRIDGE", "200.5", ":white_check_mark:")
+            api.remove_reaction("C0BRIDGE", "200.5", "white_check_mark")
+            api.update_message("C0BRIDGE", "200.5", "Updated")
+            api.post_ephemeral(target, "U0OWNER", "Only visible to Derek")
+            api.schedule_message(target, int(time.time()) + 300, "Scheduled reminder")
+            api.set_thread_status("C0BRIDGE", "100.1", "Thinking...", loading_messages=["Checking fleet..."])
+            api.delete_message("C0BRIDGE", "200.5")
+
+            # Verify choices button payload round-trips through route_slack_interaction!
+            choice_post = next(p for m, p in calls if m == "chat.postMessage" and any(b.get("type") == "actions" for b in p.get("blocks") or []))
+            btn_val = choice_post["blocks"][1]["elements"][0]["value"]
+            user_cache = inbound.SlackUserCache(api)
+            user_cache.refresh_bulk()
+            act_payload = {
+                "type": "block_actions",
+                "user": {"id": "U0OWNER", "name": "derek"},
+                "channel": {"id": "C0BRIDGE"},
+                "message": {"ts": "200.5", "thread_ts": "100.1"},
+                "actions": [{"type": "button", "action_id": "agent_choice_0", "action_ts": "201.1", "text": {"text": "Approve"}, "value": btn_val}],
+            }
+            routed_act = inbound.route_slack_interaction(
+                act_payload, "UBOT", "C0BRIDGE", set(), owner_ids={"U0OWNER"}, user_cache=user_cache
+            )
+            self.assertIsNotNone(routed_act)
+            act_ev, act_meta = routed_act
+            self.assertEqual(act_ev["addr"], "slack:channel:C0BRIDGE:100.1")
+            self.assertEqual(act_ev["trust"], "owner")
+            self.assertIn("Approve", act_ev["text"])
+            self.assertTrue(act_meta["is_choice"])
+
+            # 3) Inbound enrichment: resolved sender, mention annotation, private file download + missing-scope fallback,
+            #    attachment & Block Kit table/image extraction, AND first-mention mid-thread context!
+            raw_ev = {
+                "type": "app_mention",
+                "user": "U0OWNER",
+                "channel": "C0BRIDGE",
+                "ts": "100.3",
+                "thread_ts": "100.1",
+                "text": "<@UBOT> check <@U0PEER1>'s update",
+                "files": [
+                    {"id": "F1", "name": "notes.txt", "mimetype": "text/plain", "size": 39, "url_private_download": f"http://{host}:{port}/files/private/notes.txt"},
+                    {"id": "F2", "name": "shot.png", "mimetype": "image/png", "size": 500, "permalink": "https://slack.test/shot.png", "url_private_download": f"http://{host}:{port}/files/private/no-scope.png"},
+                ],
+                "attachments": [{"title": "PR #44", "title_link": "https://github.com/MiomboAI/Agent/pull/44", "text": "Rich Slack"}],
+                "blocks": [{"type": "image", "image_url": "https://img.test/chart.png", "alt_text": "latency chart"}],
+            }
+            routed = slack_lib.route_slack_event(raw_ev, "UBOT", "C0BRIDGE", set(), owner_ids={"U0OWNER"})
+            self.assertIsNotNone(routed)
+            norm, _, _ = routed
+            inbound.enrich_inbound_event(norm, raw_ev, root=root, api=api, user_cache=user_cache, bot_token="xoxb-test")
+            self.assertEqual(norm["sender"], "Derek (U0OWNER)")
+            self.assertEqual(norm["trust"], "owner")
+            self.assertIn("<@U0PEER1|Geordi>", norm["text"])
+            self.assertIn("DEPLOYMENT_TOKEN=alpha-77", norm["text"])
+            self.assertIn("files:read", norm["text"])
+            self.assertIn("PR #44", norm["text"])
+            self.assertIn("https://img.test/chart.png", norm["text"])
+            self.assertIn("Deploying release v3.1 to staging.", norm["text"])
+            # Downloaded file must exist with mode 0600
+            dl_files = list((root / "state" / "attachments" / "slack").glob("*-notes.txt"))
+            self.assertEqual(len(dl_files), 1)
+            self.assertEqual(dl_files[0].stat().st_mode & 0o777, 0o600)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
+    def test_workers_resolve_subagent_defaults_and_cross_engine_isolation(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("workers_ctl_mod", str(REPO / "plugins" / "workers" / "ctl"))
+        spec = importlib.util.spec_from_loader("workers_ctl_mod", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-subagent-"))
+        saved = {k: os.environ.get(k) for k in ("AGENT_ENGINE", "SUBAGENT_ENGINE", "SUBAGENT_MODEL", "SUBAGENT_EFFORT")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            (root / ".env").write_text(
+                "AGENT_ENGINE=claude\n"
+                "SUBAGENT_MODEL=claude-opus-5-5\n"
+                "SUBAGENT_EFFORT=xhigh\n",
+                encoding="utf-8",
+            )
+            # `auto` resolves to claude + inherits SUBAGENT_MODEL & SUBAGENT_EFFORT
+            eng, mdl, eff = mod.resolve_subagent_defaults(root, "auto", None, None)
+            self.assertEqual((eng, mdl, eff), ("claude", "claude-opus-5-5", "xhigh"))
+            # Explicit matching engine inherits SUBAGENT_* too
+            eng2, mdl2, eff2 = mod.resolve_subagent_defaults(root, "claude", None, None)
+            self.assertEqual((eng2, mdl2, eff2), ("claude", "claude-opus-5-5", "xhigh"))
+            # Explicit flags always win
+            eng3, mdl3, eff3 = mod.resolve_subagent_defaults(root, "claude", "claude-haiku", "low")
+            self.assertEqual((eng3, mdl3, eff3), ("claude", "claude-haiku", "low"))
+            # Cross-engine spawn MUST NOT inherit claude's SUBAGENT_MODEL!
+            eng4, mdl4, eff4 = mod.resolve_subagent_defaults(root, "codex", None, None)
+            self.assertEqual((eng4, mdl4, eff4), ("codex", None, None))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_extract_and_merge_usage_handles_all_cli_shapes(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "lib"))
+        import agent_plugin
+
+        u_pi = agent_plugin.extract_usage({"input": 800, "output": 120, "cacheRead": 600, "cost": {"total": 0.0012}})
+        self.assertEqual(u_pi, {"input_tokens": 800, "output_tokens": 120, "cache_read_tokens": 600, "cost_usd": 0.0012})
+        u_claude = agent_plugin.extract_usage(
+            {"input_tokens": 500, "output_tokens": 200, "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 300},
+            cost_usd=0.015,
+        )
+        self.assertEqual(
+            u_claude,
+            {"input_tokens": 500, "output_tokens": 200, "cache_read_tokens": 4000, "cache_write_tokens": 300, "cost_usd": 0.015},
+        )
+        acc: dict[str, Any] = {}
+        agent_plugin.merge_usage(acc, u_pi)
+        agent_plugin.merge_usage(acc, u_claude)
+        self.assertEqual(acc["input_tokens"], 1300)
+        self.assertEqual(acc["cache_read_tokens"], 4600)
+        self.assertAlmostEqual(acc["cost_usd"], 0.0162, places=6)
+
+    def test_kimi_plugin_surfaces_real_session_error_on_failure(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-kimi-err-"))
+        try:
+            sess_root = root / "kimi_sessions"
+            wd = sess_root / "wd_demo_1234"
+            sess = wd / "session_fail_1"
+            (sess / "agents" / "main").mkdir(parents=True)
+            now_ms = int(time.time() * 1000)
+            (sess / "state.json").write_text(
+                json.dumps({"id": "session_fail_1", "cwd": str(root), "updatedAt": now_ms, "lastTurnReason": "failed"}),
+                encoding="utf-8",
+            )
+            (sess / "agents" / "main" / "wire.jsonl").write_text(
+                json.dumps({
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "error": {
+                        "name": "APIProviderQuotaExhaustedError",
+                        "message": "You've reached your weekly (7-day) usage limit.",
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            fake_kimi = root / "fake_kimi.py"
+            fake_kimi.write_text(
+                "#!/usr/bin/env python3\nimport sys\n"
+                "print('{\"role\":\"meta\",\"type\":\"system.version\",\"version\":\"2.8.1\"}')\n"
+                "sys.stderr.write('error: failed to run prompt: Prompt turn ended with reason: failed\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_kimi.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "KIMI_BIN": str(fake_kimi),
+                "KIMI_SESSIONS_DIR": str(sess_root),
+                "AGENT_WORKDIR": str(root),
+            })
+            proc = subprocess.run(
+                [str(REPO / "plugins" / "engines" / "kimi" / "run")],
+                input="hello",
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("APIProviderQuotaExhaustedError", proc.stderr)
+            self.assertIn("weekly (7-day) usage limit", proc.stderr)
+            self.assertNotIn("Prompt turn ended with reason: failed", proc.stderr)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_cli_plugins_surface_upstream_error_as_last_stderr_line(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-cli-err-"))
+        try:
+            # agy-style: exit 3 with a single JSON result whose `error` holds the real reason.
+            fake_agy = root / "fake_agy.py"
+            fake_agy.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "print(json.dumps({'conversation_id': 'c1', 'status': 'ERROR', 'response': '', "
+                "'error': 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h6m8s.', "
+                "'usage': {'input_tokens': 0}, 'finished_reason': 'error', 'pad': 'x' * 900}))\n"
+                "sys.exit(3)\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            # pi-style streaming: assistant message_end carrying stopReason=error + errorMessage, then exit 1.
+            fake_pi = root / "fake_pi.py"
+            fake_pi.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\n"
+                "print(json.dumps({'type': 'session', 'id': 's1'}))\n"
+                "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [], "
+                "'stopReason': 'error', 'errorMessage': '429: account rate limit reached'}}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_pi.chmod(0o755)
+            env = os.environ.copy()
+            env.update({"AGY_BIN": str(fake_agy), "PI_BIN": str(fake_pi), "AGENT_WORKDIR": str(root)})
+            for engine, needle in (("agy", "Individual quota reached"), ("pi", "account rate limit reached")):
+                proc = subprocess.run(
+                    [str(REPO / "plugins" / "engines" / engine / "run")],
+                    input="hello", env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, engine)
+                last = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()][-1]
+                self.assertIn(needle, last, f"{engine}: last stderr line was {last!r}")
+                self.assertLess(len(last), 520, engine)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_slack_slash_reset_routing_and_thread_session_hash(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
+        import inbound
+
+        dm = inbound.route_slack_slash_command(
+            {"command": "/reset", "text": "", "user_id": "U0OWNER", "user_name": "derek", "channel_id": "D0ABC", "trigger_id": "t1"},
+            "C0BRIDGE", owner_ids={"U0OWNER"},
+        )
+        self.assertEqual((dm["addr"], dm["text"], dm["trust"], dm["ambient"]), ("slack:dm:D0ABC", "/reset", "owner", False))
+        ch = inbound.route_slack_slash_command(
+            {"command": "/reset", "user_id": "U0RANDOM", "channel_id": "C0BRIDGE"}, "C0BRIDGE", owner_ids={"U0OWNER"},
+        )
+        self.assertEqual((ch["addr"], ch["trust"]), ("slack:channel:C0BRIDGE", "external"))
+        self.assertIsNone(inbound.route_slack_slash_command(
+            {"command": "/reset", "user_id": "U0RANDOM", "channel_id": "C0X"}, None, owner_ids={"U0OWNER"}, owner_only=True,
+        ))
+
+        # Thread-file naming must match the kernel's 64-bit FNV-1a (`fnv1a_hex`).
+        self.assertEqual(inbound._fnv1a_hex(""), "cbf29ce484222325")
+        self.assertEqual(inbound._fnv1a_hex("a"), "af63dc4c8601ec8c")
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-hash-"))
+        try:
+            addr = "slack:channel:C1:111.1"
+            tdir = root / "state" / "threads"
+            tdir.mkdir(parents=True)
+            self.assertFalse(inbound._thread_has_session(root, addr))
+            (tdir / f"{inbound._fnv1a_hex(addr)}.json").write_text(json.dumps({"addr": addr, "session_id": "s1"}))
+            self.assertTrue(inbound._thread_has_session(root, addr))
+            (tdir / f"{inbound._fnv1a_hex(addr)}.json").write_text(json.dumps({"addr": addr, "session_id": None}))
+            self.assertFalse(inbound._thread_has_session(root, addr), "after /reset the thread re-hydrates")
+            self.assertTrue(inbound._is_control_command(" /Reset "))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_engine_plugins_stream_partials_only_when_kernel_requests(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-stream-"))
+        try:
+            words = ["The ", "sea ", "rolls ", "in ", "long ", "slow ", "swells."]
+            grok_fake = root / "fake_grok.py"
+            grok_fake.write_text(
+                "#!/usr/bin/env python3\nimport json, sys, time\n"
+                f"words = {words!r}\n"
+                "print(json.dumps({'type': 'stream_event', 'event': {'type': 'message_start'}}), flush=True)\n"
+                "for w in words:\n"
+                "    print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': w}}}), flush=True)\n"
+                "    time.sleep(0.12)\n"
+                "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': ''.join(words), "
+                "'session_id': 'g-1', 'usage': {'input_tokens': 10, 'output_tokens': 7}, 'total_cost_usd': 0.001, 'modelUsage': {'grok-4.7-build': {}}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            grok_fake.chmod(0o755)
+            pi_fake = root / "fake_pi.py"
+            pi_fake.write_text(
+                "#!/usr/bin/env python3\nimport json, time\n"
+                f"words = {words!r}\n"
+                "print(json.dumps({'type': 'session', 'id': 'p-1'}), flush=True)\n"
+                "print(json.dumps({'type': 'message_start', 'message': {'role': 'assistant'}}), flush=True)\n"
+                "for w in words:\n"
+                "    print(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': w}}), flush=True)\n"
+                "    time.sleep(0.12)\n"
+                "print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': ''.join(words)}]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            pi_fake.chmod(0o755)
+            base = os.environ.copy()
+            for k in ("AGENT_MODEL", "AGENT_EFFORT", "AGENT_SESSION_ID", "AGENT_STREAM"):
+                base.pop(k, None)
+            muse_fake = root / "fake_muse.py"
+            muse_fake.write_text(
+                "#!/usr/bin/env python3\nimport json, time\n"
+                f"words = {words!r}\n"
+                "print(json.dumps({'stream': {'kind': 'session', 'id': 'm-1'}}), flush=True)\n"
+                "for w in words:\n"
+                "    print(json.dumps({'payload_type': 'run.output.delta', 'payload': {'text': w}, 'stream': {'kind': 'run', 'id': 'r'}}), flush=True)\n"
+                "    time.sleep(0.12)\n"
+                "print(json.dumps({'payload_type': 'run.terminal.completed', 'payload': {'terminal': 'completed', 'text': ''.join(words)}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            muse_fake.chmod(0o755)
+            base.update({"GROK_BIN": str(grok_fake), "PI_BIN": str(pi_fake), "MUSE_BIN": str(muse_fake), "AGENT_WORKDIR": str(root)})
+            for engine in ("grok", "pi", "muse"):
+                run = str(REPO / "plugins" / "engines" / engine / "run")
+                streamed = subprocess.run([run], input="hi", env={**base, "AGENT_STREAM": "1"}, capture_output=True, text=True, check=True)
+                lines = [json.loads(ln) for ln in streamed.stdout.splitlines() if ln.strip()]
+                partials = [ln["partial"] for ln in lines if "partial" in ln]
+                self.assertGreaterEqual(len(partials), 2, f"{engine}: expected several live partials, got {partials}")
+                self.assertTrue(all(b.startswith(a) for a, b in zip(partials, partials[1:])), f"{engine}: partials must be cumulative")
+                self.assertEqual(lines[-1]["response"], "".join(words), engine)
+                quiet = subprocess.run([run], input="hi", env=base, capture_output=True, text=True, check=True)
+                self.assertNotIn('"partial"', quiet.stdout, f"{engine}: no partials without AGENT_STREAM")
+                self.assertEqual(json.loads(quiet.stdout)["response"], "".join(words), engine)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == "__main__":
