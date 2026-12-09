@@ -1,8 +1,9 @@
-//! Multicall CLI: `boot`, `kernel`, `ctl`, `plugin`, `plugins`, `selftest`.
+//! Multicall CLI: `boot`, `kernel`, `turn`, `ctl`, `plugin`, `plugins`, `selftest`.
 
+use agent::api_engine::{ApiEngine, ApiProtocol};
 use agent::boot::{run_bootloader, BootConfig};
 use agent::ctl::run_ctl;
-use agent::engine::{resolve_engine, EngineMode, MockEngine};
+use agent::engine::{resolve_engine, Engine, EngineMode, MockEngine, TurnInterrupt, TurnRequest};
 use agent::error::{Error, Result};
 use agent::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
 use agent::store::{
@@ -11,12 +12,20 @@ use agent::store::{
 };
 use serde_json::json;
 use std::fs;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const WORKER_SYSTEM_PROMPT: &str = "\
+You are a focused worker subagent executing one delegated task in the current working directory.
+- Tool (`bash`): chain inspect/edit/verify steps into compound commands; batch independent commands in parallel calls; verify all changes before finishing.
+- Stay strictly scoped to the delegated brief; do not spawn nested LLM workers unless explicitly requested.
+- Reply concisely with exact outcomes, verified test/command results, and modified file paths.";
 
 fn main() -> ExitCode {
     let layout = Layout::from_env();
@@ -68,6 +77,7 @@ fn dispatch(layout: &Layout, args: &[String]) -> Result<ExitCode> {
             run_ctl(layout, rest)?;
             Ok(ExitCode::SUCCESS)
         }
+        "turn" => run_turn_cmd(layout, rest),
         "plugin" => run_comms_plugin(layout, rest),
         "plugins" => {
             let engines: Vec<_> = discover_plugins(layout, PluginKind::Engine)
@@ -102,6 +112,109 @@ fn dispatch(layout: &Layout, args: &[String]) -> Result<ExitCode> {
             usage()
         ))),
     }
+}
+
+fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
+    let raw_proto = args
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("AGENT_ENGINE").ok())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let protocol = match raw_proto.as_str() {
+        "openai" => ApiProtocol::OpenAi,
+        "anthropic" => ApiProtocol::Anthropic,
+        other => {
+            return Err(Error::msg(format!(
+                "usage: agent turn <openai|anthropic> (got {other:?})"
+            )));
+        }
+    };
+
+    let mut prompt = String::new();
+    std::io::stdin()
+        .read_to_string(&mut prompt)
+        .map_err(|err| Error::io("reading prompt from stdin", err))?;
+    if prompt.trim().is_empty() {
+        return Err(Error::msg(
+            "agent turn requires a non-empty prompt on stdin",
+        ));
+    }
+
+    let engine = ApiEngine::from_env(layout, protocol)?;
+    let workdir = std::env::var("AGENT_WORKDIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| layout.root().to_path_buf()));
+    let session_id = std::env::var("AGENT_SESSION_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let needs_system = session_id
+        .as_deref()
+        .is_none_or(|sid| engine.session_needs_system(sid));
+    let system_prompt = needs_system.then(|| {
+        std::env::var("AGENT_SYSTEM_PROMPT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| WORKER_SYSTEM_PROMPT.to_string())
+    });
+
+    let current_exe = std::env::current_exe()
+        .unwrap_or_else(|_| PathBuf::from("agent"))
+        .display()
+        .to_string();
+    let run_bin = layout.run_bin_dir();
+    let path_env = match std::env::var("PATH") {
+        Ok(existing) if !existing.is_empty() && run_bin.is_dir() => {
+            let bin_str = run_bin.display().to_string();
+            if existing.split(':').any(|p| p == bin_str) {
+                existing
+            } else {
+                format!("{bin_str}:{existing}")
+            }
+        }
+        Ok(existing) => existing,
+        Err(_) => run_bin.display().to_string(),
+    };
+    let env = vec![
+        ("AGENT_ROOT".into(), layout.root().display().to_string()),
+        ("AGENT_WORKDIR".into(), workdir.display().to_string()),
+        ("AGENT_BIN".into(), current_exe),
+        ("PATH".into(), path_env),
+    ];
+
+    let stop = register_signals()?;
+    let interrupt_cb = || {
+        stop.load(Ordering::Relaxed)
+            .then_some(TurnInterrupt::Cancel)
+    };
+    let req = TurnRequest {
+        system: system_prompt.as_deref(),
+        prompt: &prompt,
+        session_id: session_id.as_deref(),
+        workdir: &workdir,
+        env: &env,
+        on_delta: None,
+        poll_interrupt: Some(&interrupt_cb as agent::engine::InterruptCallback<'_>),
+    };
+
+    let result = engine.run_turn(&req)?;
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "response": result.response,
+            "session_id": result.session_id,
+            "served_model": result.served_model,
+            "usage": result.usage,
+        }))?
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
@@ -214,6 +327,7 @@ fn usage() -> &'static str {
      Commands:\n  \
        boot [--mock]                  Run Layer 0 watchdog supervising bin/current kernel\n  \
        kernel [--mock]                Run the file-spool microkernel\n  \
+       turn <openai|anthropic>        Run one native API engine turn (stdin prompt → stdout JSON)\n  \
        plugin <comms> [args...]       Run a comms plugin's `listen` entrypoint\n  \
        plugins                        List discovered engine, comms, and tool plugins (JSON)\n  \
        ctl <subcommand>               Control spools, timers, reload, promote, or plugin ctl\n  \

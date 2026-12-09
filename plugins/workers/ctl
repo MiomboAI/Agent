@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 import time
@@ -50,6 +51,7 @@ from agent_plugin import (
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ENGINE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+NATIVE_ENGINES = ("openai", "anthropic")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
@@ -139,6 +141,8 @@ def plugin_search_dirs(root: Path) -> list[Path]:
 
 
 def discover_engine_names(root: Path) -> list[str]:
+    if os.environ.get("AGENT_WORKERS_NATIVE_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        return []
     names: set[str] = set()
     for base in plugin_search_dirs(root):
         eng_dir = base / "engines"
@@ -151,18 +155,44 @@ def discover_engine_names(root: Path) -> list[str]:
     return sorted(names)
 
 
+def resolve_agent_bin(root: Path) -> str:
+    for candidate in (
+        os.environ.get("AGENT_BIN", "").strip(),
+        str(root / "run" / "bin" / "agent"),
+        str(root / "bin" / "current"),
+    ):
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("agent")
+    if found:
+        return found
+    raise ValueError("native worker requires `agent` binary (set AGENT_BIN or install on PATH)")
+
+
 def find_engine_entrypoint(root: Path, engine: str) -> Path | None:
     clean = engine.strip().lower()
-    if clean in ("shell", "pty"):
+    if clean in ("shell", "pty") or clean in NATIVE_ENGINES:
         return None
     if not ENGINE_RE.match(clean):
         raise ValueError(f"invalid engine name: {engine!r}")
+    if os.environ.get("AGENT_WORKERS_NATIVE_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        available = list(NATIVE_ENGINES) + ["shell", "pty"]
+        raise ValueError(f"external engine plugin disabled in native-only mode: {clean} (available: {', '.join(available)})")
     for base in plugin_search_dirs(root):
         candidate = base / "engines" / clean / "run"
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
-    available = discover_engine_names(root) + ["shell", "pty"]
+    available = discover_engine_names(root) + list(NATIVE_ENGINES) + ["shell", "pty"]
     raise ValueError(f"engine plugin not found: {clean} (available: {', '.join(available)})")
+
+
+def find_engine_command(root: Path, engine: str) -> list[str] | Path | None:
+    clean = engine.strip().lower()
+    if clean in ("shell", "pty"):
+        return None
+    if clean in NATIVE_ENGINES:
+        return [resolve_agent_bin(root), "turn", clean]
+    return find_engine_entrypoint(root, clean)
 
 
 def read_tail_text(path: Path, max_bytes: int = 128 * 1024) -> str:
@@ -195,7 +225,7 @@ def resolve_subagent_defaults(
     resolved = engine.strip().lower()
     if resolved in ("auto", "default"):
         resolved = sub_engine or front_engine
-        if not resolved or resolved in ("openai", "anthropic", "command"):
+        if not resolved or resolved == "command":
             avail = discover_engine_names(root)
             if not avail:
                 raise ValueError("workers: `auto` engine requires SUBAGENT_ENGINE or an installed engine plugin")
@@ -230,8 +260,12 @@ def build_worker_env(
     session_id: str | None,
     worker_name: str | None = None,
     notify_addr: str | None = None,
+    engine: str | None = None,
 ) -> dict[str, str]:
     load_env(root)
+    front_engine = os.environ.get("AGENT_ENGINE", "").strip().lower()
+    front_model = os.environ.get("AGENT_MODEL", "").strip()
+    front_effort = os.environ.get("AGENT_EFFORT", "").strip()
     env = os.environ.copy()
     for key in SCRUB_FRONTEND_ENV:
         env.pop(key, None)
@@ -248,6 +282,20 @@ def build_worker_env(
         cur_path = env.get("PATH", "")
         if str(run_bin) not in (cur_path.split(":") if cur_path else []):
             env["PATH"] = f"{run_bin}:{cur_path}" if cur_path else str(run_bin)
+
+    clean_engine = (engine or "").strip().lower()
+    if clean_engine in NATIVE_ENGINES:
+        if front_engine == clean_engine:
+            if not model and front_model:
+                model = front_model
+            if not effort and front_effort:
+                effort = front_effort
+        else:
+            # Prevent cross-engine `.env` front-end AGENT_MODEL/EFFORT from leaking into `agent turn`.
+            if not model:
+                env["AGENT_MODEL"] = ""
+            if not effort:
+                env["AGENT_EFFORT"] = ""
 
     for key, val in (("AGENT_MODEL", model), ("AGENT_EFFORT", effort), ("AGENT_SESSION_ID", session_id)):
         if val:
@@ -383,7 +431,7 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
         root, engine, opts["model"], opts["effort"]
     )
     prompt = resolve_prompt(opts, prompt_parts, engine=engine)
-    find_engine_entrypoint(root, engine)
+    find_engine_command(root, engine)
 
     name = opts["name"] or f"{engine}-{now_ms() % 100000:05d}-{secrets.token_hex(2)}"
     wdir = worker_dir(root, name)
@@ -445,6 +493,7 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
         session_id=opts["session"],
         worker_name=name,
         notify_addr=notify_addr,
+        engine=engine,
     )
     proc = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "_run", "--root", str(root.resolve()), name],
@@ -548,6 +597,7 @@ def cmd_internal_run(args: list[str]) -> None:
             session_id=meta.get("session_id"),
             worker_name=name,
             notify_addr=notify_addr,
+            engine=engine,
         )
         if engine == "pty":
             rc, parsed, stderr_text = runner.execute_pty(
@@ -566,7 +616,7 @@ def cmd_internal_run(args: list[str]) -> None:
             )
         else:
             rc, parsed, stderr_text = runner.execute_engine(
-                entrypoint=find_engine_entrypoint(root, engine),
+                entrypoint=find_engine_command(root, engine),
                 prompt=prompt,
                 cwd=cwd,
                 env=env,
@@ -671,13 +721,20 @@ def cmd_run(root: Path, args: list[str]) -> None:
         root, engine, opts["model"], opts["effort"]
     )
     prompt = resolve_prompt(opts, positional[1:], engine=engine)
-    entrypoint = find_engine_entrypoint(root, engine)
+    entrypoint = find_engine_command(root, engine)
     cwd = str(Path(opts["cwd"] or os.getcwd()).resolve())
     if not Path(cwd).is_dir():
         raise ValueError(f"--cwd directory does not exist: {cwd}")
 
     runner = _load_runner()
-    env = build_worker_env(root=root, cwd=cwd, model=opts["model"], effort=opts["effort"], session_id=opts["session"])
+    env = build_worker_env(
+        root=root,
+        cwd=cwd,
+        model=opts["model"],
+        effort=opts["effort"],
+        session_id=opts["session"],
+        engine=engine,
+    )
     t0 = time.monotonic()
     rc, parsed, stderr_text = runner.execute_engine(
         entrypoint=entrypoint, prompt=prompt, cwd=cwd, env=env, timeout_secs=opts["timeout"]
@@ -905,6 +962,65 @@ def cmd_kill(root: Path, args: list[str]) -> None:
     emit_json({"killed": True, "was_live": was_live, "name": name, "pid": pid})
 
 
+def cmd_wait(root: Path, args: list[str]) -> None:
+    names: list[str] = []
+    timeout_secs = 300
+    i = 0
+    while i < len(args):
+        if args[i] == "--timeout" and i + 1 < len(args):
+            timeout_secs = max(1, int(args[i + 1]))
+            i += 2
+        elif args[i].startswith("-"):
+            raise ValueError(f"unknown option: {args[i]}")
+        else:
+            names.append(args[i])
+            i += 1
+    if not names:
+        raise ValueError("usage: agent ctl workers wait <name...> [--timeout SECS]")
+    for n in names:
+        load_worker(root, n)
+
+    deadline = time.monotonic() + float(timeout_secs)
+    terminal = {"completed", "failed", "killed", "exited"}
+    states: dict[str, dict[str, Any]] = {}
+    while True:
+        all_done = True
+        for n in names:
+            wdir, _, raw_meta = load_worker(root, n)
+            meta = _enrich_live_meta(raw_meta)
+            states[n] = {"meta": meta, "wdir": wdir}
+            if meta.get("state") not in terminal and meta.get("status") not in terminal:
+                all_done = False
+        if all_done or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+
+    results: list[dict[str, Any]] = []
+    for n in names:
+        meta = states[n]["meta"]
+        wdir = states[n]["wdir"]
+        resp = ""
+        rpath = wdir / "result.json"
+        if rpath.is_file():
+            try:
+                resp = str(json.loads(rpath.read_text(encoding="utf-8")).get("response") or "")
+            except Exception:
+                resp = ""
+        if len(resp) > 4000:
+            resp = resp[:4000] + "\n…(truncated; run `agent ctl workers read` for full output)"
+        results.append({
+            "name": n,
+            "engine": meta.get("engine"),
+            "status": meta.get("status"),
+            "state": meta.get("state"),
+            "exit_code": meta.get("exit_code"),
+            "duration_ms": meta.get("duration_ms"),
+            "error": meta.get("error"),
+            "response": resp,
+        })
+    emit_json({"all_done": all_done, "timed_out": not all_done, "workers": results})
+
+
 def usage() -> str:
     return (
         "Usage: agent ctl workers <command> [args]\n"
@@ -916,6 +1032,7 @@ def usage() -> str:
         "  list  [--running | --blocked | --done]\n"
         "  peek  <name> [--lines N] [--raw]\n"
         "  read  <name>\n"
+        "  wait  <name...> [--timeout SECS]\n"
         "  send  <name> [text...] [--no-enter] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]\n"
         "  kill  <name>\n"
     )
@@ -927,6 +1044,7 @@ COMMANDS = {
     "list": cmd_list,
     "peek": cmd_peek,
     "read": cmd_read,
+    "wait": cmd_wait,
     "send": cmd_send,
     "kill": cmd_kill,
 }

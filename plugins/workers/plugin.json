@@ -15,5 +15,5 @@
     "send",
     "kill"
   ],
-  "prompt_hint": "Workers (`agent ctl workers spawn|run|list|peek|read|send|kill`): detached long/parallel/PTY jobs; wakes inbox on block/done (`--help` for flags)."
+  "prompt_hint": "Workers (`agent ctl workers spawn|run|list|peek|read|wait|send|kill`): detached `shell`/`pty` jobs or parallel `auto` subagents (`wait <names...>` joins them); wakes inbox on block/done. Do quick edits directly; delegate long, interactive PTY, or large parallel work (`--help` for flags)."
 }

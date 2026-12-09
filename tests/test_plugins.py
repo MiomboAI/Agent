@@ -2548,6 +2548,109 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_native_openai_workers_run_spawn_and_cross_engine_isolation(self) -> None:
+        self.assertTrue(AGENT_BIN.is_file(), f"build agent first: {AGENT_BIN}")
+        seen_models: list[str] = []
+
+        class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                model = str(body.get("model") or "")
+                seen_models.append(model)
+                user_msg = next((m.get("content", "") for m in reversed(body.get("messages", [])) if m.get("role") == "user"), "")
+                chunk = {
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": f"NATIVE_OK:{model}:{user_msg}"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49},
+                }
+                payload = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockOpenAIHandler)
+        port = srv.server_address[1]
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        root = Path(tempfile.mkdtemp(prefix="agent-native-wrk-"))
+        try:
+            plugins_dir = root / "plugins"
+            plugins_dir.mkdir(parents=True)
+            (plugins_dir / "workers").symlink_to(REPO / "plugins" / "workers")
+            (plugins_dir / "lib").symlink_to(REPO / "plugins" / "lib")
+            (root / "state" / "inbox").mkdir(parents=True)
+            (root / ".env").write_text(
+                f"AGENT_ENGINE=openai\n"
+                f"AGENT_API_URL=http://127.0.0.1:{port}/v1\n"
+                f"AGENT_API_KEY=test-key\n"
+                f"AGENT_MODEL=mock-deepseek-native\n",
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "AGENT_ROOT": str(root),
+                "AGENT_BIN": str(AGENT_BIN),
+                "AGENT_PLUGINS_DIR": str(plugins_dir),
+                "AGENT_ADDR": "cli:test",
+            }
+            # 1. `workers run auto` resolves to native `openai` and inherits AGENT_MODEL
+            run_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "run", "auto", "ping-sync"],
+                env=env, text=True,
+            ))
+            self.assertTrue(run_out["ok"])
+            self.assertEqual(run_out["engine"], "openai")
+            self.assertEqual(run_out["served_model"], "mock-deepseek-native")
+            self.assertIn("NATIVE_OK:mock-deepseek-native:ping-sync", run_out["response"])
+
+            # 2. `workers spawn openai` runs detached, `workers wait` joins it cleanly, and completion signal lands in inbox
+            spawn_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "spawn", "openai", "ping-async", "--name", "nat1"],
+                env=env, text=True,
+            ))
+            self.assertTrue(spawn_out["spawned"])
+            wait_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "wait", "nat1", "--timeout", "15"],
+                env=env, text=True,
+            ))
+            self.assertTrue(wait_out["all_done"])
+            self.assertEqual(wait_out["workers"][0]["status"], "completed")
+            self.assertIn("NATIVE_OK:mock-deepseek-native:ping-async", wait_out["workers"][0]["response"])
+            meta = json.loads((root / "state" / "workers" / "nat1" / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta.get("status"), "completed", f"meta={meta}")
+            inbox_files = list((root / "state" / "inbox").glob("*.json"))
+            self.assertTrue(inbox_files, "expected worker completion signal in state/inbox/")
+            self.assertIn("NATIVE_OK:mock-deepseek-native:ping-async", inbox_files[0].read_text(encoding="utf-8"))
+
+            # 3. Cross-engine isolation: claude front-end AGENT_MODEL MUST NOT leak into `workers run openai`
+            (root / ".env").write_text(
+                f"AGENT_ENGINE=claude\n"
+                f"AGENT_MODEL=claude-sonnet-5-5\n"
+                f"OPENAI_BASE_URL=http://127.0.0.1:{port}/v1\n"
+                f"OPENAI_API_KEY=test-key\n"
+                f"OPENAI_MODEL=mock-oai-isolated\n",
+                encoding="utf-8",
+            )
+            iso_out = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "run", "openai", "ping-iso"],
+                env=env, text=True,
+            ))
+            self.assertEqual(iso_out["served_model"], "mock-oai-isolated")
+            self.assertIn("NATIVE_OK:mock-oai-isolated:ping-iso", iso_out["response"])
+            self.assertNotIn("claude-sonnet-5-5", seen_models)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
