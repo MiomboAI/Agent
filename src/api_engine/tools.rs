@@ -3,7 +3,7 @@
 //!
 //! - Commands run in their own POSIX process group (`CommandExt::process_group(0)`), poll for
 //!   mid-turn cancellation and turn deadlines, kill the process group immediately on abort, and
-//!   spool outputs >12 KiB directly to private `0600` files up to 32 MiB so both inline previews
+//!   spool outputs >24 KiB directly to private `0600` files up to 32 MiB so both inline previews
 //!   and saved artifacts always include the true end of long logs.
 //! - Pure single `agent ctl <args...>` invocations dispatch directly in-process (~0.05 ms, 0 forks)
 //!   or directly to plugin entrypoints without spawning a shell.
@@ -29,9 +29,9 @@ use std::time::{Duration, Instant};
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 60;
 const MAX_BASH_TIMEOUT_SECS: u64 = 300;
 const TURN_TIMEOUT_HEADROOM_SECS: u64 = 15;
-const INLINE_OUTPUT_CAP_BYTES: usize = 12 * 1024;
-const INLINE_HEAD_BYTES: usize = 4 * 1024;
-const INLINE_TAIL_BYTES: usize = 6 * 1024;
+const INLINE_OUTPUT_CAP_BYTES: usize = 24 * 1024;
+const INLINE_HEAD_BYTES: usize = 10 * 1024;
+const INLINE_TAIL_BYTES: usize = 12 * 1024;
 const SPOOL_MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);

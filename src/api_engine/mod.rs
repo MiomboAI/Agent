@@ -30,7 +30,7 @@ use wire::encode_user_message;
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
-const DEFAULT_MAX_TOKENS: u32 = 4096;
+const DEFAULT_MAX_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_TOOL_STEPS: usize = 40;
 /// Default stored session history character budget (~100k tokens at ~4 chars/token).
 const DEFAULT_MAX_HISTORY_CHARS: usize = 400_000;
@@ -352,7 +352,7 @@ impl Engine for ApiEngine {
             "max_tool_steps": self.cfg.max_tool_steps,
             "turn_timeout_secs": self.cfg.turn_timeout.as_secs(),
             "max_history_chars": self.cfg.max_history_chars,
-            "tools": ["bash"],
+            "tools": ["bash", "view_image"],
         })
     }
 }
