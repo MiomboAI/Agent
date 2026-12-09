@@ -34,6 +34,7 @@ def run_agent_v3(
     max_steps: int = 40,
     extra_env: dict[str, str] | None = None,
     harness_cfg: dict[str, object] | None = None,
+    interrupt_spec: dict[str, object] | None = None,
 ) -> tuple[list[str], float, str | None]:
     """Run a multi-turn task against Agent v3 (`agent kernel`) inside workspace `ws`."""
     root = Path(tempfile.mkdtemp(prefix="hb_av3_"))
@@ -91,6 +92,8 @@ def run_agent_v3(
         replies: list[str] = []
         timings: list[dict[str, float]] = []
         timings_path = ws.parent / f".turn_timings_{ws.name}.json"
+        cancel_meta_path = ws.parent / f".cancel_meta_{ws.name}.json"
+        cancel_meta: dict[str, object] = {"triggered": False, "cancel_latency_ms": None}
         t0 = time.perf_counter()
         for i, prompt in enumerate(prompts):
             turn_wall_start = time.time()
@@ -114,9 +117,32 @@ def run_agent_v3(
             )
             tmp.rename(dst)
 
+            watch_this_turn = (
+                isinstance(interrupt_spec, dict)
+                and int(interrupt_spec.get("turn", -1)) == (i + 1)
+            )
+            wait_file = ws / str(interrupt_spec.get("wait_file", ".started")) if watch_this_turn else None
+            delay_s = float(interrupt_spec.get("delay_s", 1.0)) if watch_this_turn else 0.0
+            flag_seen_at: float | None = None
+            cancel_sent_at: float | None = None
+
             deadline = time.perf_counter() + timeout_s + 10.0
             got: str | None = None
             while time.perf_counter() < deadline:
+                if watch_this_turn and cancel_sent_at is None and wait_file is not None:
+                    if flag_seen_at is None and wait_file.exists():
+                        flag_seen_at = time.perf_counter()
+                    if flag_seen_at is not None and (time.perf_counter() - flag_seen_at) >= delay_s:
+                        cancel_sent_at = time.perf_counter()
+                        subprocess.run(
+                            [str(agent_bin), "ctl", "cancel", "cli:bench"],
+                            env=env,
+                            capture_output=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        cancel_meta["triggered"] = True
+
                 for p in sorted(out_dir.iterdir()):
                     if p in seen or p.name.startswith("."):
                         continue
@@ -136,6 +162,8 @@ def run_agent_v3(
                 time.sleep(0.01)
             if got is None:
                 return replies, (time.perf_counter() - t0) * 1000, f"timeout on turn {i + 1}"
+            if cancel_sent_at is not None:
+                cancel_meta["cancel_latency_ms"] = round((time.perf_counter() - cancel_sent_at) * 1000.0, 1)
             timings.append(
                 {
                     "turn": float(i + 1),
@@ -146,6 +174,8 @@ def run_agent_v3(
             )
             replies.append(got)
         timings_path.write_text(json.dumps(timings), encoding="utf-8")
+        if interrupt_spec is not None:
+            cancel_meta_path.write_text(json.dumps(cancel_meta), encoding="utf-8")
         return replies, (time.perf_counter() - t0) * 1000, None
     finally:
         if proc.poll() is None:
@@ -169,6 +199,7 @@ def run_freehand(
     max_steps: int = 40,
     send_reasoning: object = "auto",
     harness_cfg: dict[str, object] | None = None,
+    interrupt_spec: dict[str, object] | None = None,
 ) -> tuple[list[str], float, str | None]:
     """Run a multi-turn task against Microsoft Freehand (`openai-chat`) inside workspace `ws`."""
     sess = Path(tempfile.mkdtemp(prefix="hb_fh_"))
@@ -209,17 +240,38 @@ def run_freehand(
             encoding="utf-8",
         )
         shutil.copyfile(fh_prompt, sess / "prompt.md")
-        code = f"""
-import json, time
+        (sess / "_bench_input.json").write_text(
+            json.dumps(
+                {
+                    "sess": str(sess),
+                    "ws": str(ws),
+                    "prompts": prompts,
+                    "use_context_block": use_context_block,
+                    "interrupt_spec": interrupt_spec,
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner_script = sess / "_bench_runner.py"
+        runner_script.write_text(
+            """import json, sys, threading, time
 from pathlib import Path
-from freehand.runtime.agent import Agent
+from freehand.runtime.agent import Agent, Cancelled
 from freehand import session as fh_session
-ag = Agent(Path({str(sess)!r}))
+
+cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+sess_path = Path(cfg["sess"])
+ws_path = Path(cfg["ws"])
+prompts = list(cfg["prompts"])
+interrupt_spec = cfg.get("interrupt_spec")
+
+ag = Agent(sess_path)
 ag.start()
-prompts = {json.dumps(prompts)}
-if {use_context_block!r} and prompts:
-    ctx = fh_session.context_block(Path({str(ws)!r}), project=True)
+if cfg.get("use_context_block") and prompts:
+    ctx = fh_session.context_block(ws_path, project=True)
     prompts[0] = ctx + prompts[0]
+
+cancel_meta = {"triggered": False, "cancel_latency_ms": None}
 replies = []
 timings = []
 err = None
@@ -227,15 +279,46 @@ t0 = time.perf_counter()
 for idx, p in enumerate(prompts):
     ts = time.time()
     tp = time.perf_counter()
-    st, summary = ag.submit(p)
-    timings.append({{"turn": float(idx + 1), "start": ts, "end": time.time(), "ms": round((time.perf_counter() - tp) * 1000.0, 1)}})
-    replies.append(summary or "")
-    if st not in ("replied", "done"):
-        err = f"status={{st}}: {{summary}}"
-        break
+    stop_watch = threading.Event()
+    cancel_sent = [None]
+    watcher = None
+    if isinstance(interrupt_spec, dict) and int(interrupt_spec.get("turn", -1)) == (idx + 1):
+        wf = ws_path / str(interrupt_spec.get("wait_file", ".started"))
+        delay_s = float(interrupt_spec.get("delay_s", 1.0))
+        def _watch():
+            while not stop_watch.is_set():
+                if wf.exists():
+                    if stop_watch.wait(delay_s):
+                        return
+                    cancel_sent[0] = time.perf_counter()
+                    cancel_meta["triggered"] = True
+                    ag.cancel()
+                    return
+                stop_watch.wait(0.02)
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
+    try:
+        st, summary = ag.submit(p)
+        timings.append({"turn": float(idx + 1), "start": ts, "end": time.time(), "ms": round((time.perf_counter() - tp) * 1000.0, 1)})
+        replies.append(summary or "")
+        if st not in ("replied", "done"):
+            err = f"status={st}: {summary}"
+            break
+    except Cancelled:
+        ag.interrupted()
+        if cancel_sent[0] is not None:
+            cancel_meta["cancel_latency_ms"] = round((time.perf_counter() - cancel_sent[0]) * 1000.0, 1)
+        timings.append({"turn": float(idx + 1), "start": ts, "end": time.time(), "ms": round((time.perf_counter() - tp) * 1000.0, 1)})
+        replies.append("(turn cancelled)")
+    finally:
+        stop_watch.set()
+        if watcher is not None:
+            watcher.join(timeout=1.0)
 dt_ms = (time.perf_counter() - t0) * 1000
-print(json.dumps({{"replies": replies, "timings": timings, "dt_ms": dt_ms, "err": err}}))
-"""
+print(json.dumps({"replies": replies, "timings": timings, "cancel_meta": cancel_meta, "dt_ms": dt_ms, "err": err}))
+""",
+            encoding="utf-8",
+        )
         env = {
             **os.environ,
             "PYTHONPATH": str(freehand_src),
@@ -245,7 +328,7 @@ print(json.dumps({{"replies": replies, "timings": timings, "dt_ms": dt_ms, "err"
         }
         total_timeout = timeout_s * len(prompts) + 15.0
         proc = subprocess.run(
-            ["python3", "-c", code],
+            ["python3", str(runner_script), str(sess / "_bench_input.json")],
             cwd=str(ws),
             env=env,
             capture_output=True,
@@ -258,6 +341,9 @@ print(json.dumps({{"replies": replies, "timings": timings, "dt_ms": dt_ms, "err"
         out = json.loads(lines[-1])
         timings_path = ws.parent / f".turn_timings_{ws.name}.json"
         timings_path.write_text(json.dumps(out.get("timings") or []), encoding="utf-8")
+        if interrupt_spec is not None:
+            cancel_meta_path = ws.parent / f".cancel_meta_{ws.name}.json"
+            cancel_meta_path.write_text(json.dumps(out.get("cancel_meta") or {}), encoding="utf-8")
         return out["replies"], float(out["dt_ms"]), out["err"]
     except subprocess.TimeoutExpired:
         return [], timeout_s * len(prompts) * 1000, "timeout"
