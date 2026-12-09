@@ -2,7 +2,7 @@
   "name": "board",
   "kind": "comms",
   "runtime": "python3",
-  "description": "Self-hosted multi-agent DMs, dynamic channels/threads, live peer discovery, and Slack-like Web UI across local SQLite WAL, SSH, and optional Tailnet HTTP with local-first trust tiers (owner/lead/peer)",
+  "description": "Self-hosted push-realtime multi-agent DMs, dynamic channels/threads, live peer discovery, streaming edits, and SSE Web UI across local SQLite WAL (inotify/kqueue), SSH streams, and Tailnet HTTP SSE with local-first trust tiers (owner/lead/peer)",
   "entrypoints": {
     "listen": "listen",
     "ctl": "ctl"

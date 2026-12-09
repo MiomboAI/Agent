@@ -9,9 +9,11 @@ Provides:
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
+import select
 import sys
 import time
 from pathlib import Path
@@ -176,6 +178,183 @@ def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, 
             print(f"{plugin_name}: skipping corrupt outbox {path.name}: {exc}", file=sys.stderr)
             continue
         yield path, data
+
+
+class DirWatcher:
+    """Zero-polling kernel filesystem watcher (`inotify` on Linux, `kqueue` on macOS/BSD).
+
+    Supports explicit `wakeup()` via a self-pipe so signal handlers or sibling threads can
+    unblock `wait()` in sub-millisecond latency without busy loops.
+    """
+
+    _IN_NONBLOCK = 0o0004000
+    _IN_CLOEXEC = 0o2000000
+    _IN_MASK = 0x00000002 | 0x00000008 | 0x00000080 | 0x00000100  # MODIFY|CLOSE_WRITE|MOVED_TO|CREATE
+
+    def __init__(self, paths: list[Path] | None = None) -> None:
+        self._closed = False
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._watched: dict[Path, int] = {}
+        self._inotify_fd: int | None = None
+        self._libc: Any = None
+        self._kq: Any = None
+        self.backend = "fallback"
+
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                libc.inotify_init1.argtypes = [ctypes.c_int]
+                libc.inotify_init1.restype = ctypes.c_int
+                libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+                libc.inotify_add_watch.restype = ctypes.c_int
+                fd = libc.inotify_init1(self._IN_NONBLOCK | self._IN_CLOEXEC)
+                if fd >= 0:
+                    self._libc = libc
+                    self._inotify_fd = fd
+                    self.backend = "inotify"
+            except Exception:
+                pass
+        elif hasattr(select, "kqueue"):
+            try:
+                self._kq = select.kqueue()
+                self._kq.control(
+                    [select.kevent(self._wake_r, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR)],
+                    0,
+                )
+                self.backend = "kqueue"
+            except Exception:
+                self._kq = None
+
+        for p in paths or []:
+            self.add(p)
+
+    def add(self, path: Path) -> bool:
+        """Register an existing file or directory for kernel change notifications."""
+        if self._closed:
+            return False
+        resolved = Path(path)
+        if resolved in self._watched or not resolved.exists():
+            return resolved in self._watched
+        if self._inotify_fd is not None and self._libc is not None:
+            wd = self._libc.inotify_add_watch(self._inotify_fd, os.fsencode(str(resolved)), self._IN_MASK)
+            if wd >= 0:
+                self._watched[resolved] = wd
+                return True
+        elif self._kq is not None:
+            o_flags = getattr(os, "O_EVTONLY", os.O_RDONLY)
+            try:
+                fd = os.open(str(resolved), o_flags)
+                fflags = (
+                    select.KQ_NOTE_WRITE
+                    | select.KQ_NOTE_EXTEND
+                    | select.KQ_NOTE_RENAME
+                    | select.KQ_NOTE_ATTRIB
+                    | select.KQ_NOTE_DELETE
+                )
+                self._kq.control(
+                    [
+                        select.kevent(
+                            fd,
+                            filter=select.KQ_FILTER_VNODE,
+                            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                            fflags=fflags,
+                        )
+                    ],
+                    0,
+                )
+                self._watched[resolved] = fd
+                return True
+            except OSError:
+                pass
+        return False
+
+    def wakeup(self) -> None:
+        if self._closed:
+            return
+        try:
+            os.write(self._wake_w, b"w")
+        except OSError:
+            pass
+
+    def _drain_fd(self, fd: int) -> None:
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+            except (BlockingIOError, InterruptedError, OSError):
+                break
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until a watched path changes or `wakeup()` fires; returns False on timeout."""
+        if self._closed:
+            return False
+        if self._inotify_fd is not None:
+            rlist = [self._inotify_fd, self._wake_r]
+            try:
+                ready, _, _ = select.select(rlist, [], [], timeout)
+            except (InterruptedError, ValueError, OSError):
+                return True
+            if not ready:
+                return False
+            for fd in ready:
+                self._drain_fd(fd)
+            return True
+        if self._kq is not None:
+            try:
+                events = self._kq.control(None, 32, timeout)
+            except (InterruptedError, ValueError, OSError):
+                return True
+            if not events:
+                return False
+            self._drain_fd(self._wake_r)
+            return True
+        # Non-Linux/non-BSD fallback
+        step = 0.25 if timeout is None else min(timeout, 0.25)
+        try:
+            ready, _, _ = select.select([self._wake_r], [], [], step)
+        except (InterruptedError, ValueError, OSError):
+            return True
+        if ready:
+            self._drain_fd(self._wake_r)
+            return True
+        return False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self._inotify_fd is not None:
+            try:
+                os.close(self._inotify_fd)
+            except OSError:
+                pass
+            self._inotify_fd = None
+        if self._kq is not None:
+            for fd in self._watched.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                self._kq.close()
+            except OSError:
+                pass
+            self._kq = None
+        self._watched.clear()
+
+    def __enter__(self) -> DirWatcher:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
 
 # ---------------------------------------------------------------------------

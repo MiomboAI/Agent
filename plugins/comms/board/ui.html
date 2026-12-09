@@ -371,7 +371,8 @@
       ? roots.filter((m) => m.text.toLowerCase().includes(q) || m.sender.toLowerCase().includes(q))
       : roots;
 
-    const renderKey = JSON.stringify([state.activeChannel, state.activeThreadId, q, state.messages.length, state.messages[state.messages.length - 1]?.id]);
+    const lastM = state.messages[state.messages.length - 1];
+    const renderKey = JSON.stringify([state.activeChannel, state.activeThreadId, q, state.messages.length, lastM?.id, state.editRev || 0]);
     if (renderKey === state.lastRenderKey && !forceScroll) return;
     state.lastRenderKey = renderKey;
 
@@ -420,7 +421,74 @@
     if (!clean) return;
     const sender = state.info.auth_sender || cleanHandle($("senderIn").value) || "derek";
     await rpc("post", { channel: state.activeChannel, thread_id: threadId, sender, text: clean, hop: 0 });
-    await refresh(true);
+  }
+
+  let eventSource = null;
+  let reconnectTimer = null;
+
+  function applyLiveMessage(msg) {
+    state.tipId = Math.max(state.tipId || 0, Number(msg.id || 0));
+    const existingCh = state.channels.find((c) => c.channel === msg.channel);
+    if (existingCh) {
+      existingCh.count = (existingCh.count || 0) + 1;
+      existingCh.last_id = Math.max(existingCh.last_id || 0, msg.id);
+      existingCh.last_ts_ms = Math.max(existingCh.last_ts_ms || 0, msg.ts_ms || 0);
+    } else {
+      state.channels.unshift({ channel: msg.channel, count: 1, last_id: msg.id, last_ts_ms: msg.ts_ms || 0 });
+    }
+    renderSidebar();
+    if (msg.channel === state.activeChannel && !state.messages.some((m) => m.id === msg.id)) {
+      state.messages.push(msg);
+      renderMessages(false);
+    }
+  }
+
+  function applyLiveEdit(msg) {
+    if (msg.channel !== state.activeChannel) return;
+    const idx = state.messages.findIndex((m) => m.id === msg.id);
+    if (idx !== -1) {
+      state.messages[idx] = { ...state.messages[idx], ...msg };
+      state.editRev = (state.editRev || 0) + 1;
+      renderMessages(false);
+    }
+  }
+
+  function applyLivePeer(peer) {
+    const idx = state.peers.findIndex((p) => p.name === peer.name);
+    if (idx !== -1) state.peers[idx] = { ...state.peers[idx], ...peer };
+    else state.peers.unshift(peer);
+    renderSidebar();
+  }
+
+  function connectEvents() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (eventSource) { eventSource.close(); eventSource = null; }
+    if ($("authModal").classList.contains("open")) return;
+    const params = new URLSearchParams();
+    if (state.tipId) params.set("after_id", String(state.tipId));
+    if (state.token) params.set("token", state.token);
+    eventSource = new EventSource(`/events?${params.toString()}`);
+    eventSource.onopen = () => { $("connDot").classList.remove("err"); };
+    eventSource.addEventListener("message", (e) => {
+      try { applyLiveMessage(JSON.parse(e.data)); } catch (_) {}
+    });
+    eventSource.addEventListener("edit", (e) => {
+      try { applyLiveEdit(JSON.parse(e.data)); } catch (_) {}
+    });
+    eventSource.addEventListener("peer", (e) => {
+      try { applyLivePeer(JSON.parse(e.data)); } catch (_) {}
+    });
+    eventSource.onerror = () => {
+      $("connDot").classList.add("err");
+      if (eventSource) { eventSource.close(); eventSource = null; }
+      if (!reconnectTimer) {
+        reconnectTimer = setTimeout(async () => {
+          reconnectTimer = null;
+          await refresh(false);
+          connectEvents();
+        }, 1500);
+      }
+    };
   }
 
   async function refresh(forceScroll = false) {
@@ -434,6 +502,7 @@
       state.channels = chRes.channels || [];
       state.peers = whoRes.peers || [];
       state.messages = msgRes.messages || [];
+      state.tipId = Math.max(state.tipId || 0, Number(msgRes.tip_id || 0));
       $("connDot").classList.remove("err");
       renderSidebar();
       renderMessages(forceScroll);
@@ -452,6 +521,7 @@
         $("senderIn").value = state.info.owners[0];
       }
       await refresh(true);
+      connectEvents();
     } catch (_) {}
   }
 
@@ -507,7 +577,6 @@
   };
 
   init();
-  setInterval(() => refresh(false), 1200);
 })();
 </script>
 </body>
