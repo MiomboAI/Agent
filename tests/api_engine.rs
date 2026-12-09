@@ -863,9 +863,31 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
                     ])
                 }
                 // Call 2: max_tool_steps=1 hit -> graceful tool-less wrap-up call!
-                // Default ReasoningMode::Off omits reasoning_content (max KV cache & zero CoT bloat);
-                // simulate a strict provider returning HTTP 400 requiring reasoning_content -> auto-upgrade to Turn!
+                // Default active-turn interleaved thinking preserves `reasoning_content` within the
+                // active turn; simulate a strict endpoint rejecting `reasoning_content` with HTTP 400
+                // so we verify automatic downgrade + retry!
                 2 => {
+                    assert!(
+                        body.get("tools").is_none(),
+                        "wrap-up call must disable tools"
+                    );
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let asst = msgs
+                        .iter()
+                        .find(|m| m["role"] == "assistant")
+                        .expect("assistant msg");
+                    assert_eq!(
+                        asst["reasoning_content"], "step1-private-thought",
+                        "active turn reasoning_content must be preserved by default"
+                    );
+                    assert_eq!(asst["content"], "");
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "unknown field: reasoning_content"}}),
+                    )
+                }
+                // Call 3: retried after auto-downgrade -> `reasoning_content` stripped cleanly!
+                3 => {
                     assert!(
                         body.get("tools").is_none(),
                         "wrap-up call must disable tools"
@@ -877,25 +899,8 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
                         .expect("assistant msg");
                     assert!(
                         asst.get("reasoning_content").is_none(),
-                        "default ReasoningMode::Off must omit reasoning_content"
+                        "downgraded call must omit reasoning_content"
                     );
-                    MockReply::Status(
-                        400,
-                        json!({"error": {"message": "missing reasoning_content for tool turn"}}),
-                    )
-                }
-                // Call 3: retried after auto-upgrade to ReasoningMode::Turn -> active turn reasoning_content preserved!
-                3 => {
-                    assert!(
-                        body.get("tools").is_none(),
-                        "wrap-up call must disable tools"
-                    );
-                    let msgs = body["messages"].as_array().expect("messages");
-                    let asst = msgs
-                        .iter()
-                        .find(|m| m["role"] == "assistant")
-                        .expect("assistant msg");
-                    assert_eq!(asst["reasoning_content"], "step1-private-thought");
                     assert_eq!(asst["content"], "");
                     MockReply::Sse(vec![
                         sse(json!({
@@ -1116,4 +1121,380 @@ fn cancel_interrupts_running_bash_promptly_and_low_water_trim_archives_old_turns
     server.join().expect("server");
     assert_eq!(recorded.lock().expect("rec").len(), 2);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn max_tokens_reasoning_recovery_and_reactive_context_overflow_trim() {
+    let dir = temp_dir("maxtok-overflow");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        5,
+        Box::new(
+            move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                // Call 0: model exhausts max_tokens during pure reasoning (empty content, no tool calls)
+                0 => MockReply::Sse(vec![
+                    sse(json!({
+                        "model": "ds-test",
+                        "choices": [{"delta": {"role": "assistant", "reasoning_content": "thinking very long..."}}]
+                    })),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "length"}]})),
+                    "data: [DONE]\n\n".into(),
+                ]),
+                // Call 1: engine MUST recover with concise harness nudge and NOT abort! Model calls bash.
+                1 => {
+                    let joined = body["messages"].to_string();
+                    assert!(
+                        joined.contains("hit max_tokens while thinking"),
+                        "missing max_tokens recovery nudge: {joined}"
+                    );
+                    assert!(
+                        !joined.contains("thinking very long..."),
+                        "truncated empty reasoning blob should not bloat history"
+                    );
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "ds-test",
+                            "choices": [{"delta": {
+                                "role": "assistant",
+                                "reasoning_content": "concise thought",
+                                "tool_calls": [{"index": 0, "id": "c_rec", "type": "function",
+                                                "function": {"name": "bash", "arguments": r#"{"command":"echo RECOVERED_STEP"}"#}}]
+                            }}]
+                        })),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 2: verify active-turn reasoning_content IS echoed back on step 2!
+                2 => {
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let has_active_cot = msgs.iter().any(|m| {
+                        m.get("reasoning_content").and_then(Value::as_str)
+                            == Some("concise thought")
+                    });
+                    assert!(
+                        has_active_cot,
+                        "active-turn reasoning_content must be echoed: {msgs:?}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "ds-test", "choices": [{"delta": {"content": "DONE_AFTER_RECOVERY"}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 3 (Turn 2): simulate HTTP 400 context_length_exceeded -> reactive trim!
+                3 => MockReply::Status(
+                    400,
+                    json!({"error": {"message": "context_length_exceeded: prompt too long"}}),
+                ),
+                // Call 4 (Turn 2 retry): verify trimmed + pinned root user prompt preserved!
+                _ => {
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let joined = body["messages"].to_string();
+                    assert!(
+                        joined.contains("ROOT_TASK_INVARIANTS"),
+                        "root prompt must stay pinned after single-turn reactive trim: {joined}"
+                    );
+                    assert!(
+                        joined.contains(".archive.jsonl"),
+                        "reactive trim archive note missing: {joined}"
+                    );
+                    assert!(
+                        msgs.len() < 12,
+                        "reactive trim must shrink history, got {}",
+                        msgs.len()
+                    );
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "ds-test", "choices": [{"delta": {"content": "OVERFLOW_RECOVERED"}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "k",
+        "ds-test",
+        layout.clone(),
+    );
+    cfg.max_tool_steps = 10;
+    let engine = ApiEngine::new(cfg);
+
+    let r1 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Solve hard task",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("max_tokens recovery must succeed");
+    assert_eq!(r1.response, "DONE_AFTER_RECOVERY");
+
+    // Seed a single-turn 6-step session and verify reactive 400 context_length trim keeps root prompt pinned!
+    let big_sid = "api-single-overflow";
+    let mut single_msgs = vec![json!({"role": "user", "content": "ROOT_TASK_INVARIANTS"})];
+    for i in 0..6 {
+        single_msgs.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": format!("co{i}"), "type": "function", "function": {"name": "bash", "arguments": "{}"}}]
+        }));
+        single_msgs.push(json!({
+            "role": "tool",
+            "tool_call_id": format!("co{i}"),
+            "content": "X".repeat(1_200),
+        }));
+    }
+    fs::write(
+        layout.sessions_dir().join(format!("{big_sid}.json")),
+        serde_json::to_string(&json!({"system": "Sys", "messages": single_msgs})).expect("json"),
+    )
+    .expect("seed single turn");
+
+    let r2 = engine
+        .run_turn(&TurnRequest {
+            system: None,
+            prompt: "[harness] continue verification",
+            session_id: Some(big_sid),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("reactive overflow trim must succeed");
+    assert_eq!(r2.response, "OVERFLOW_RECOVERED");
+
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 5);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_image_multimodal_openai_anthropic_and_vision_fallback() {
+    // 1x1 red PNG
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    // 1) OpenAI: call view_image on valid PNG + non-image, verify image_url payload, then
+    //    verify HTTP 400 "image_url not supported" automatically strips images and retries cleanly.
+    let dir = temp_dir("view-image-openai");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+    fs::write(dir.join("red.png"), png_bytes).expect("write png");
+    fs::write(dir.join("notes.txt"), b"not an image").expect("write txt");
+
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let call_n_bg = Arc::clone(&call_n);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        3,
+        Box::new(
+            move |_path, _headers, body| match call_n_bg.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    // Verify both bash and view_image tools are advertised.
+                    let tool_names: Vec<&str> = body["tools"]
+                        .as_array()
+                        .expect("tools")
+                        .iter()
+                        .filter_map(|t| t["function"]["name"].as_str())
+                        .collect();
+                    assert!(tool_names.contains(&"bash"));
+                    assert!(tool_names.contains(&"view_image"));
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "vision-test",
+                            "choices": [{"delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {"index": 0, "id": "call_img_ok", "type": "function",
+                                     "function": {"name": "view_image", "arguments": r#"{"path":"red.png"}"#}},
+                                    {"index": 1, "id": "call_img_bad", "type": "function",
+                                     "function": {"name": "view_image", "arguments": r#"{"path":"notes.txt"}"#}}
+                                ]
+                            }}]
+                        })),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 1: verify multimodal image_url user message attached, and simulate text-only 400 fallback!
+                1 => {
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let bad_tool = msgs
+                        .iter()
+                        .find(|m| m["tool_call_id"] == "call_img_bad")
+                        .expect("bad tool msg");
+                    assert!(
+                        bad_tool["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("unsupported image format"),
+                        "expected format error, got: {bad_tool}"
+                    );
+                    let img_msg = msgs.last().expect("image user msg");
+                    assert_eq!(img_msg["role"], "user");
+                    let parts = img_msg["content"].as_array().expect("multipart content");
+                    assert!(parts[0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("[harness] attached image(s): red.png"));
+                    assert_eq!(parts[1]["type"], "image_url");
+                    assert!(parts[1]["image_url"]["url"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("data:image/png;base64,iVBORw0KGgo"));
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "This model does not support image_url inputs"}}),
+                    )
+                }
+                // Call 2: after vision fallback, image_url must be replaced with text stub!
+                _ => {
+                    let wire = body["messages"].to_string();
+                    assert!(
+                        !wire.contains("image_url"),
+                        "image_url should be stripped on vision fallback: {wire}"
+                    );
+                    assert!(wire.contains("does not support vision"));
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "vision-test",
+                            "choices": [{"delta": {"role": "assistant", "content": "FALLBACK_OK"}}]
+                        })),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let cfg = ApiConfig::new(ApiProtocol::OpenAi, base_url, "k", "vision-test", layout);
+    let engine = ApiEngine::new(cfg);
+    let r = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Inspect red.png",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("openai view_image + fallback");
+    assert_eq!(r.response, "FALLBACK_OK");
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 3);
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2) Anthropic: verify native `image` block embedded inside `tool_result.content`.
+    let adir = temp_dir("view-image-anthropic");
+    let alayout = Layout::new(adir.clone());
+    alayout.ensure_dirs().expect("dirs");
+    fs::write(adir.join("red.png"), png_bytes).expect("write png");
+
+    let acall_n = Arc::new(AtomicUsize::new(0));
+    let acall_n_bg = Arc::clone(&acall_n);
+    let (abase, arecorded, aserver) = spawn_mock_http(
+        2,
+        Box::new(
+            move |_path, _headers, body| match acall_n_bg.fetch_add(1, Ordering::SeqCst) {
+                0 => MockReply::Sse(vec![
+                    format!(
+                        "event: message_start\ndata: {}\n\n",
+                        json!({"type": "message_start", "message": {"model": "claude-vision", "usage": {"input_tokens": 50}}})
+                    ),
+                    format!(
+                        "event: content_block_start\ndata: {}\n\n",
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_img1", "name": "view_image", "input": {}}})
+                    ),
+                    format!(
+                        "event: content_block_delta\ndata: {}\n\n",
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": r#"{"path":"red.png"}"#}})
+                    ),
+                    format!(
+                        "event: message_delta\ndata: {}\n\n",
+                        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 12}})
+                    ),
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                ]),
+                _ => {
+                    let last_user = body["messages"]
+                        .as_array()
+                        .expect("msgs")
+                        .last()
+                        .expect("last user");
+                    let tr = &last_user["content"][0];
+                    assert_eq!(tr["type"], "tool_result");
+                    assert_eq!(tr["tool_use_id"], "tu_img1");
+                    let blocks = tr["content"].as_array().expect("tool_result content array");
+                    assert_eq!(blocks[1]["type"], "image");
+                    assert_eq!(blocks[1]["source"]["type"], "base64");
+                    assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+                    assert!(blocks[1]["source"]["data"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("iVBORw0KGgo"));
+                    MockReply::Sse(vec![
+                        format!(
+                            "event: message_start\ndata: {}\n\n",
+                            json!({"type": "message_start", "message": {"model": "claude-vision", "usage": {"input_tokens": 120}}})
+                        ),
+                        format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+                        ),
+                        format!(
+                            "event: content_block_delta\ndata: {}\n\n",
+                            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "RED_PIXEL"}})
+                        ),
+                        format!(
+                            "event: message_delta\ndata: {}\n\n",
+                            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}})
+                        ),
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let acfg = ApiConfig::new(ApiProtocol::Anthropic, abase, "k", "claude-vision", alayout);
+    let aengine = ApiEngine::new(acfg);
+    let ar = aengine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Inspect red.png",
+            session_id: None,
+            workdir: &adir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("anthropic view_image");
+    assert_eq!(ar.response, "RED_PIXEL");
+    aserver.join().expect("aserver");
+    assert_eq!(arecorded.lock().expect("arec").len(), 2);
+    let _ = fs::remove_dir_all(&adir);
 }

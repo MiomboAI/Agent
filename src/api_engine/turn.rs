@@ -2,12 +2,12 @@
 //! [`TurnGovernor`] (step/wall-clock limits, lossless live steering, and cancellation).
 
 use crate::api_engine::session::{
-    format_trim_note, trim_history_low_water, SessionStore, StoredSession, TrimReport,
-    TurnStepStats,
+    format_trim_note, insert_trim_notice, message_char_len, trim_history_low_water, SessionStore,
+    StoredSession, TrimReport, TurnStepStats,
 };
-use crate::api_engine::tools::{execute_tool_batch, truncate_chars, ToolContext};
+use crate::api_engine::tools::{execute_tool_batch, truncate_chars, ToolContext, ToolOutput};
 use crate::api_engine::wire::{
-    append_steer_message, append_tool_results, build_request_body, encode_harness_note,
+    append_steer_message, append_tool_results, build_request_body, messages_contain_images,
     read_step_response, RequestOptions, StepOutput, StopReason,
 };
 use crate::api_engine::{ApiConfig, ApiProtocol};
@@ -20,9 +20,13 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_RETRY_AFTER_MS: u64 = 5_000;
+const MAX_RETRY_AFTER_MS: u64 = 15_000;
+const MAX_HTTP_ATTEMPTS: usize = 5;
 const MAX_EMPTY_RETRIES: usize = 2;
+const MAX_TRUNCATED_RETRIES: usize = 3;
 const MAX_EOF_RETRIES: usize = 2;
+const LOW_TIME_WARN_SECS: u64 = 90;
+const MIN_BUDGET_FOR_TIME_WARN_SECS: u64 = 120;
 const CANCEL_WATCH_POLL: Duration = Duration::from_millis(25);
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -113,14 +117,39 @@ pub(super) struct TurnRuntime<'a> {
     pub(super) http: &'a ureq::Agent,
     pub(super) store: &'a SessionStore,
     pub(super) stream_options_supported: &'a AtomicBool,
-    pub(super) reasoning_required: &'a AtomicBool,
+    pub(super) send_active_reasoning: &'a AtomicBool,
+    pub(super) vision_supported: &'a AtomicBool,
 }
 
 impl TurnRuntime<'_> {
-    fn post_stream_raw(&self, url: &str, session_id: &str, body: &Value) -> Result<ureq::Response> {
+    fn sleep_cancel_aware(dur: Duration, gov: &TurnGovernor<'_>) -> bool {
+        let wake = Instant::now() + dur;
+        while Instant::now() < wake {
+            gov.poll();
+            if gov.is_cancelled() || Instant::now() >= gov.deadline {
+                return false;
+            }
+            let step = wake
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            if step.is_zero() {
+                break;
+            }
+            thread::sleep(step);
+        }
+        true
+    }
+
+    fn post_stream_raw(
+        &self,
+        url: &str,
+        session_id: &str,
+        body: &Value,
+        gov: &TurnGovernor<'_>,
+    ) -> Result<ureq::Response> {
         let payload = serde_json::to_string(body)?;
-        let mut backoff_ms = 250u64;
-        for attempt in 0..3 {
+        let mut backoff_ms = 500u64;
+        for attempt in 0..MAX_HTTP_ATTEMPTS {
             let mut req = self.http.post(url).set("Content-Type", "application/json");
             if !session_id.is_empty() {
                 req = req.set("x-session-affinity", session_id);
@@ -143,11 +172,19 @@ impl TurnRuntime<'_> {
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .map(|s| s.saturating_mul(1_000));
                     let detail = resp.into_string().unwrap_or_default();
-                    let retryable =
-                        code == 429 || code == 500 || code == 502 || code == 503 || code == 529;
-                    if retryable && attempt < 2 {
-                        let wait = retry_after.unwrap_or(backoff_ms).min(MAX_RETRY_AFTER_MS);
-                        thread::sleep(Duration::from_millis(wait));
+                    let retryable = code == 408
+                        || code == 429
+                        || code == 500
+                        || code == 502
+                        || code == 503
+                        || code == 529;
+                    if retryable && attempt + 1 < MAX_HTTP_ATTEMPTS {
+                        let wait_ms = retry_after.unwrap_or(backoff_ms).min(MAX_RETRY_AFTER_MS);
+                        if !Self::sleep_cancel_aware(Duration::from_millis(wait_ms), gov) {
+                            return Err(Error::msg(
+                                "cancelled or turn deadline reached during retry",
+                            ));
+                        }
                         backoff_ms = (backoff_ms * 2).min(MAX_RETRY_AFTER_MS);
                         continue;
                     }
@@ -157,8 +194,12 @@ impl TurnRuntime<'_> {
                     )));
                 }
                 Err(ureq::Error::Transport(tr)) => {
-                    if attempt < 2 {
-                        thread::sleep(Duration::from_millis(backoff_ms));
+                    if attempt + 1 < MAX_HTTP_ATTEMPTS {
+                        if !Self::sleep_cancel_aware(Duration::from_millis(backoff_ms), gov) {
+                            return Err(Error::msg(
+                                "cancelled or turn deadline reached during retry",
+                            ));
+                        }
                         backoff_ms = (backoff_ms * 2).min(MAX_RETRY_AFTER_MS);
                         continue;
                     }
@@ -181,6 +222,7 @@ impl TurnRuntime<'_> {
         session: &StoredSession,
         opts: RequestOptions,
         req: &TurnRequest<'_>,
+        gov: &TurnGovernor<'_>,
     ) -> Result<StepOutput> {
         let mut eof_retries = 0usize;
         loop {
@@ -189,14 +231,16 @@ impl TurnRuntime<'_> {
                 && self.cfg.protocol == ApiProtocol::OpenAi
                 && self.stream_options_supported.load(Ordering::Relaxed);
             effective_opts.send_active_reasoning = self.cfg.protocol == ApiProtocol::OpenAi
-                && self.reasoning_required.load(Ordering::Relaxed);
+                && self.send_active_reasoning.load(Ordering::Relaxed);
+            effective_opts.send_images =
+                opts.send_images && self.vision_supported.load(Ordering::Relaxed);
             let body = build_request_body(
                 self.cfg,
                 session.system.as_deref(),
                 &session.messages,
                 effective_opts,
             );
-            let resp = match self.post_stream_raw(url, session_id, &body) {
+            let resp = match self.post_stream_raw(url, session_id, &body, gov) {
                 Ok(r) => r,
                 Err(err)
                     if effective_opts.include_stream_usage
@@ -209,11 +253,20 @@ impl TurnRuntime<'_> {
                 }
                 Err(err)
                     if self.cfg.protocol == ApiProtocol::OpenAi
-                        && !effective_opts.send_active_reasoning
+                        && effective_opts.send_active_reasoning
                         && err.to_string().contains("API HTTP 400")
-                        && err.to_string().contains("reasoning_content") =>
+                        && (err.to_string().contains("reasoning_content")
+                            || err.to_string().contains("reasoning_details")) =>
                 {
-                    self.reasoning_required.store(true, Ordering::Relaxed);
+                    self.send_active_reasoning.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                Err(err)
+                    if effective_opts.send_images
+                        && messages_contain_images(&session.messages)
+                        && is_vision_unsupported_err(&err.to_string()) =>
+                {
+                    self.vision_supported.store(false, Ordering::Relaxed);
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -222,7 +275,11 @@ impl TurnRuntime<'_> {
             let step_out = read_step_response(self.cfg.protocol, resp, req.on_delta)?;
             if step_out.stop_reason == StopReason::PrematureEof && eof_retries < MAX_EOF_RETRIES {
                 eof_retries += 1;
-                thread::sleep(Duration::from_millis(250 * eof_retries as u64));
+                if !Self::sleep_cancel_aware(Duration::from_millis(250 * eof_retries as u64), gov) {
+                    return Err(Error::msg(
+                        "cancelled or turn deadline reached during EOF retry",
+                    ));
+                }
                 continue;
             }
             if step_out.stop_reason == StopReason::PrematureEof {
@@ -234,33 +291,38 @@ impl TurnRuntime<'_> {
         }
     }
 
-    /// Keep history within `max_history_chars` using a 70% low-water-mark cut + lossless archive.
-    fn enforce_context_budget(&self, state: &mut TurnState<'_>) {
-        let (dropped, dropped_chars) = trim_history_low_water(
-            &mut state.session.messages,
-            self.cfg.max_history_chars,
-            self.cfg.protocol,
-        );
-        if dropped.is_empty() {
-            return;
+    /// Keep history within `max_chars` using a 70% low-water-mark cut + lossless archive.
+    /// Returns `true` if any messages were trimmed.
+    fn enforce_context_budget(&self, state: &mut TurnState<'_>, max_chars: usize) -> bool {
+        let trim =
+            trim_history_low_water(&mut state.session.messages, max_chars, self.cfg.protocol);
+        if trim.dropped.is_empty() {
+            return false;
         }
-        let dropped_count = dropped.len();
-        let archive_path = self.store.archive_messages(state.session_id, &dropped);
-        state.active_turn_start = state
-            .active_turn_start
-            .saturating_sub(dropped_count)
-            .min(state.session.messages.len());
+        let dropped_count = trim.dropped.len();
+        let archive_path = self.store.archive_messages(state.session_id, &trim.dropped);
+        if trim.front_dropped > 0 {
+            state.active_turn_start = state
+                .active_turn_start
+                .saturating_sub(trim.front_dropped)
+                .min(state.session.messages.len());
+        }
         let note = format_trim_note(&TrimReport {
             dropped_messages: dropped_count,
-            dropped_chars,
+            dropped_chars: trim.dropped_chars,
             archive_path,
         });
-        state
-            .session
-            .messages
-            .insert(0, encode_harness_note(self.cfg.protocol, &note));
-        state.active_turn_start = state.active_turn_start.saturating_add(1);
+        let added = insert_trim_notice(
+            &mut state.session.messages,
+            self.cfg.protocol,
+            &note,
+            trim.pinned_root,
+        );
+        if !trim.pinned_root {
+            state.active_turn_start = state.active_turn_start.saturating_add(added);
+        }
         self.store.save_checkpoint(state.session_id, state.session);
+        true
     }
 
     /// Perform one tool-less wrap-up call when step or wall-clock budget expires so completed work
@@ -271,6 +333,7 @@ impl TurnRuntime<'_> {
         state: &mut TurnState<'_>,
         stop: BudgetStop,
         req: &TurnRequest<'_>,
+        gov: &TurnGovernor<'_>,
     ) -> String {
         let reason = match stop {
             BudgetStop::MaxSteps(n) => format!("step limit ({n} tool steps) reached"),
@@ -279,10 +342,7 @@ impl TurnRuntime<'_> {
         let prompt = format!(
             "[harness] {reason}; tools are disabled for this final message. Briefly summarize what you completed, what remains, and any file paths or worker names."
         );
-        state
-            .session
-            .messages
-            .push(encode_harness_note(self.cfg.protocol, &prompt));
+        append_steer_message(self.cfg.protocol, &mut state.session.messages, &prompt);
         self.store.save_checkpoint(state.session_id, state.session);
 
         match self.call_model_step(
@@ -293,9 +353,11 @@ impl TurnRuntime<'_> {
                 allow_tools: false,
                 include_stream_usage: true,
                 active_turn_start: state.active_turn_start,
-                send_active_reasoning: false,
+                send_active_reasoning: true,
+                send_images: true,
             },
             req,
+            gov,
         ) {
             Ok(out) if !out.text.trim().is_empty() => {
                 state.stats.add_step(out.usage);
@@ -334,6 +396,9 @@ pub(super) fn run_unified_turn(
         served_model: None,
     };
     let mut empty_retries = 0usize;
+    let mut max_tokens_retries = 0usize;
+    let mut overflow_retries = 0usize;
+    let mut time_warned = false;
     let mut completed_steps = 0usize;
 
     rt.store.save_checkpoint(state.session_id, state.session);
@@ -359,12 +424,12 @@ pub(super) fn run_unified_turn(
 
         // 2) Check turn step & wall-clock budgets -> graceful wrap-up instead of fatal discard.
         if let Some(stop) = gov.check_budget(completed_steps) {
-            let reply = rt.graceful_wrap_up(&url, &mut state, stop, req);
+            let reply = rt.graceful_wrap_up(&url, &mut state, stop, req, &gov);
             return Ok((reply, state.served_model, state.stats));
         }
 
         // 3) Keep history within budget (70% low-water-mark trim + archive).
-        rt.enforce_context_budget(&mut state);
+        rt.enforce_context_budget(&mut state, rt.cfg.max_history_chars);
 
         // 4) Pure model call (complete SSE/JSON before executing any side-effecting tool).
         let step_out = match rt.call_model_step(
@@ -375,11 +440,23 @@ pub(super) fn run_unified_turn(
                 allow_tools: true,
                 include_stream_usage: true,
                 active_turn_start: state.active_turn_start,
-                send_active_reasoning: false,
+                send_active_reasoning: true,
+                send_images: true,
             },
             req,
+            &gov,
         ) {
             Ok(out) => out,
+            Err(err) if overflow_retries < 2 && is_context_overflow_err(&err.to_string()) => {
+                let cur_chars: usize = state.session.messages.iter().map(message_char_len).sum();
+                let tighter = (cur_chars * 65 / 100).max(4_000);
+                if rt.enforce_context_budget(&mut state, tighter) {
+                    overflow_retries += 1;
+                    continue;
+                }
+                rt.store.save_checkpoint(state.session_id, state.session);
+                return Err(err);
+            }
             Err(err) => {
                 rt.store.save_checkpoint(state.session_id, state.session);
                 return Err(err);
@@ -402,8 +479,31 @@ pub(super) fn run_unified_turn(
             return Ok((msg, state.served_model, state.stats));
         }
 
-        // 5) Final assistant message (no tool calls).
+        // 5) Final assistant message (no tool calls) — recover cleanly if cut off at max_tokens.
         if step_out.tool_calls.is_empty() {
+            if step_out.stop_reason == StopReason::MaxTokens
+                && max_tokens_retries < MAX_TRUNCATED_RETRIES
+            {
+                max_tokens_retries += 1;
+                if step_out.text.trim().is_empty() {
+                    // Reasoning exhausted max_tokens before emitting any visible reply or tool call:
+                    // avoid bloating history with a giant truncated CoT and nudge concise action.
+                    append_steer_message(
+                        rt.cfg.protocol,
+                        &mut state.session.messages,
+                        "[harness] previous step hit max_tokens while thinking before emitting a tool call or reply; think concisely and emit your next bash tool call or final answer directly.",
+                    );
+                } else {
+                    state.session.messages.push(step_out.assistant_message);
+                    append_steer_message(
+                        rt.cfg.protocol,
+                        &mut state.session.messages,
+                        "[harness] previous response was cut off at max_tokens; continue concisely from where you left off (or call bash if work remains).",
+                    );
+                }
+                rt.store.save_checkpoint(state.session_id, state.session);
+                continue;
+            }
             if step_out.text.trim().is_empty()
                 && step_out.stop_reason != StopReason::MaxTokens
                 && empty_retries < MAX_EMPTY_RETRIES
@@ -419,6 +519,7 @@ pub(super) fn run_unified_turn(
             rt.store.save_checkpoint(state.session_id, state.session);
             return Ok((reply, state.served_model, state.stats));
         }
+        max_tokens_retries = 0;
 
         // 6) Execute tool waves with live cancel watching, record results, and checkpoint.
         let tool_ctx = ToolContext {
@@ -447,6 +548,21 @@ pub(super) fn run_unified_turn(
                 "[harness] {remaining_steps} tool step(s) left before wrap-up"
             ));
         }
+        let rem_secs = gov
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        if !cancelled_after_tools
+            && !time_warned
+            && gov.turn_budget_secs >= MIN_BUDGET_FOR_TIME_WARN_SECS
+            && rem_secs > 0
+            && rem_secs <= LOW_TIME_WARN_SECS
+        {
+            time_warned = true;
+            note_parts.push(format!(
+                "[harness] ~{rem_secs}s left in turn budget; finalize required files and verification now"
+            ));
+        }
         let note = (!note_parts.is_empty()).then(|| note_parts.join("\n"));
 
         append_tool_results(
@@ -469,13 +585,36 @@ pub(super) fn run_unified_turn(
     }
 }
 
+fn is_context_overflow_err(err: &str) -> bool {
+    if !err.contains("API HTTP 400") && !err.contains("API HTTP 413") {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("context_length")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long")
+        || lower.contains("context window")
+}
+
+fn is_vision_unsupported_err(err: &str) -> bool {
+    if !err.contains("API HTTP 400") && !err.contains("API HTTP 422") {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("image_url")
+        || lower.contains("multimodal")
+        || lower.contains("vision")
+        || (lower.contains("image") && (lower.contains("not support") || lower.contains("invalid")))
+}
+
 fn run_tools_with_cancel_watch(
     calls: &[crate::api_engine::wire::ToolCall],
     req: &TurnRequest<'_>,
     layout: &crate::store::Layout,
     tool_ctx: &ToolContext<'_>,
     gov: &TurnGovernor<'_>,
-) -> Vec<String> {
+) -> Vec<ToolOutput> {
     if req.poll_interrupt.is_none() {
         return execute_tool_batch(calls, req, layout, tool_ctx);
     }

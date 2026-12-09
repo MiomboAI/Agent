@@ -27,11 +27,35 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 60;
+const MAX_BASH_TIMEOUT_SECS: u64 = 300;
+const TURN_TIMEOUT_HEADROOM_SECS: u64 = 15;
 const INLINE_OUTPUT_CAP_BYTES: usize = 12 * 1024;
 const INLINE_HEAD_BYTES: usize = 4 * 1024;
 const INLINE_TAIL_BYTES: usize = 6 * 1024;
 const SPOOL_MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// Decoded image attachment produced by `view_image`.
+#[derive(Debug, Clone)]
+pub(super) struct ImageAttachment {
+    pub(super) label: String,
+    pub(super) media_type: &'static str,
+    pub(super) data_b64: String,
+}
+
+/// Structured output returned by one executed tool call.
+#[derive(Debug, Clone)]
+pub(super) struct ToolOutput {
+    pub(super) text: String,
+    pub(super) image: Option<ImageAttachment>,
+}
+
+impl ToolOutput {
+    pub(super) fn text(text: String) -> Self {
+        Self { text, image: None }
+    }
+}
 
 /// Execution context shared across all tool invocations within one model turn.
 pub(super) struct ToolContext<'a> {
@@ -54,42 +78,167 @@ pub(super) fn execute_tool_batch(
     req: &TurnRequest<'_>,
     layout: &Layout,
     ctx: &ToolContext<'_>,
-) -> Vec<String> {
+) -> Vec<ToolOutput> {
     if calls.len() == 1 {
         return vec![execute_one_tool(&calls[0], req, layout, ctx)];
     }
     thread::scope(|scope| {
-        let handles: Vec<thread::ScopedJoinHandle<'_, String>> = calls
+        let handles: Vec<thread::ScopedJoinHandle<'_, ToolOutput>> = calls
             .iter()
             .map(|call| scope.spawn(move || execute_one_tool(call, req, layout, ctx)))
             .collect();
         handles
             .into_iter()
             .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| "error: tool execution thread panicked".to_string())
+                h.join().unwrap_or_else(|_| {
+                    ToolOutput::text("error: tool execution thread panicked".into())
+                })
             })
             .collect()
     })
 }
 
-/// Execute one model tool call (`bash`).
+/// Execute one model tool call (`bash` or `view_image`).
 pub(super) fn execute_one_tool(
     call: &ToolCall,
     req: &TurnRequest<'_>,
     layout: &Layout,
     ctx: &ToolContext<'_>,
-) -> String {
+) -> ToolOutput {
     if let Some(ref parse_err) = call.parse_error {
-        return format!(
+        return ToolOutput::text(format!(
             "error: malformed JSON arguments for `{}` tool ({parse_err}); retry with valid JSON",
             call.name
-        );
+        ));
     }
     match call.name.as_str() {
-        "bash" => execute_bash(&call.input, req, layout, ctx),
-        other => format!("error: unknown tool {other:?}; available tool is `bash`"),
+        "bash" => ToolOutput::text(execute_bash(&call.input, req, layout, ctx)),
+        "view_image" => execute_view_image(&call.input, req),
+        other => ToolOutput::text(format!(
+            "error: unknown tool {other:?}; available tools are `bash`, `view_image`"
+        )),
     }
+}
+
+fn execute_view_image(input: &Value, req: &TurnRequest<'_>) -> ToolOutput {
+    let raw_path = input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_path.is_empty() {
+        return ToolOutput::text("error: missing `path` argument".into());
+    }
+    let path = {
+        let p = Path::new(raw_path);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            req.workdir.join(p)
+        }
+    };
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) => {
+            return ToolOutput::text(format!(
+                "error: cannot stat image {}: {err}",
+                path.display()
+            ));
+        }
+    };
+    if !meta.is_file() {
+        return ToolOutput::text(format!("error: {} is not a regular file", path.display()));
+    }
+    let len = meta.len() as usize;
+    if len == 0 {
+        return ToolOutput::text(format!("error: image file {} is empty", path.display()));
+    }
+    if len > MAX_IMAGE_BYTES {
+        return ToolOutput::text(format!(
+            "error: image {} is {len} bytes (exceeds {} MiB limit); resize or crop it before viewing",
+            path.display(),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) => {
+            return ToolOutput::text(format!(
+                "error: cannot read image {}: {err}",
+                path.display()
+            ));
+        }
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return ToolOutput::text(format!(
+            "error: image {} exceeds {} MiB limit",
+            path.display(),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let Some(media_type) = detect_image_mime(&bytes) else {
+        return ToolOutput::text(format!(
+            "error: unsupported image format for {} (expected PNG, JPEG, WebP, or GIF)",
+            path.display()
+        ));
+    };
+    let data_b64 = base64_encode(&bytes);
+    ToolOutput {
+        text: format!(
+            "attached image {raw_path} ({media_type}, {} bytes)",
+            bytes.len()
+        ),
+        image: Some(ImageAttachment {
+            label: raw_path.to_string(),
+            media_type,
+            data_b64,
+        }),
+    }
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+    }
+    match remainder {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 fn execute_bash(
@@ -101,7 +250,15 @@ fn execute_bash(
     let Some(command) = input.get("command").and_then(Value::as_str) else {
         return "error: bash tool requires string `command`".to_string();
     };
-    let allowed_max = ctx.remaining_turn_secs();
+    let rem_turn = ctx.remaining_turn_secs();
+    let allowed_max = if rem_turn > TURN_TIMEOUT_HEADROOM_SECS * 2 {
+        rem_turn
+            .saturating_sub(TURN_TIMEOUT_HEADROOM_SECS)
+            .min(MAX_BASH_TIMEOUT_SECS)
+    } else {
+        rem_turn.min(MAX_BASH_TIMEOUT_SECS)
+    }
+    .max(1);
     let (timeout_secs, clamped_from) = match input.get("timeout_secs") {
         None | Some(Value::Null) => (DEFAULT_BASH_TIMEOUT_SECS.min(allowed_max).max(1), None),
         Some(v) => {
@@ -397,12 +554,21 @@ fn spawn_spool_reader<R: Read + Send + 'static>(
 }
 
 fn kill_process_group(pgid: u32) {
-    let _ = Command::new("kill")
+    if Command::new("kill")
         .args(["-KILL", &format!("-{pgid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_err()
+    {
+        let _ = Command::new("sh")
+            .args(["-c", &format!("kill -9 -{pgid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 fn shell_program() -> &'static Path {
@@ -578,5 +744,25 @@ mod tests {
             "missing true tail needle in saved spool file!"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_and_image_mime_detection_match_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(
+            detect_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(detect_image_mime(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(detect_image_mime(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(
+            detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(detect_image_mime(b"not an image"), None);
     }
 }

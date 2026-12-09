@@ -327,23 +327,48 @@ impl SessionStore {
     }
 }
 
+/// Approximate character budget charged for one attached vision image (~1k tokens) so raw
+/// base64 bytes do not trigger premature context trimming.
+const IMAGE_BUDGET_CHARS: usize = 4_000;
+
 /// Zero-allocation character-weight estimate for one serialized message value.
 pub(super) fn message_char_len(val: &Value) -> usize {
     match val {
         Value::String(s) => s.len(),
         Value::Array(arr) => arr.iter().map(message_char_len).sum(),
-        Value::Object(map) => map
-            .iter()
-            .map(|(k, v)| k.len() + message_char_len(v) + 4)
-            .sum(),
+        Value::Object(map) => {
+            if matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("image_url" | "image")
+            ) {
+                return IMAGE_BUDGET_CHARS;
+            }
+            map.iter()
+                .map(|(k, v)| k.len() + message_char_len(v) + 4)
+                .sum()
+        }
         Value::Number(_) => 8,
         Value::Bool(_) | Value::Null => 4,
     }
 }
 
-/// True when `msg` starts a clean user turn (never an Anthropic `tool_result` wrapper).
+/// True when `msg` is a synthetic `[harness]` control/budget note rather than a human user turn.
+fn is_harness_note(msg: &Value) -> bool {
+    msg.get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with("[harness]"))
+        || msg
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("[harness]"))
+}
+
+/// True when `msg` starts a clean human user turn (never an Anthropic `tool_result` or `[harness]` note).
 pub(super) fn is_clean_turn_start(msg: &Value, protocol: ApiProtocol) -> bool {
-    if msg.get("role").and_then(Value::as_str) != Some("user") {
+    if msg.get("role").and_then(Value::as_str) != Some("user") || is_harness_note(msg) {
         return false;
     }
     match protocol {
@@ -359,22 +384,37 @@ pub(super) fn is_clean_turn_start(msg: &Value, protocol: ApiProtocol) -> bool {
     }
 }
 
-/// Trim oldest complete turns when history exceeds `max_chars`, cutting down to
-/// the 70% low-water mark in one shot so subsequent turns keep KV prompt caching warm.
-/// Never splits an active tool pair or drops the latest turn. Returns the drained messages.
+/// Result of a low-water-mark trim pass.
+#[derive(Debug, Default)]
+pub(super) struct TrimOutcome {
+    pub(super) dropped: Vec<Value>,
+    pub(super) dropped_chars: usize,
+    /// Number of messages removed from the very front of `messages` (prior turns).
+    pub(super) front_dropped: usize,
+    /// True when intra-turn trimming ran while keeping `messages[0]` (the root prompt) pinned.
+    pub(super) pinned_root: bool,
+}
+
+/// Trim oldest complete turns (or oldest complete assistant+tool step groups within a long single
+/// turn, keeping `messages[0]` pinned) when history exceeds `max_chars`, cutting down to the 70%
+/// low-water mark in one shot so subsequent steps keep KV prompt caching warm.
+/// Never splits an active tool pair or drops the opening user task prompt of the active turn.
 pub(super) fn trim_history_low_water(
     messages: &mut Vec<Value>,
     max_chars: usize,
     protocol: ApiProtocol,
-) -> (Vec<Value>, usize) {
+) -> TrimOutcome {
+    let mut out = TrimOutcome::default();
     let sizes: Vec<usize> = messages.iter().map(message_char_len).collect();
     let total_chars: usize = sizes.iter().sum();
     if total_chars <= max_chars {
-        return (Vec::new(), 0);
+        return out;
     }
 
     let target_chars = (max_chars.saturating_mul(TRIM_LOW_WATER_NUM) / TRIM_LOW_WATER_DEN).max(1);
     let mut remaining_chars = total_chars;
+
+    // Stage 1: drop oldest complete prior user turns.
     let mut start: usize = 0;
     while remaining_chars > target_chars {
         let Some(next_start) = ((start + 1)..messages.len())
@@ -386,13 +426,79 @@ pub(super) fn trim_history_low_water(
         remaining_chars = remaining_chars.saturating_sub(dropped_slice);
         start = next_start;
     }
-
-    if start == 0 || start >= messages.len() {
-        return (Vec::new(), 0);
+    if start > 0 && start < messages.len() {
+        out.dropped_chars += sizes[..start].iter().sum::<usize>();
+        out.front_dropped = start;
+        out.dropped.extend(messages.drain(0..start));
     }
-    let dropped_chars: usize = sizes[..start].iter().sum();
-    let dropped: Vec<Value> = messages.drain(0..start).collect();
-    (dropped, dropped_chars)
+
+    // Stage 2: if a single active turn STILL exceeds `max_chars`, pin `messages[0]` (the user
+    // prompt) and drop the oldest complete assistant+tool step groups down to the 70% target,
+    // always preserving at least the last 2 assistant step groups.
+    let cur_sizes: Vec<usize> = messages.iter().map(message_char_len).collect();
+    let cur_total: usize = cur_sizes.iter().sum();
+    if cur_total > max_chars && messages.len() > 4 {
+        let pin_root = is_clean_turn_start(&messages[0], protocol);
+        let prefix_len = usize::from(pin_root);
+        let asst_starts: Vec<usize> = (prefix_len..messages.len())
+            .filter(|&i| messages[i].get("role").and_then(Value::as_str) == Some("assistant"))
+            .collect();
+        if asst_starts.len() > 2 {
+            let max_cut_idx = asst_starts.len() - 2; // preserve at least last 2 assistant step groups
+            let mut rem = cur_total;
+            let mut cut = prefix_len;
+            for &next_asst in &asst_starts[1..=max_cut_idx] {
+                let slice_chars: usize = cur_sizes[cut..next_asst].iter().sum();
+                rem = rem.saturating_sub(slice_chars);
+                cut = next_asst;
+                if rem <= target_chars {
+                    break;
+                }
+            }
+            if cut > prefix_len && cut < messages.len() {
+                out.dropped_chars += cur_sizes[prefix_len..cut].iter().sum::<usize>();
+                out.dropped.extend(messages.drain(prefix_len..cut));
+                out.pinned_root = pin_root;
+            }
+        }
+    }
+    out
+}
+
+/// Insert a trim notice without breaking Anthropic's strict `user`/`assistant` role alternation.
+pub(super) fn insert_trim_notice(
+    messages: &mut Vec<Value>,
+    protocol: ApiProtocol,
+    note: &str,
+    pinned_root: bool,
+) -> usize {
+    let idx = usize::from(pinned_root && !messages.is_empty());
+    match protocol {
+        ApiProtocol::OpenAi => {
+            messages.insert(idx, json!({ "role": "user", "content": note }));
+            1
+        }
+        ApiProtocol::Anthropic => {
+            if let Some(target) = messages
+                .get_mut(0)
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            {
+                if let Some(arr) = target.get_mut("content").and_then(Value::as_array_mut) {
+                    if pinned_root {
+                        arr.push(json!({ "type": "text", "text": note }));
+                    } else {
+                        arr.insert(0, json!({ "type": "text", "text": note }));
+                    }
+                    return 0;
+                }
+            }
+            messages.insert(
+                idx,
+                json!({ "role": "user", "content": [{ "type": "text", "text": note }] }),
+            );
+            1
+        }
+    }
 }
 
 /// Splice synthetic `NO_RESULT` tool outputs after any assistant tool calls left unanswered by a
