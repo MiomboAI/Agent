@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Hosted Vercel Board listener (`agent plugin vercel-board`).
+"""Push-realtime Hosted Vercel Board listener (`agent plugin vercel-board`).
 
-Polls subscribed Vercel Board channels via `vb read --json`, routes matching messages into
-`$AGENT_ROOT/state/inbox/` with local-first trust labels (`owner`/`lead`/`peer`), and posts
-final replies from `state/outbox/vercel-board/` back via `vb post` / `vb reply`.
+Event-driven in steady state (zero polling):
+  - Inbound: persistent `vb tail --json [--after <cursor>]` live event stream
+  - Typing: asynchronous best-effort `vb typing <thread_id>` when a turn is triggered
+  - Outbound: `DirWatcher` (`inotify`/`kqueue`) on `$AGENT_ROOT/state/outbox/vercel-board/`
+    with live streaming replies (`vb reply`/`vb post` + throttled `vb edit`)
 """
 
 from __future__ import annotations
@@ -11,119 +13,311 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parents[1] / "lib"))
 
-from agent_plugin import agent_root, atomic_write_json, ensure_private_dir, poll_outbox, push_inbox
-from vb_lib import extract_messages, load_vb_config, parse_vb_addr, route_inbound, run_vb
+from agent_plugin import (
+    DirWatcher,
+    agent_root,
+    atomic_write_json,
+    ensure_private_dir,
+    poll_outbox,
+    push_inbox,
+)
+from vb_lib import (
+    extract_messages,
+    extract_posted_id,
+    load_vb_config,
+    parse_tail_event,
+    parse_vb_addr,
+    route_inbound,
+    run_vb,
+    spawn_vb_tail,
+)
 
 MAX_SEEN_IDS = 1000
+STREAM_EDIT_THROTTLE_SECS = 0.55
 
 
-def _load_seen(path: Path) -> list[str]:
+def _load_state(path: Path) -> tuple[list[str], str | None]:
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("seen"), list):
-                return [str(x) for x in data["seen"]]
+            if isinstance(data, dict):
+                seen = [str(x) for x in data.get("seen", [])] if isinstance(data.get("seen"), list) else []
+                cur = str(data.get("cursor")).strip() if data.get("cursor") else None
+                return seen, cur
         except Exception:
             pass
-    return []
+    return [], None
 
 
 def main() -> int:
     root = agent_root()
     cfg = load_vb_config(root)
     state_path = root / "state" / "vercel-board" / "seen.json"
+    outbox_dir = root / "state" / "outbox" / "vercel-board"
     ensure_private_dir(state_path.parent)
+    ensure_private_dir(outbox_dir)
     channels = [c for c in cfg["channels"] if c != "*"]
 
-    stop = False
+    stop_ev = threading.Event()
+    abort_hooks: list[Callable[[], None]] = []
+    state_lock = threading.Lock()
+    seen_list, cursor = _load_state(state_path)
+    seen_set = set(seen_list)
+    backfill = os.environ.get("VERCEL_BOARD_BACKFILL", "").strip().lower() in ("1", "true", "yes")
+
+    def _save_state_locked() -> None:
+        nonlocal seen_list
+        if len(seen_list) > MAX_SEEN_IDS:
+            seen_list = seen_list[-MAX_SEEN_IDS:]
+        atomic_write_json(state_path, {"seen": seen_list, "cursor": cursor})
+
+    def _mark_seen(mid: str, new_cursor: str | None = None) -> bool:
+        """Record `mid`; returns False if already seen."""
+        nonlocal cursor
+        with state_lock:
+            changed = False
+            if new_cursor and new_cursor != cursor:
+                cursor = new_cursor
+                changed = True
+            if mid in seen_set:
+                if changed:
+                    _save_state_locked()
+                return False
+            seen_set.add(mid)
+            seen_list.append(mid)
+            _save_state_locked()
+            return True
+
+    def _fire_typing(thread_id: str | None) -> None:
+        if not thread_id:
+            return
+
+        def _bg() -> None:
+            try:
+                run_vb(cfg, ["typing", thread_id, "thinking...", "--json", "--as", cfg["profile"]], timeout=5.0)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _handle_inbound_msg(msg: dict[str, Any], new_cursor: str | None = None) -> None:
+        mid = str(msg.get("id") or "")
+        if not mid or not _mark_seen(mid, new_cursor=new_cursor):
+            return
+        event = route_inbound(cfg, msg)
+        if event is None:
+            return
+        push_inbox(root, event)
+        _fire_typing(msg.get("thread_id") or mid)
 
     def _on_stop(*_args: Any) -> None:
-        nonlocal stop
-        stop = True
+        stop_ev.set()
+        for hook in list(abort_hooks):
+            try:
+                hook()
+            except Exception:
+                pass
 
     signal.signal(signal.SIGINT, _on_stop)
     signal.signal(signal.SIGTERM, _on_stop)
 
-    seen_list = _load_seen(state_path)
-    seen_set = set(seen_list)
-    backfill = os.environ.get("VERCEL_BOARD_BACKFILL", "").strip().lower() in ("1", "true", "yes")
-
-    # On first run, stamp existing message IDs unless VERCEL_BOARD_BACKFILL=1.
-    if not state_path.is_file() and not backfill:
+    # Initial sync: stamp existing messages on first boot (or route them if backfill=1).
+    if not state_path.is_file():
         for ch in channels:
             try:
-                for msg in extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch):
-                    if msg["id"] not in seen_set:
-                        seen_set.add(msg["id"])
-                        seen_list.append(msg["id"])
+                raw_res = run_vb(cfg, ["read", ch, "--json"])
+                if isinstance(raw_res, dict) and raw_res.get("cursor"):
+                    cursor = str(raw_res["cursor"])
+                for msg in extract_messages(raw_res, ch):
+                    if backfill:
+                        _handle_inbound_msg(msg)
+                    else:
+                        _mark_seen(msg["id"])
             except Exception as exc:
                 print(f"vercel-board: initial sync failed for {ch}: {exc}", file=sys.stderr, flush=True)
-        atomic_write_json(state_path, {"seen": seen_list[-MAX_SEEN_IDS:]})
+        with state_lock:
+            _save_state_locked()
 
+    # Thread 1: zero-polling outbound watcher with live `vb edit` streaming.
+    def _outbox_loop() -> None:
+        # addr -> (msg_id, last_edit_mono, last_text)
+        live_drafts: dict[str, tuple[str, float, str]] = {}
+        with DirWatcher([outbox_dir]) as watcher:
+            abort_hooks.append(watcher.wakeup)
+            while not stop_ev.is_set():
+                handled = False
+                for path, out in poll_outbox(root, "vercel-board"):
+                    handled = True
+                    addr = str(out.get("addr") or "")
+                    text = str(out.get("text") or "").strip()
+                    is_partial = bool(out.get("partial"))
+                    if not text:
+                        path.unlink(missing_ok=True)
+                        continue
+                    try:
+                        ch, thread_id = parse_vb_addr(addr)
+                        draft = live_drafts.get(addr)
+                        now_m = time.monotonic()
+                        if is_partial:
+                            if draft is None:
+                                argv = (
+                                    ["reply", thread_id, text, "--json", "--as", cfg["profile"]]
+                                    if thread_id
+                                    else ["post", ch, text, "--json", "--as", cfg["profile"]]
+                                )
+                                posted = run_vb(cfg, argv)
+                                pid = extract_posted_id(posted)
+                                if pid:
+                                    _mark_seen(pid)
+                                    live_drafts[addr] = (pid, now_m, text)
+                            else:
+                                pid, last_m, last_txt = draft
+                                if text != last_txt and (now_m - last_m) >= STREAM_EDIT_THROTTLE_SECS:
+                                    try:
+                                        run_vb(cfg, ["edit", pid, text, "--json", "--as", cfg["profile"]])
+                                        live_drafts[addr] = (pid, now_m, text)
+                                    except Exception:
+                                        pass
+                            path.unlink(missing_ok=True)
+                        else:
+                            if draft is not None:
+                                pid, _, last_txt = draft
+                                if text != last_txt:
+                                    try:
+                                        run_vb(cfg, ["edit", pid, text, "--json", "--as", cfg["profile"]])
+                                    except Exception:
+                                        # Fall back to posting final message if edit is unsupported.
+                                        argv = (
+                                            ["reply", thread_id, text, "--json", "--as", cfg["profile"]]
+                                            if thread_id
+                                            else ["post", ch, text, "--json", "--as", cfg["profile"]]
+                                        )
+                                        posted = run_vb(cfg, argv)
+                                        npid = extract_posted_id(posted)
+                                        if npid:
+                                            _mark_seen(npid)
+                                live_drafts.pop(addr, None)
+                            else:
+                                argv = (
+                                    ["reply", thread_id, text, "--json", "--as", cfg["profile"]]
+                                    if thread_id
+                                    else ["post", ch, text, "--json", "--as", cfg["profile"]]
+                                )
+                                posted = run_vb(cfg, argv)
+                                pid = extract_posted_id(posted)
+                                if pid:
+                                    _mark_seen(pid)
+                            path.unlink(missing_ok=True)
+                    except Exception as exc:
+                        print(f"vercel-board: outbox delivery failed ({path.name}): {exc}", file=sys.stderr, flush=True)
+                if not handled:
+                    watcher.wait(timeout=2.0)
+
+    out_thread = threading.Thread(target=_outbox_loop, daemon=True)
+    out_thread.start()
+
+    tail_channel = channels[0] if (len(channels) == 1 and "*" not in cfg["channels"]) else None
     print(
-        f"vercel-board listener ready (profile={cfg['profile']} bin={cfg['bin']} channels={channels})",
+        f"vercel-board listener ready [realtime/vb-tail] (profile={cfg['profile']} bin={cfg['bin']} channels={channels})",
         file=sys.stderr,
         flush=True,
     )
 
-    while not stop:
-        changed = False
-        for ch in channels:
-            try:
-                for msg in extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch):
-                    if msg["id"] in seen_set:
-                        continue
-                    seen_set.add(msg["id"])
-                    seen_list.append(msg["id"])
-                    changed = True
-                    event = route_inbound(cfg, msg)
-                    if event is not None:
-                        push_inbox(root, event)
-            except Exception as exc:
-                print(f"vercel-board: poll error ({ch}): {exc}", file=sys.stderr, flush=True)
-        if changed:
-            if len(seen_list) > MAX_SEEN_IDS:
-                seen_list = seen_list[-MAX_SEEN_IDS:]
-                seen_set = set(seen_list)
-            atomic_write_json(state_path, {"seen": seen_list})
-
-        for path, out in poll_outbox(root, "vercel-board"):
-            if out.get("partial"):
-                path.unlink(missing_ok=True)
-                continue
-            addr = str(out.get("addr") or "")
-            text = str(out.get("text") or "").strip()
-            if not text:
-                path.unlink(missing_ok=True)
-                continue
-            try:
-                ch, thread_id = parse_vb_addr(addr)
-                argv = (
-                    ["reply", thread_id, text, "--json", "--as", cfg["profile"]]
-                    if thread_id
-                    else ["post", ch, text, "--json", "--as", cfg["profile"]]
+    # Main thread: persistent push stream via `vb tail --json` (graceful fallback only for legacy CLIs lacking `tail`).
+    backoff = 0.5
+    tail_unsupported = False
+    while not stop_ev.is_set() and not tail_unsupported:
+        proc: subprocess.Popen[str] | None = None
+        got_valid_line = False
+        try:
+            with state_lock:
+                cur_after = cursor
+            proc = spawn_vb_tail(cfg, channel=tail_channel, after=cur_after)
+            p_ref = proc
+            abort_hooks.append(lambda: p_ref.terminate())
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if stop_ev.is_set():
+                    break
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    raw_obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(raw_obj, dict) and raw_obj.get("raw_cmd") == "tail":
+                    tail_unsupported = True
+                    break
+                got_valid_line = True
+                backoff = 0.5
+                ev_cur, msg = parse_tail_event(stripped, default_channel=tail_channel or "")
+                if msg is not None:
+                    _handle_inbound_msg(msg, new_cursor=ev_cur)
+                elif ev_cur:
+                    with state_lock:
+                        if ev_cur != cursor:
+                            cursor = ev_cur
+                            _save_state_locked()
+            rc = proc.wait(timeout=3)
+            err_txt = proc.stderr.read().strip() if proc.stderr else ""
+            if not stop_ev.is_set() and not got_valid_line and not tail_unsupported:
+                if "unknown command" in err_txt.lower() or "not found" in err_txt.lower():
+                    tail_unsupported = True
+                    break
+                print(
+                    f"vercel-board: vb tail exited rc={rc} ({err_txt[:200]}); reconnecting in {backoff:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
                 )
-                posted = run_vb(cfg, argv)
-                if isinstance(posted, dict) and posted.get("id"):
-                    pid = str(posted["id"])
-                    seen_set.add(pid)
-                    seen_list.append(pid)
-                    atomic_write_json(state_path, {"seen": seen_list[-MAX_SEEN_IDS:]})
-                path.unlink(missing_ok=True)
-            except Exception as exc:
-                print(f"vercel-board: outbox delivery failed ({path.name}): {exc}", file=sys.stderr, flush=True)
+                stop_ev.wait(backoff)
+                backoff = min(5.0, backoff * 2.0)
+        except Exception as exc:
+            if not stop_ev.is_set():
+                print(f"vercel-board: tail stream error ({exc}); reconnecting in {backoff:.1f}s", file=sys.stderr, flush=True)
+                stop_ev.wait(backoff)
+                backoff = min(5.0, backoff * 2.0)
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
 
-        time.sleep(cfg["poll_secs"])
+    # Legacy fallback ONLY when the configured CLI binary does not implement `tail`.
+    if tail_unsupported and not stop_ev.is_set():
+        print("vercel-board: CLI lacks `tail`; falling back to read loop", file=sys.stderr, flush=True)
+        while not stop_ev.is_set():
+            for ch in channels:
+                try:
+                    for msg in extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch):
+                        _handle_inbound_msg(msg)
+                except Exception as exc:
+                    print(f"vercel-board: read fallback error ({ch}): {exc}", file=sys.stderr, flush=True)
+            stop_ev.wait(cfg["poll_secs"])
 
+    stop_ev.set()
+    for hook in list(abort_hooks):
+        try:
+            hook()
+        except Exception:
+            pass
     return 0
 
 

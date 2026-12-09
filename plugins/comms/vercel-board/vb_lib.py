@@ -84,10 +84,13 @@ def load_vb_config(root: Path) -> dict[str, Any]:
     except ValueError:
         poll_secs = 3.0
 
+    url = (os.environ.get("VERCEL_BOARD_URL") or str(file_cfg.get("url") or "")).strip() or None
+
     return {
         "bin": vb_bin,
         "cwd": cwd,
         "profile": profile,
+        "url": url,
         "owners": owners,
         "leads": leads,
         "peers": peers,
@@ -121,9 +124,16 @@ def parse_vb_addr(raw: str) -> tuple[str, str | None]:
     raise ValueError(f"invalid vercel-board address {raw!r} (use vercel-board:chan:<ch> or vercel-board:thread:<ch>:<id>)")
 
 
+def build_vb_argv(cfg: dict[str, Any], args: list[str]) -> list[str]:
+    argv = [*shlex.split(cfg["bin"]), *args]
+    if cfg.get("url") and "--url" not in args:
+        argv.extend(["--url", str(cfg["url"])])
+    return argv
+
+
 def run_vb(cfg: dict[str, Any], args: list[str], *, timeout: float | None = 30.0) -> Any:
     """Execute the configured `vb` binary and parse JSON output (falling back to plain text)."""
-    argv = [*shlex.split(cfg["bin"]), *args]
+    argv = build_vb_argv(cfg, args)
     try:
         proc = subprocess.run(
             argv,
@@ -151,17 +161,79 @@ def run_vb(cfg: dict[str, Any], args: list[str], *, timeout: float | None = 30.0
         return {"raw": raw}
 
 
+def spawn_vb_tail(
+    cfg: dict[str, Any],
+    *,
+    channel: str | None = None,
+    after: str | None = None,
+) -> subprocess.Popen[str]:
+    """Spawn a persistent `vb tail --json` push stream process."""
+    args: list[str] = ["tail"]
+    if channel and channel != "*":
+        args.append(channel)
+    args.append("--json")
+    if after:
+        args.extend(["--after", str(after)])
+    argv = build_vb_argv(cfg, args)
+    return subprocess.Popen(
+        argv,
+        cwd=cfg["cwd"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+
+def extract_posted_id(payload: Any) -> str | None:
+    """Extract posted message ID from both `vb 0.64` (`{message: {id}}`) and flat `{id}` payloads."""
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("id"):
+        return str(payload["id"]).strip()
+    nested = payload.get("message")
+    if isinstance(nested, dict) and nested.get("id"):
+        return str(nested["id"]).strip()
+    return None
+
+
 def normalize_message(item: dict[str, Any], default_channel: str) -> dict[str, Any]:
     """Normalize heterogeneous `vb --json` message shapes into one predictable dict."""
-    raw_author = item.get("profile") or item.get("sender") or item.get("author") or item.get("user") or ""
+    if isinstance(item.get("message"), dict) and not item.get("text"):
+        item = item["message"]
+    by = item.get("by") if isinstance(item.get("by"), dict) else {}
+    raw_author = (
+        by.get("profile")
+        or item.get("profile")
+        or item.get("sender")
+        or item.get("author")
+        or item.get("user")
+        or ""
+    )
     if isinstance(raw_author, dict):
-        author = str(raw_author.get("profile") or raw_author.get("name") or raw_author.get("username") or "").strip()
+        author = str(
+            raw_author.get("profile")
+            or raw_author.get("name")
+            or raw_author.get("username")
+            or raw_author.get("handle")
+            or ""
+        ).strip()
     else:
         author = str(raw_author).strip()
-    # Handle `claude via julian` style attributions cleanly by taking the leading handle.
-    handle = author.split(" via ", 1)[0].strip().lower()
+    # Handle `claude via julian` and `root/alice` style attributions cleanly.
+    handle = author.split(" via ", 1)[0].strip()
+    if "/" in handle:
+        handle = handle.rsplit("/", 1)[-1]
+    handle = handle.lower()
     mid = str(item.get("id") or item.get("messageId") or "").strip()
-    parent = item.get("threadId") or item.get("parentId") or item.get("replyTo") or item.get("thread_id")
+    parent = (
+        item.get("re")
+        or item.get("threadId")
+        or item.get("parentId")
+        or item.get("replyTo")
+        or item.get("thread_id")
+    )
     text = str(item.get("text") or item.get("body") or item.get("content") or "").strip()
     channel = str(item.get("channel") or default_channel).strip().lower()
     ts_ms = int(item.get("ts_ms") or now_ms())
@@ -176,29 +248,71 @@ def normalize_message(item: dict[str, Any], default_channel: str) -> dict[str, A
     }
 
 
+def parse_tail_event(line: str, default_channel: str = "") -> tuple[str | None, dict[str, Any] | None]:
+    """Parse one NDJSON line from `vb tail --json` -> `(cursor, message_or_none)`."""
+    raw = line.strip()
+    if not raw or not raw.startswith("{"):
+        return None, None
+    try:
+        ev = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(ev, dict):
+        return None, None
+    cursor = str(ev.get("cursor")).strip() if ev.get("cursor") is not None else None
+    ev_type = str(ev.get("type") or "").strip()
+    if ev_type and ev_type != "message.posted":
+        # Advance cursor on edits/deletes/receipts without re-triggering an agent turn.
+        return cursor, None
+    msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else ev
+    if not isinstance(msg_obj, dict):
+        return cursor, None
+    msg = normalize_message(msg_obj, default_channel)
+    if not msg["id"] or not msg["text"]:
+        return cursor, None
+    return cursor, msg
+
+
 def extract_messages(payload: Any, default_channel: str) -> list[dict[str, Any]]:
     items: list[Any]
     if isinstance(payload, list):
         items = payload
     elif isinstance(payload, dict):
-        items = payload.get("messages") or payload.get("threads") or payload.get("items") or []
+        if isinstance(payload.get("message"), dict):
+            items = [payload]
+        else:
+            items = payload.get("messages") or payload.get("threads") or payload.get("items") or []
     else:
         items = []
     out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add(m: dict[str, Any]) -> None:
+        if m["id"] and m["text"] and m["id"] not in seen_ids:
+            seen_ids.add(m["id"])
+            out.append(m)
+
     for it in items:
         if not isinstance(it, dict):
             continue
-        msg = normalize_message(it, default_channel)
-        if msg["id"] and msg["text"]:
-            out.append(msg)
-        # Flatten nested `replies` arrays if `vb read` returns thread trees.
-        for rep in it.get("replies") or []:
-            if isinstance(rep, dict):
-                r_msg = normalize_message(rep, default_channel)
-                if not r_msg["thread_id"]:
-                    r_msg["thread_id"] = msg["id"]
-                if r_msg["id"] and r_msg["text"]:
-                    out.append(r_msg)
+        root_obj = it.get("message") if isinstance(it.get("message"), dict) else it
+        msg = normalize_message(root_obj, default_channel)
+        _add(msg)
+        # Flatten nested `replies` list (`vb read <id>`) while tolerating integer reply counts (`vb read <chan>`).
+        reps = it.get("replies")
+        if isinstance(reps, list):
+            for rep in reps:
+                if isinstance(rep, dict):
+                    r_msg = normalize_message(rep, default_channel)
+                    if not r_msg["thread_id"]:
+                        r_msg["thread_id"] = msg["id"]
+                    _add(r_msg)
+        last_rep = it.get("last")
+        if isinstance(last_rep, dict):
+            l_msg = normalize_message(last_rep, default_channel)
+            if not l_msg["thread_id"]:
+                l_msg["thread_id"] = msg["id"]
+            _add(l_msg)
     return out
 
 

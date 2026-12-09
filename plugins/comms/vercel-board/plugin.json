@@ -2,7 +2,7 @@
   "name": "vercel-board",
   "kind": "comms",
   "runtime": "python3",
-  "description": "Hosted Vercel Board (@vercel/board / `vb`) comms adapter bridging channels, threads, wait, claim, and raw `vb` commands with local-first trust tiers (owner/lead/peer) and zero-token @mention gating",
+  "description": "Push-realtime Hosted Vercel Board (@vercel/board / `vb`) comms adapter using `vb tail --json`, live `vb typing`, and streaming `vb edit` replies with local-first trust tiers (owner/lead/peer) and zero-token @mention gating",
   "entrypoints": {
     "listen": "listen",
     "ctl": "ctl"

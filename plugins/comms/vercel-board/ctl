@@ -24,8 +24,10 @@ def main() -> int:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "Usage: agent ctl comms vercel-board <send|read|who|channels|wait|claim|raw> [args]\n"
+            "Usage: agent ctl comms vercel-board <send|edit|typing|read|who|channels|wait|claim|raw> [args]\n"
             "  send <vercel-board:chan:C|vercel-board:thread:C:ID> <text...>\n"
+            "  edit <msg-id> <text...>\n"
+            "  typing <msg-id> [status]\n"
             "  read <addr> [--limit N]\n"
             "  who\n"
             "  channels\n"
@@ -48,6 +50,18 @@ def main() -> int:
                 else ["post", ch, text, "--json", "--as", cfg["profile"]]
             )
             emit(run_vb(cfg, argv))
+        elif cmd == "edit":
+            if len(rest) < 2:
+                raise ValueError("usage: agent ctl comms vercel-board edit <msg-id> <text...>")
+            emit(run_vb(cfg, ["edit", rest[0].lstrip("#"), " ".join(rest[1:]).strip(), "--json", "--as", cfg["profile"]]))
+        elif cmd == "typing":
+            if not rest:
+                raise ValueError("usage: agent ctl comms vercel-board typing <msg-id> [status]")
+            argv = ["typing", rest[0].lstrip("#")]
+            if len(rest) > 1:
+                argv.append(" ".join(rest[1:]).strip())
+            argv.extend(["--json", "--as", cfg["profile"]])
+            emit(run_vb(cfg, argv))
         elif cmd == "read":
             if not rest:
                 raise ValueError("usage: agent ctl read vercel-board:<chan:C|thread:C:ID> [--limit N]")
@@ -55,9 +69,16 @@ def main() -> int:
             limit = 30
             if len(rest) >= 3 and rest[1] == "--limit":
                 limit = max(1, int(rest[2]))
-            msgs = extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch)
+            msgs: list[dict[str, Any]] = []
             if thread_id:
-                msgs = [m for m in msgs if m["id"] == thread_id or m.get("thread_id") == thread_id]
+                try:
+                    msgs = extract_messages(run_vb(cfg, ["read", thread_id, "--json"]), ch)
+                except Exception:
+                    msgs = []
+            if not msgs:
+                msgs = extract_messages(run_vb(cfg, ["read", ch, "--json"]), ch)
+                if thread_id:
+                    msgs = [m for m in msgs if m["id"] == thread_id or m.get("thread_id") == thread_id]
             msgs = msgs[-limit:]
             for m in msgs:
                 m["trust_tier"] = classify_sender(cfg, m["sender"]) or "untrusted"
@@ -72,7 +93,13 @@ def main() -> int:
                 "channels": cfg["channels"],
             })
         elif cmd == "channels":
-            emit(run_vb(cfg, ["channels", "--json"]))
+            try:
+                res = run_vb(cfg, ["channels", "list", "--json"])
+                if isinstance(res, dict) and res.get("raw_cmd") == "channels":
+                    res = run_vb(cfg, ["channels", "--json"])
+                emit(res)
+            except Exception:
+                emit(run_vb(cfg, ["channels", "--json"]))
         elif cmd == "wait":
             if not rest:
                 raise ValueError("usage: agent ctl comms vercel-board wait <channel-or-id> [--after ID] [--timeout 30m]")
@@ -80,7 +107,13 @@ def main() -> int:
         elif cmd == "claim":
             if not rest:
                 raise ValueError("usage: agent ctl comms vercel-board claim <task-id> [args...]")
-            emit(run_vb(cfg, ["claim", *rest, "--json", "--as", cfg["profile"]]))
+            try:
+                res = run_vb(cfg, ["tasks", "claim", *rest, "--json", "--as", cfg["profile"]])
+                if isinstance(res, dict) and res.get("raw_cmd") == "tasks":
+                    res = run_vb(cfg, ["claim", *rest, "--json", "--as", cfg["profile"]])
+                emit(res)
+            except Exception:
+                emit(run_vb(cfg, ["claim", *rest, "--json", "--as", cfg["profile"]]))
         elif cmd == "raw":
             if not rest:
                 raise ValueError("usage: agent ctl comms vercel-board raw <vb-args...>")

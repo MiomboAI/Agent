@@ -1938,6 +1938,358 @@ class TestVercelBoardCommsPlugin(unittest.TestCase):
                     p.stderr.close()
             shutil.rmtree(base, ignore_errors=True)
 
+    def test_board_realtime_sse_streaming_edits_and_dir_watcher(self) -> None:
+        """Verify kernel DirWatcher, board HTTP SSE push (incl. external WAL writes), and live partial->edit streaming."""
+        import socket
+        import threading
+        import urllib.error
+        import urllib.request
+
+        sys.path.insert(0, str(REPO / "plugins" / "lib"))
+        from agent_plugin import DirWatcher, atomic_write_json  # type: ignore
+
+        base = Path(tempfile.mkdtemp(prefix="agent-board-rt-"))
+        procs: list[subprocess.Popen] = []
+        try:
+            # 1) Kernel DirWatcher uses native inotify/kqueue and wakes in <100ms on file write.
+            watch_dir = base / "wdir"
+            watch_dir.mkdir()
+            with DirWatcher([watch_dir]) as dw:
+                if sys.platform.startswith("linux"):
+                    self.assertEqual(dw.backend, "inotify")
+                t_hit: list[float] = []
+
+                def _writer() -> None:
+                    time.sleep(0.03)
+                    atomic_write_json(watch_dir / "evt.json", {"ok": True})
+
+                th = threading.Thread(target=_writer, daemon=True)
+                th.start()
+                t0 = time.monotonic()
+                woke = dw.wait(timeout=2.0)
+                dt = time.monotonic() - t0
+                th.join(timeout=1.0)
+                self.assertTrue(woke)
+                self.assertLess(dt, 0.5, f"DirWatcher wake took too long ({dt:.3f}s)")
+
+            # 2) Start self-hosted board HTTP hub with auth token and verify SSE push + streaming edits.
+            board_dir = base / "board_data"
+            hub_root = base / "hub_root"
+            agent_root_dir = base / "agent_rt"
+            hub_root.mkdir()
+            agent_root_dir.mkdir()
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+
+            hub_env = {**os.environ, "AGENT_ROOT": str(hub_root), "AGENT_PLUGINS_DIR": str(REPO / "plugins")}
+            procs.append(
+                subprocess.Popen(
+                    [
+                        str(AGENT_BIN), "ctl", "comms", "board", "serve",
+                        "--bind", f"127.0.0.1:{port}",
+                        "--board", str(board_dir),
+                        "--token", "sec-rt-tok",
+                    ],
+                    env=hub_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            # Unauthenticated SSE rejected with 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/events", timeout=2)
+            self.assertEqual(ctx.exception.code, 401)
+            ctx.exception.close()
+
+            # Open authenticated SSE client in background thread
+            sse_events: list[tuple[str, dict]] = []
+            sse_ready = threading.Event()
+            sse_stop = threading.Event()
+            sse_resp_ref: list = []
+
+            def _sse_reader() -> None:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/events?token=sec-rt-tok")
+                try:
+                    resp = urllib.request.urlopen(req, timeout=10)
+                    sse_resp_ref.append(resp)
+                    evt_name = "message"
+                    while not sse_stop.is_set():
+                        raw = resp.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if line == ": connected":
+                            sse_ready.set()
+                        elif line.startswith("event:"):
+                            evt_name = line[6:].strip()
+                        elif line.startswith("data:"):
+                            sse_events.append((evt_name, json.loads(line[5:].strip())))
+                            evt_name = "message"
+                except Exception:
+                    pass
+
+            sse_th = threading.Thread(target=_sse_reader, daemon=True)
+            sse_th.start()
+            self.assertTrue(sse_ready.wait(timeout=3.0), "SSE client did not connect")
+
+            # Start board listener pointing at the HTTP hub (SSE inbound + DirWatcher outbound streaming)
+            (agent_root_dir / "board.json").write_text(
+                json.dumps({
+                    "board": f"http://127.0.0.1:{port}",
+                    "name": "atlas",
+                    "channels": {"dev": "mentions"},
+                    "trust": {"owners": ["derek"], "leads": [], "peers": ["*"]},
+                }),
+                encoding="utf-8",
+            )
+            ag_env = {
+                **os.environ,
+                "AGENT_ROOT": str(agent_root_dir),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "AGENT_BOARD_TOKEN": "sec-rt-tok",
+            }
+            procs.append(
+                subprocess.Popen(
+                    [str(AGENT_BIN), "plugin", "board"],
+                    env=ag_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            time.sleep(0.35)
+
+            # External local SQLite write directly to board_dir MUST push through hub SSE -> agent inbox!
+            ext_env = {
+                **os.environ,
+                "AGENT_ROOT": str(hub_root),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+                "AGENT_BOARD": str(board_dir),
+                "AGENT_NAME": "derek",
+            }
+            t_post = time.monotonic()
+            subprocess.check_call(
+                [str(AGENT_BIN), "ctl", "send", "board:chan:dev", "@atlas live wal push"],
+                env=ext_env,
+                stdout=subprocess.DEVNULL,
+            )
+            # Wait for both SSE event and agent inbox delivery
+            inbox_dir = agent_root_dir / "state" / "inbox"
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                has_sse = any(et == "message" and "live wal push" in d.get("text", "") for et, d in sse_events)
+                has_in = inbox_dir.is_dir() and any(inbox_dir.glob("*.json"))
+                if has_sse and has_in:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                any(et == "message" and "live wal push" in d.get("text", "") for et, d in sse_events),
+                f"external SQLite write did not push via SSE: {sse_events}",
+            )
+            self.assertTrue(inbox_dir.is_dir() and any(inbox_dir.glob("*.json")), "SSE did not wake agent inbox")
+            self.assertLess(time.monotonic() - t_post, 2.5)
+
+            # Now test live streaming outbound: partial draft -> final reply MUST produce 1 message + 1 edit!
+            outbox_dir = agent_root_dir / "state" / "outbox" / "board"
+            atomic_write_json(outbox_dir / "0001-partial.json", {"addr": "board:chan:dev", "text": "Streaming part 1...", "partial": True})
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not any(et == "message" and d.get("text") == "Streaming part 1..." for et, d in sse_events):
+                time.sleep(0.02)
+            draft_evts = [d for et, d in sse_events if et == "message" and d.get("text") == "Streaming part 1..."]
+            self.assertEqual(len(draft_evts), 1, f"missing streamed draft message: {sse_events}")
+            draft_id = draft_evts[0]["id"]
+
+            atomic_write_json(outbox_dir / "0002-final.json", {"addr": "board:chan:dev", "text": "Streaming complete!", "partial": False})
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not any(et == "edit" and d.get("id") == draft_id and d.get("text") == "Streaming complete!" for et, d in sse_events):
+                time.sleep(0.02)
+            edit_evts = [d for et, d in sse_events if et == "edit" and d.get("id") == draft_id]
+            self.assertTrue(edit_evts and edit_evts[-1]["text"] == "Streaming complete!", f"expected live edit on #{draft_id}: {sse_events}")
+
+            # Verify no duplicate final message was posted — only 1 atlas message in dev!
+            rd = json.loads(subprocess.check_output([str(AGENT_BIN), "ctl", "read", "board:chan:dev"], env=ag_env, text=True))
+            atlas_msgs = [m for m in rd["messages"] if m["sender"] == "atlas"]
+            self.assertEqual(len(atlas_msgs), 1)
+            self.assertEqual(atlas_msgs[0]["id"], draft_id)
+            self.assertEqual(atlas_msgs[0]["text"], "Streaming complete!")
+
+            sse_stop.set()
+            for r in sse_resp_ref:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+        finally:
+            for p in procs:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                if p.stderr:
+                    p.stderr.close()
+            shutil.rmtree(base, ignore_errors=True)
+
+    @unittest.skipUnless(shutil.which("vb"), "real `vb` CLI not installed")
+    def test_vercel_board_realtime_vb_tail_and_streaming_edit(self) -> None:
+        """End-to-end push-realtime test against real `vb serve` (`vb tail --json` + live `vb edit` streaming)."""
+        import socket
+
+        sys.path.insert(0, str(REPO / "plugins" / "lib"))
+        from agent_plugin import atomic_write_json  # type: ignore
+
+        base = Path(tempfile.mkdtemp(prefix="agent-vb-real-"))
+        procs: list[subprocess.Popen] = []
+        try:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            vb_dir = base / "vb_srv"
+            vb_dir.mkdir()
+            procs.append(
+                subprocess.Popen(
+                    ["vb", "serve", "--no-inspect", "--port", str(port)],
+                    cwd=str(vb_dir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            url = f"http://127.0.0.1:{port}/api/board"
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                r = subprocess.run(["vb", "channels", "list", "--json", "--url", url], cwd=str(vb_dir), capture_output=True, text=True)
+                if r.returncode == 0:
+                    break
+                time.sleep(0.1)
+
+            root = base / "atlas"
+            root.mkdir()
+            (root / "vercel-board.json").write_text(
+                json.dumps({
+                    "bin": "vb",
+                    "url": url,
+                    "profile": "atlas",
+                    "channels": {"dev": "mentions"},
+                    "trust": {"owners": ["derek"], "leads": ["atlas"], "peers": ["nova"]},
+                }),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "AGENT_ROOT": str(root),
+                "AGENT_PLUGINS_DIR": str(REPO / "plugins"),
+            }
+            procs.append(
+                subprocess.Popen(
+                    [str(AGENT_BIN), "kernel", "--mock"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            vb_proc = subprocess.Popen(
+                [str(AGENT_BIN), "plugin", "vercel-board"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append(vb_proc)
+
+            deadline = time.time() + 5.0
+            while not (root / "run" / "ready").exists() and time.time() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.6)
+
+            # 1) Real `vb post` -> pushed instantly via `vb tail --json` -> kernel -> threaded `vb reply`!
+            posted_raw = subprocess.check_output(
+                ["vb", "post", "dev", "@atlas live vb tail ping", "--as", "derek", "--json", "--url", url],
+                cwd=str(vb_dir),
+                text=True,
+            )
+            posted = json.loads(posted_raw)
+            msg_id = str((posted.get("message") or posted)["id"])
+
+            deadline = time.time() + 8.0
+            got_reply = False
+            while time.time() < deadline:
+                rd = json.loads(
+                    subprocess.check_output(
+                        [str(AGENT_BIN), "ctl", "read", f"vercel-board:thread:dev:{msg_id}"], env=env, text=True
+                    )
+                )
+                replies = [m for m in rd["messages"] if m["sender"] == "atlas" and m["thread_id"] == msg_id]
+                if replies:
+                    self.assertIn("live vb tail ping", replies[-1]["text"])
+                    got_reply = True
+                    break
+                time.sleep(0.08)
+            self.assertTrue(got_reply, "expected real `vb tail` push to wake atlas and reply in thread")
+
+            # 2) Live streaming partial -> final `vb edit` updates ONE message in place!
+            outbox_dir = root / "state" / "outbox" / "vercel-board"
+            atomic_write_json(
+                outbox_dir / "0001-partial.json",
+                {"addr": f"vercel-board:thread:dev:{msg_id}", "text": "Draft stream...", "partial": True},
+            )
+            deadline = time.time() + 5.0
+            draft_mid = None
+            while time.time() < deadline:
+                rd = json.loads(
+                    subprocess.check_output(
+                        [str(AGENT_BIN), "ctl", "read", f"vercel-board:thread:dev:{msg_id}"], env=env, text=True
+                    )
+                )
+                hits = [m for m in rd["messages"] if m["sender"] == "atlas" and m["text"] == "Draft stream..."]
+                if hits:
+                    draft_mid = hits[-1]["id"]
+                    break
+                time.sleep(0.08)
+            self.assertIsNotNone(draft_mid, "expected streamed draft reply via real `vb reply`")
+
+            atomic_write_json(
+                outbox_dir / "0002-final.json",
+                {"addr": f"vercel-board:thread:dev:{msg_id}", "text": "Final streamed reply!", "partial": False},
+            )
+            deadline = time.time() + 5.0
+            edited_ok = False
+            while time.time() < deadline:
+                rd = json.loads(
+                    subprocess.check_output(
+                        [str(AGENT_BIN), "ctl", "read", f"vercel-board:thread:dev:{msg_id}"], env=env, text=True
+                    )
+                )
+                same = [m for m in rd["messages"] if m["id"] == draft_mid]
+                if same and same[0]["text"] == "Final streamed reply!":
+                    edited_ok = True
+                    break
+                time.sleep(0.08)
+            self.assertTrue(edited_ok, f"expected real `vb edit` to update message {draft_mid} in place")
+        finally:
+            for p in procs:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                for fh in (p.stdout, p.stderr):
+                    if fh:
+                        fh.close()
+            shutil.rmtree(base, ignore_errors=True)
+
 
 class TestClonePlugin(unittest.TestCase):
     def test_clone_create_boot_inspect_and_ssh_transport(self) -> None:

@@ -14,23 +14,26 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import queue
 import re
 import shlex
 import socket
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-import time
+from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 from agent_plugin import (
+    DirWatcher,
     classify_trust,
     ensure_private_dir,
     extract_mentions,
@@ -256,13 +259,25 @@ def route_inbound(cfg: dict[str, Any], msg: dict[str, Any]) -> dict[str, Any] | 
 
 
 class LocalBoardStore:
-    """Two-table SQLite WAL message board (`messages` + `peers`)."""
+    """Two-table SQLite WAL message board (`messages` + `peers`) with live edits & event hooks."""
 
-    def __init__(self, board_dir: Path) -> None:
+    def __init__(
+        self,
+        board_dir: Path,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> None:
         self.board_dir = board_dir
+        self._on_event = on_event
         ensure_private_dir(board_dir)
         self.db_path = board_dir / "board.sqlite"
         self._init_db()
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event_type, payload)
+            except Exception:
+                pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
@@ -272,7 +287,7 @@ class LocalBoardStore:
         return conn
 
     def _init_db(self) -> None:
-        # Fast-path: if schema is already initialized, take 0 write locks!
+        # Fast-path: if schema is already up to date, take 0 write locks!
         if self.db_path.is_file():
             try:
                 with closing(self._connect()) as conn:
@@ -283,7 +298,9 @@ class LocalBoardStore:
                         ).fetchall()
                     }
                     if names == {"messages", "peers"}:
-                        return
+                        cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                        if "updated_ms" in cols:
+                            return
             except sqlite3.OperationalError:
                 pass
 
@@ -294,13 +311,14 @@ class LocalBoardStore:
                     conn.executescript(
                         """
                         CREATE TABLE IF NOT EXISTS messages (
-                            id        INTEGER PRIMARY KEY AUTOINCREMENT,
-                            channel   TEXT    NOT NULL,
-                            thread_id INTEGER,
-                            sender    TEXT    NOT NULL,
-                            text      TEXT    NOT NULL,
-                            hop       INTEGER NOT NULL DEFAULT 0,
-                            ts_ms     INTEGER NOT NULL
+                            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                            channel    TEXT    NOT NULL,
+                            thread_id  INTEGER,
+                            sender     TEXT    NOT NULL,
+                            text       TEXT    NOT NULL,
+                            hop        INTEGER NOT NULL DEFAULT 0,
+                            ts_ms      INTEGER NOT NULL,
+                            updated_ms INTEGER NOT NULL DEFAULT 0
                         );
                         CREATE INDEX IF NOT EXISTS idx_messages_chan_id ON messages(channel, id);
                         CREATE TABLE IF NOT EXISTS peers (
@@ -312,6 +330,10 @@ class LocalBoardStore:
                         );
                         """
                     )
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                    if "updated_ms" not in cols:
+                        conn.execute("ALTER TABLE messages ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_updated ON messages(updated_ms)")
                 break
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
@@ -323,6 +345,40 @@ class LocalBoardStore:
             os.chmod(self.db_path, 0o600)
         except OSError:
             pass
+
+    def tips(self) -> tuple[int, int]:
+        """Return `(max_id, max_updated_ms)` currently stored."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS tip_id, COALESCE(MAX(updated_ms), 0) AS tip_upd FROM messages"
+            ).fetchone()
+        return int(row["tip_id"]), int(row["tip_upd"])
+
+    def read_edits(
+        self,
+        after_updated_ms: int,
+        channel: str | None = None,
+        thread_id: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return messages edited strictly after `after_updated_ms` in chronological edit order."""
+        clauses = ["updated_ms > ?"]
+        args: list[Any] = [int(after_updated_ms)]
+        if channel:
+            clauses.append("channel = ?")
+            args.append(str(channel).strip().lower())
+        if thread_id is not None:
+            tid = int(thread_id)
+            clauses.append("(id = ? OR thread_id = ?)")
+            args.extend([tid, tid])
+        where = " AND ".join(clauses)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT id, channel, thread_id, sender, text, hop, ts_ms, updated_ms "
+                f"FROM messages WHERE {where} ORDER BY updated_ms ASC LIMIT ?",
+                [*args, max(1, min(200, int(limit)))],
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def dispatch(self, op: str, params: dict[str, Any], auth_sender: str | None = None) -> dict[str, Any]:
         if op == "post":
@@ -339,11 +395,12 @@ class LocalBoardStore:
             with closing(self._connect()) as conn:
                 with conn:
                     cur = conn.execute(
-                        "INSERT INTO messages(channel, thread_id, sender, text, hop, ts_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO messages(channel, thread_id, sender, text, hop, ts_ms, updated_ms) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 0)",
                         (channel, thread_id, sender, text, hop, ts),
                     )
                     msg_id = int(cur.lastrowid or 0)
-            return {
+            msg = {
                 "id": msg_id,
                 "channel": channel,
                 "thread_id": thread_id,
@@ -351,7 +408,48 @@ class LocalBoardStore:
                 "text": text,
                 "hop": hop,
                 "ts_ms": ts,
+                "updated_ms": 0,
             }
+            self._emit("message", msg)
+            return msg
+
+        if op == "edit":
+            msg_id = int(params.get("id") or 0)
+            if msg_id <= 0:
+                raise ValueError("edit requires positive integer message id")
+            sender = clean_handle(auth_sender or str(params.get("sender") or ""), "sender")
+            text = str(params.get("text") or "").strip()
+            if not text:
+                raise ValueError("edited text must not be empty")
+            with closing(self._connect()) as conn:
+                with conn:
+                    row = conn.execute(
+                        "SELECT id, channel, thread_id, sender, text, hop, ts_ms, updated_ms "
+                        "FROM messages WHERE id = ?",
+                        (msg_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError(f"message #{msg_id} not found")
+                    if str(row["sender"]).lower() != sender:
+                        raise PermissionError(f"sender {sender!r} cannot edit message #{msg_id} owned by {row['sender']!r}")
+                    max_upd_row = conn.execute("SELECT COALESCE(MAX(updated_ms), 0) AS m FROM messages").fetchone()
+                    upd = max(now_ms(), int(max_upd_row["m"]) + 1)
+                    conn.execute(
+                        "UPDATE messages SET text = ?, updated_ms = ? WHERE id = ?",
+                        (text, upd, msg_id),
+                    )
+            msg = {
+                "id": int(row["id"]),
+                "channel": str(row["channel"]),
+                "thread_id": row["thread_id"],
+                "sender": str(row["sender"]),
+                "text": text,
+                "hop": int(row["hop"]),
+                "ts_ms": int(row["ts_ms"]),
+                "updated_ms": upd,
+            }
+            self._emit("edit", msg)
+            return msg
 
         if op == "read":
             channel = params.get("channel")
@@ -371,21 +469,30 @@ class LocalBoardStore:
             with closing(self._connect()) as conn:
                 if after_id > 0:
                     rows = conn.execute(
-                        f"SELECT id, channel, thread_id, sender, text, hop, ts_ms FROM messages WHERE {where} ORDER BY id ASC LIMIT ?",
+                        f"SELECT id, channel, thread_id, sender, text, hop, ts_ms, updated_ms "
+                        f"FROM messages WHERE {where} ORDER BY id ASC LIMIT ?",
                         [*args, limit],
                     ).fetchall()
                 else:
                     rows = list(
                         reversed(
                             conn.execute(
-                                f"SELECT id, channel, thread_id, sender, text, hop, ts_ms FROM messages WHERE {where} ORDER BY id DESC LIMIT ?",
+                                f"SELECT id, channel, thread_id, sender, text, hop, ts_ms, updated_ms "
+                                f"FROM messages WHERE {where} ORDER BY id DESC LIMIT ?",
                                 [*args, limit],
                             ).fetchall()
                         )
                     )
-                tip_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS tip FROM messages").fetchone()
+                tip_row = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS tip, COALESCE(MAX(updated_ms), 0) AS tip_upd FROM messages"
+                ).fetchone()
             msgs = [dict(r) for r in rows]
-            return {"messages": msgs, "last_id": msgs[-1]["id"] if msgs else after_id, "tip_id": int(tip_row["tip"])}
+            return {
+                "messages": msgs,
+                "last_id": msgs[-1]["id"] if msgs else after_id,
+                "tip_id": int(tip_row["tip"]),
+                "tip_updated_ms": int(tip_row["tip_upd"]),
+            }
 
         if op == "channels":
             # Open introspection: any member on this private board can see all channels & DMs.
@@ -415,6 +522,16 @@ class LocalBoardStore:
                         """,
                         (name, host, summary, model, ts),
                     )
+            peer = {
+                "name": name,
+                "host": host,
+                "summary": summary,
+                "model": model,
+                "last_seen_ms": ts,
+                "online": True,
+                "last_seen_ago_secs": 0.0,
+            }
+            self._emit("peer", peer)
             return {"ok": True, "name": name, "last_seen_ms": ts}
 
         if op == "who":
@@ -433,6 +550,52 @@ class LocalBoardStore:
             return {"peers": peers}
 
         raise ValueError(f"unknown board RPC op: {op!r}")
+
+
+def iter_local_events(
+    store: LocalBoardStore,
+    after_id: int,
+    stop_event: threading.Event,
+    *,
+    after_updated_ms: int = 0,
+    channel: str | None = None,
+    thread_id: int | None = None,
+    include_edits: bool = False,
+    on_watcher: Callable[[DirWatcher], None] | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield `(event_type, message_dict)` from local SQLite WAL via zero-polling kernel `DirWatcher`."""
+    cur_id = int(after_id)
+    cur_upd = int(after_updated_ms)
+    wal_path = store.board_dir / "board.sqlite-wal"
+    with DirWatcher([store.board_dir]) as watcher:
+        watcher.add(store.db_path)
+        watcher.add(wal_path)
+        if on_watcher is not None:
+            on_watcher(watcher)
+        while not stop_event.is_set():
+            emitted = False
+            res = store.dispatch(
+                "read",
+                {"channel": channel, "thread_id": thread_id, "after_id": cur_id, "limit": 200},
+            )
+            for msg in res.get("messages") or []:
+                mid = int(msg["id"])
+                if mid > cur_id:
+                    cur_id = mid
+                emitted = True
+                yield "message", msg
+            if include_edits:
+                for msg in store.read_edits(cur_upd, channel=channel, thread_id=thread_id, limit=200):
+                    upd = int(msg.get("updated_ms") or 0)
+                    if upd > cur_upd:
+                        cur_upd = upd
+                    emitted = True
+                    yield "edit", msg
+            if emitted:
+                continue
+            watcher.add(store.db_path)
+            watcher.add(wal_path)
+            watcher.wait(timeout=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -565,10 +728,238 @@ class BoardClient:
             raise RuntimeError(str(resp.get("error") or "board RPC failed"))
         return dict(resp.get("result") or {})
 
+    def _subscribe_http(
+        self,
+        after_id: int,
+        stop_event: threading.Event,
+        channel: str | None,
+        thread_id: int | None,
+        include_edits: bool,
+        abort_hooks: list[Callable[[], None]] | None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        cur_id = int(after_id)
+        backoff = 0.25
+        while not stop_event.is_set():
+            qs: dict[str, str] = {"after_id": str(cur_id)}
+            if channel:
+                qs["channel"] = channel
+            if thread_id is not None:
+                qs["thread_id"] = str(thread_id)
+            url = f"{self.spec['url']}/events?{urllib.parse.urlencode(qs)}"
+            headers = {"Accept": "text/event-stream"}
+            if self.cfg.get("token"):
+                headers["Authorization"] = f"Bearer {self.cfg['token']}"
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            resp: Any = None
+            try:
+                resp = urllib.request.urlopen(req, timeout=35)
+                backoff = 0.25
+                if abort_hooks is not None:
+                    r_ref = resp
+                    abort_hooks.append(lambda: r_ref.close())
+                evt_name = "message"
+                data_lines: list[str] = []
+                while not stop_event.is_set():
+                    raw = resp.readline()
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not line:
+                        if data_lines:
+                            raw_data = "\n".join(data_lines)
+                            data_lines.clear()
+                            try:
+                                payload = json.loads(raw_data)
+                            except json.JSONDecodeError:
+                                evt_name = "message"
+                                continue
+                            if evt_name == "message":
+                                mid = int(payload.get("id") or 0)
+                                if mid > cur_id:
+                                    cur_id = mid
+                                yield "message", payload
+                            elif evt_name == "edit" and include_edits:
+                                yield "edit", payload
+                            elif evt_name == "peer":
+                                yield "peer", payload
+                        evt_name = "message"
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("event:"):
+                        evt_name = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+            except Exception as exc:
+                if not stop_event.is_set():
+                    print(f"board: SSE reconnect ({exc})", file=sys.stderr, flush=True)
+                    stop_event.wait(backoff)
+                    backoff = min(3.0, backoff * 2.0)
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+    def _subscribe_ssh(
+        self,
+        after_id: int,
+        stop_event: threading.Event,
+        channel: str | None,
+        thread_id: int | None,
+        include_edits: bool,
+        abort_hooks: list[Callable[[], None]] | None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        cur_id = int(after_id)
+        backoff = 0.25
+        while not stop_event.is_set():
+            extra = [f"--after {cur_id}"]
+            if channel:
+                extra.append(f"--channel {shlex.quote(channel)}")
+            if thread_id is not None:
+                extra.append(f"--thread {int(thread_id)}")
+            if include_edits:
+                extra.append("--edits")
+            argv = [self.cfg["ssh_bin"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+            if self.spec.get("port"):
+                argv += ["-p", str(self.spec["port"])]
+            remote = (
+                f"{shlex.quote(self.cfg['remote_agent'])} ctl comms board _stream "
+                f"{shlex.quote(str(self.spec['path']))} {' '.join(extra)}"
+            )
+            argv += [str(self.spec["target"]), remote]
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+                backoff = 0.25
+                if abort_hooks is not None:
+                    p_ref = proc
+                    abort_hooks.append(lambda: p_ref.terminate())
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if stop_event.is_set():
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    et = str(ev.get("type") or "message")
+                    payload = ev.get("data")
+                    if not isinstance(payload, dict):
+                        continue
+                    if et == "message":
+                        mid = int(payload.get("id") or 0)
+                        if mid > cur_id:
+                            cur_id = mid
+                        yield "message", payload
+                    elif et == "edit" and include_edits:
+                        yield "edit", payload
+            except Exception as exc:
+                if not stop_event.is_set():
+                    print(f"board: SSH stream reconnect ({exc})", file=sys.stderr, flush=True)
+                    stop_event.wait(backoff)
+                    backoff = min(3.0, backoff * 2.0)
+            finally:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1)
+                        except Exception:
+                            pass
+
+    def subscribe(
+        self,
+        after_id: int,
+        stop_event: threading.Event,
+        *,
+        channel: str | None = None,
+        thread_id: int | None = None,
+        include_edits: bool = False,
+        abort_hooks: list[Callable[[], None]] | None = None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Push-based realtime event subscription across local WAL, HTTP SSE, and SSH `_stream`."""
+        if self._local is not None:
+            def _reg_watcher(w: DirWatcher) -> None:
+                if abort_hooks is not None:
+                    abort_hooks.append(w.wakeup)
+
+            yield from iter_local_events(
+                self._local,
+                after_id,
+                stop_event,
+                channel=channel,
+                thread_id=thread_id,
+                include_edits=include_edits,
+                on_watcher=_reg_watcher,
+            )
+            return
+        if self.kind == "http":
+            yield from self._subscribe_http(after_id, stop_event, channel, thread_id, include_edits, abort_hooks)
+            return
+        yield from self._subscribe_ssh(after_id, stop_event, channel, thread_id, include_edits, abort_hooks)
+
 
 # ---------------------------------------------------------------------------
-# Optional Tailnet HTTP Hub (`agent ctl comms board serve`)
+# Optional Tailnet HTTP Hub (`agent ctl comms board serve`) — RPC + Live SSE
 # ---------------------------------------------------------------------------
+
+
+class _HubBroker:
+    """Thread-safe in-process SSE pub/sub broker with dedup across RPC and external WAL writes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subs: set[queue.Queue[tuple[str, dict[str, Any]]]] = set()
+        self._seen: dict[tuple[str, int], int] = {}
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=512)
+        with self._lock:
+            self._subs.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
+        with self._lock:
+            self._subs.discard(q)
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            if event_type in ("message", "edit"):
+                mid = int(payload.get("id") or 0)
+                ver = int(payload.get("updated_ms") or 0) if event_type == "edit" else mid
+                key = (event_type, mid)
+                if self._seen.get(key) == ver:
+                    return
+                self._seen[key] = ver
+                if len(self._seen) > 4096:
+                    # Trim oldest half to bound memory
+                    for k in list(self._seen.keys())[:2048]:
+                        self._seen.pop(k, None)
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait((event_type, payload))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait((event_type, payload))
+                except Exception:
+                    pass
 
 
 def serve_http(
@@ -579,11 +970,12 @@ def serve_http(
     owners: list[str] | None = None,
     leads: list[str] | None = None,
 ) -> int:
-    """Serve `LocalBoardStore` over a tiny stdlib HTTP JSON-RPC + Slack-like Web UI (`GET /`)."""
+    """Serve `LocalBoardStore` over stdlib HTTP JSON-RPC + live SSE (`/events`) + Web UI (`GET /`)."""
     host, _, port_s = bind.rpartition(":")
     host = host or "127.0.0.1"
     port = int(port_s) if port_s else 7331
-    store = LocalBoardStore(board_dir)
+    broker = _HubBroker()
+    store = LocalBoardStore(board_dir, on_event=broker.publish)
     ui_path = Path(__file__).resolve().parent / "ui.html"
     owner_list = list(owners or [])
     lead_list = list(leads or [])
@@ -594,7 +986,42 @@ def serve_http(
             principal_tokens = {str(k): clean_handle(str(v), "principal") for k, v in loaded.items()}
     auth_required = bool(principal_tokens or token)
 
+    # Watch SQLite WAL in the background so out-of-process local writers also push live SSE events.
+    stop_watcher = threading.Event()
+    wal_watcher_ref: list[DirWatcher] = []
+    init_tip_id, init_tip_upd = store.tips()
+
+    def _watch_external_writes() -> None:
+        try:
+            for ev_type, msg in iter_local_events(
+                store,
+                init_tip_id,
+                stop_watcher,
+                after_updated_ms=init_tip_upd,
+                include_edits=True,
+                on_watcher=wal_watcher_ref.append,
+            ):
+                broker.publish(ev_type, msg)
+        except Exception:
+            pass
+
+    watcher_thread = threading.Thread(target=_watch_external_writes, daemon=True)
+    watcher_thread.start()
+
+    def _check_auth(raw_auth: str, query_token: str = "") -> tuple[bool, str | None]:
+        bearer = raw_auth[7:].strip() if raw_auth.startswith("Bearer ") else query_token.strip()
+        if principal_tokens:
+            matched = next((who for tok, who in principal_tokens.items() if hmac.compare_digest(bearer, tok)), None)
+            if matched is None:
+                return False, None
+            return True, matched
+        if token and not hmac.compare_digest(bearer, token):
+            return False, None
+        return True, None
+
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, _fmt: str, *_args: Any) -> None:
             return
 
@@ -614,10 +1041,82 @@ def serve_http(
             self.end_headers()
             self.wfile.write(html_bytes)
 
+        def _serve_sse(self, query: dict[str, list[str]]) -> None:
+            q_tok = (query.get("token") or [""])[0]
+            ok, _ = _check_auth(self.headers.get("Authorization", ""), q_tok)
+            if not ok:
+                self._send(401, {"ok": False, "error": "unauthorized"})
+                return
+            after_id = int((query.get("after_id") or ["0"])[0] or "0")
+            filt_chan = ((query.get("channel") or [""])[0] or "").strip().lower() or None
+            raw_tid = (query.get("thread_id") or [""])[0].strip()
+            filt_tid = int(raw_tid) if raw_tid else None
+
+            def _matches(ev_type: str, payload: dict[str, Any]) -> bool:
+                if ev_type == "peer":
+                    return filt_chan is None and filt_tid is None
+                if filt_chan and str(payload.get("channel") or "").lower() != filt_chan:
+                    return False
+                if filt_tid is not None:
+                    mid = int(payload.get("id") or 0)
+                    tid = payload.get("thread_id")
+                    if mid != filt_tid and (tid is None or int(tid) != filt_tid):
+                        return False
+                return True
+
+            # Subscribe BEFORE reading backlog so zero events slip between replay & live push.
+            sub_q = broker.subscribe()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+
+                sent_max_id = after_id
+                if after_id > 0:
+                    res = store.dispatch(
+                        "read",
+                        {"channel": filt_chan, "thread_id": filt_tid, "after_id": after_id, "limit": 200},
+                    )
+                    for m in res.get("messages") or []:
+                        sent_max_id = max(sent_max_id, int(m["id"]))
+                        frame = f"event: message\ndata: {json.dumps(m, ensure_ascii=False)}\n\n"
+                        self.wfile.write(frame.encode("utf-8"))
+                    self.wfile.flush()
+
+                while not stop_watcher.is_set():
+                    try:
+                        ev_type, payload = sub_q.get(timeout=20.0)
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        continue
+                    if ev_type == "message":
+                        mid = int(payload.get("id") or 0)
+                        if mid <= sent_max_id:
+                            continue
+                        sent_max_id = mid
+                    if not _matches(ev_type, payload):
+                        continue
+                    frame = f"event: {ev_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    self.wfile.write(frame.encode("utf-8"))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                broker.unsubscribe(sub_q)
+
         def do_GET(self) -> None:  # noqa: N802
-            path = urllib.parse.urlparse(self.path).path
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
             if path == "/health":
                 self._send(200, {"ok": True})
+            elif path == "/events":
+                self._serve_sse(urllib.parse.parse_qs(parsed.query))
             elif path in ("/", "/index.html") and ui_path.is_file():
                 self._send_html(ui_path.read_bytes())
             else:
@@ -627,16 +1126,8 @@ def serve_http(
             if self.path != "/rpc":
                 self._send(404, {"ok": False, "error": "not found"})
                 return
-            auth_sender: str | None = None
-            raw_auth = self.headers.get("Authorization", "")
-            bearer = raw_auth[7:].strip() if raw_auth.startswith("Bearer ") else ""
-            if principal_tokens:
-                matched = next((who for tok, who in principal_tokens.items() if hmac.compare_digest(bearer, tok)), None)
-                if matched is None:
-                    self._send(401, {"ok": False, "error": "unauthorized"})
-                    return
-                auth_sender = matched
-            elif token and not hmac.compare_digest(bearer, token):
+            ok, auth_sender = _check_auth(self.headers.get("Authorization", ""))
+            if not ok:
                 self._send(401, {"ok": False, "error": "unauthorized"})
                 return
             try:
@@ -661,11 +1152,14 @@ def serve_http(
 
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
-    print(f"board hub + web UI listening on http://{host}:{port} (dir={board_dir})", file=sys.stderr, flush=True)
+    print(f"board hub + live SSE web UI listening on http://{host}:{port} (dir={board_dir})", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_watcher.set()
+        for w in wal_watcher_ref:
+            w.wakeup()
         server.server_close()
     return 0

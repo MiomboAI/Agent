@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -25,11 +27,12 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parents[1] / "lib"))
 
-from agent_plugin import agent_root
+from agent_plugin import DirWatcher, agent_root
 from board_lib import (
     BoardClient,
     LocalBoardStore,
     classify_sender,
+    iter_local_events,
     load_board_config,
     parse_board_addr,
     serve_http,
@@ -68,6 +71,57 @@ def _run_rpc_loop(board_dir: Path) -> int:
     return 0
 
 
+def _run_stream(board_dir: Path, args: list[str]) -> int:
+    """Push-stream board events as NDJSON over stdout (used by SSH transport, zero polling)."""
+    after_id = 0
+    channel: str | None = None
+    thread_id: int | None = None
+    include_edits = False
+    i = 0
+    while i < len(args):
+        if args[i] == "--after" and i + 1 < len(args):
+            after_id = int(args[i + 1])
+            i += 2
+        elif args[i] == "--channel" and i + 1 < len(args):
+            channel = args[i + 1]
+            i += 2
+        elif args[i] == "--thread" and i + 1 < len(args):
+            thread_id = int(args[i + 1])
+            i += 2
+        elif args[i] == "--edits":
+            include_edits = True
+            i += 1
+        else:
+            i += 1
+    store = LocalBoardStore(board_dir)
+    stop_ev = threading.Event()
+    watchers: list[DirWatcher] = []
+
+    def _stop(*_a: Any) -> None:
+        stop_ev.set()
+        for w in watchers:
+            w.wakeup()
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    _, init_upd = store.tips()
+    try:
+        for ev_type, msg in iter_local_events(
+            store,
+            after_id,
+            stop_ev,
+            after_updated_ms=init_upd,
+            channel=channel,
+            thread_id=thread_id,
+            include_edits=include_edits,
+            on_watcher=watchers.append,
+        ):
+            print(json.dumps({"type": ev_type, "data": msg}, ensure_ascii=False), flush=True)
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    return 0
+
+
 def cmd_send(cfg: dict[str, Any], args: list[str]) -> None:
     if len(args) < 2:
         raise ValueError("usage: agent ctl send board:<dm:peer|chan:name|thread:name:id> <text...>")
@@ -76,6 +130,19 @@ def cmd_send(cfg: dict[str, Any], args: list[str]) -> None:
     client = BoardClient(cfg)
     try:
         msg = client.call("post", {"channel": channel, "thread_id": thread_id, "sender": cfg["name"], "text": text})
+    finally:
+        client.close()
+    emit(msg)
+
+
+def cmd_edit(cfg: dict[str, Any], args: list[str]) -> None:
+    if len(args) < 2:
+        raise ValueError("usage: agent ctl comms board edit <msg-id> <text...>")
+    msg_id = int(args[0].lstrip("#"))
+    text = " ".join(args[1:]).strip()
+    client = BoardClient(cfg)
+    try:
+        msg = client.call("edit", {"id": msg_id, "sender": cfg["name"], "text": text})
     finally:
         client.close()
     emit(msg)
@@ -149,22 +216,45 @@ def cmd_wait(cfg: dict[str, Any], args: list[str]) -> None:
             raise ValueError(f"unknown wait option: {args[i]}")
 
     client = BoardClient(cfg, persistent=True)
+    stop_ev = threading.Event()
+    abort_hooks: list[Any] = []
+
+    def _timeout_fire() -> None:
+        stop_ev.set()
+        for hook in list(abort_hooks):
+            try:
+                hook()
+            except Exception:
+                pass
+
+    timer = threading.Timer(timeout_secs, _timeout_fire)
+    timer.daemon = True
     try:
         if after_id is None:
-            after_id = int(client.call("read", {"channel": channel, "thread_id": thread_id, "limit": 1}).get("last_id") or 0)
-        deadline = time.monotonic() + timeout_secs
-        while time.monotonic() < deadline:
-            res = client.call("read", {"channel": channel, "thread_id": thread_id, "after_id": after_id, "limit": 20})
-            for m in res.get("messages") or []:
-                after_id = max(after_id, int(m.get("id") or 0))
-                if str(m.get("sender") or "").lower() != cfg["name"]:
-                    m["trust_tier"] = classify_sender(cfg, str(m.get("sender") or "")) or "untrusted"
-                    emit({"received": True, "message": m})
-                    return
-            time.sleep(0.25)
+            after_id = int(
+                client.call("read", {"channel": channel, "thread_id": thread_id, "limit": 1}).get("last_id") or 0
+            )
+        timer.start()
+        for ev_type, m in client.subscribe(
+            after_id,
+            stop_ev,
+            channel=channel,
+            thread_id=thread_id,
+            include_edits=False,
+            abort_hooks=abort_hooks,
+        ):
+            if ev_type != "message":
+                continue
+            after_id = max(after_id, int(m.get("id") or 0))
+            if str(m.get("sender") or "").lower() != cfg["name"]:
+                m["trust_tier"] = classify_sender(cfg, str(m.get("sender") or "")) or "untrusted"
+                emit({"received": True, "message": m})
+                return
         emit({"received": False, "timed_out": True, "last_id": after_id})
         sys.exit(124)
     finally:
+        timer.cancel()
+        stop_ev.set()
         client.close()
 
 
@@ -203,8 +293,9 @@ def main() -> int:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "Usage: agent ctl comms board <send|read|who|channels|wait|serve> [args]\n"
+            "Usage: agent ctl comms board <send|edit|read|who|channels|wait|serve> [args]\n"
             "  send <board:dm:P|board:chan:C|board:thread:C:ID> <text...>\n"
+            "  edit <msg-id> <text...>\n"
             "  read <addr> [--limit N] [--after ID]\n"
             "  who\n"
             "  channels\n"
@@ -222,11 +313,17 @@ def main() -> int:
             if not rest:
                 raise ValueError("_rpc-loop requires <board_dir>")
             return _run_rpc_loop(Path(rest[0]).expanduser())
+        if cmd == "_stream":
+            if not rest:
+                raise ValueError("_stream requires <board_dir>")
+            return _run_stream(Path(rest[0]).expanduser(), rest[1:])
 
         root = agent_root()
         cfg = load_board_config(root)
         if cmd == "send":
             cmd_send(cfg, rest)
+        elif cmd == "edit":
+            cmd_edit(cfg, rest)
         elif cmd == "read":
             cmd_read(cfg, rest)
         elif cmd == "who":
