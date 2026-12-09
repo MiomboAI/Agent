@@ -319,6 +319,8 @@ def _load_runner() -> Any:
 def parse_spawn_or_run_args(args: list[str], allow_spawn_opts: bool) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "name": None,
+        "engine": None,
+        "prompt": None,
         "cwd": None,
         "model": None,
         "effort": None,
@@ -331,7 +333,10 @@ def parse_spawn_or_run_args(args: list[str], allow_spawn_opts: bool) -> dict[str
         "prompt_file": None,
         "prompt_stdin": False,
     }
-    value_flags = {"--cwd", "--model", "--effort", "--session", "--timeout", "--prompt-file"}
+    value_flags = {
+        "--cwd", "--model", "--effort", "--session", "--timeout", "--prompt-file",
+        "--engine", "-e", "--prompt", "-p", "--cmd", "--command",
+    }
     if allow_spawn_opts:
         value_flags |= {"--name", "--resume", "--addr", "--idle-alert"}
 
@@ -345,7 +350,12 @@ def parse_spawn_or_run_args(args: list[str], allow_spawn_opts: bool) -> dict[str
         if tok in value_flags:
             if i + 1 >= len(args):
                 raise ValueError(f"missing value for {tok}")
-            key = tok[2:].replace("-", "_")
+            if tok in ("--engine", "-e"):
+                key = "engine"
+            elif tok in ("--prompt", "-p", "--cmd", "--command"):
+                key = "prompt"
+            else:
+                key = tok[2:].replace("-", "_")
             val: Any = args[i + 1]
             if key in ("timeout", "idle_alert"):
                 val = int(val)
@@ -376,6 +386,10 @@ def parse_spawn_or_run_args(args: list[str], allow_spawn_opts: bool) -> dict[str
             positional.append(tok)
             i += 1
 
+    if opts.get("prompt") is not None:
+        positional.append(str(opts["prompt"]))
+    if opts.get("engine") is not None:
+        positional.insert(0, str(opts["engine"]))
     opts["positional"] = positional
     return opts
 
@@ -509,7 +523,7 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
     # Write a lightweight fallback pid marker in case a caller inspects before `_run` initializes.
     atomic_write_json(wdir / "spawn.json", {"pid": proc.pid, "pgid": proc.pid, "started_ms": started_ms})
 
-    emit_json({
+    payload: dict[str, Any] = {
         "spawned": True,
         "name": name,
         "engine": engine,
@@ -519,7 +533,10 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
         "idle_alert_secs": idle_alert,
         "timeout_secs": opts["timeout"],
         "state_dir": str(wdir),
-    })
+    }
+    if engine == "pty":
+        payload["output"] = _wait_pty_delta(wdir, 0, max_wait_s=1.2, settle_s=0.18)
+    emit_json(payload)
 
 
 def cmd_internal_run(args: list[str]) -> None:
@@ -671,7 +688,12 @@ def cmd_internal_run(args: list[str]) -> None:
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(footer)
 
-    if notify_addr and not was_killed:
+    if (
+        notify_addr
+        and not was_killed
+        and not (wdir / "notify_consumed").exists()
+        and not (wdir / "send_active").exists()
+    ):
         preview = (response_text if ok else (meta.get("error") or "(no error output)")).strip()
         if len(preview) > MAX_NOTIFY_PREVIEW_CHARS:
             preview = preview[:MAX_NOTIFY_PREVIEW_CHARS] + "\n…(truncated; run `agent ctl workers read` for full output)"
@@ -846,6 +868,8 @@ def cmd_read(root: Path, args: list[str]) -> None:
         raise ValueError("usage: agent ctl workers read <name>")
     wdir, _, raw_meta = load_worker(root, args[0])
     meta = _enrich_live_meta(raw_meta)
+    if not meta["alive"]:
+        _consume_worker_notify(root, wdir, args[0])
     result_path, prompt_path = wdir / "result.json", wdir / "prompt.txt"
     emit_json({
         "meta": meta,
@@ -856,15 +880,65 @@ def cmd_read(root: Path, args: list[str]) -> None:
     })
 
 
+def _wait_pty_delta(
+    wdir: Path,
+    start_offset: int,
+    *,
+    max_wait_s: float = 1.5,
+    settle_s: float = 0.18,
+    max_chars: int = 4000,
+) -> str:
+    """Wait briefly for new PTY `output.log` bytes to arrive and settle so callers avoid an extra `peek` round-trip."""
+    log_path = wdir / "output.log"
+    meta_path = wdir / "meta.json"
+    deadline = time.monotonic() + max(0.0, max_wait_s)
+    last_size = start_offset
+    last_change: float | None = None
+
+    while time.monotonic() < deadline:
+        cur_size = log_path.stat().st_size if log_path.is_file() else 0
+        if cur_size > last_size:
+            last_size = cur_size
+            last_change = time.monotonic()
+        elif last_change is not None and (time.monotonic() - last_change) >= settle_s:
+            break
+        if meta_path.is_file():
+            try:
+                cur_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if cur_meta.get("finished_ms") is not None:
+                    cur_size = log_path.stat().st_size if log_path.is_file() else 0
+                    if cur_size == last_size:
+                        break
+                    last_size = cur_size
+            except Exception:
+                pass
+        time.sleep(0.025)
+
+    if not log_path.is_file():
+        return ""
+    try:
+        with log_path.open("rb") as fh:
+            if start_offset > 0:
+                fh.seek(min(start_offset, log_path.stat().st_size))
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    cleaned = strip_ansi(raw)
+    return cleaned[-max_chars:] if len(cleaned) > max_chars else cleaned
+
+
 def cmd_send(root: Path, args: list[str]) -> None:
     if not args:
         raise ValueError(
-            "usage: agent ctl workers send <name> [text...] [--no-enter] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]"
+            "usage: agent ctl workers send <name> [text...] [--no-enter] [--no-wait] [--key enter|ctrl-c|ctrl-d|esc|tab|up|down]"
         )
-    name, no_enter, key_name, parts, i = args[0], False, None, [], 1
+    name, no_enter, no_wait, key_name, parts, i = args[0], False, False, None, [], 1
     while i < len(args):
         if args[i] == "--no-enter":
             no_enter = True
+            i += 1
+        elif args[i] == "--no-wait":
+            no_wait = True
             i += 1
         elif args[i] == "--key" and i + 1 < len(args):
             key_name = args[i + 1].strip().lower()
@@ -890,11 +964,39 @@ def cmd_send(root: Path, args: list[str]) -> None:
 
     import secrets
 
+    log_path = wdir / "output.log"
+    start_offset = log_path.stat().st_size if log_path.is_file() else 0
     in_dir = wdir / "in"
     ensure_private_dir(in_dir)
     ts = now_ms()
-    atomic_write_json(in_dir / f"{ts:013d}-{os.getpid()}-{secrets.token_hex(4)}.json", {"data": data, "ts_ms": ts})
-    emit_json({"sent": True, "name": name, "bytes": len(data.encode("utf-8"))})
+    send_marker = wdir / "send_active"
+    payload: dict[str, Any] = {"sent": True, "name": name, "bytes": len(data.encode("utf-8"))}
+    try:
+        if not no_wait:
+            send_marker.write_text(str(os.getpid()), encoding="utf-8")
+        atomic_write_json(in_dir / f"{ts:013d}-{os.getpid()}-{secrets.token_hex(4)}.json", {"data": data, "ts_ms": ts})
+        if not no_wait:
+            payload["output"] = _wait_pty_delta(wdir, start_offset, max_wait_s=1.5, settle_s=0.18)
+            latest = _enrich_live_meta(load_worker(root, name)[2])
+            payload["alive"] = latest["alive"]
+            payload["state"] = latest["state"]
+            if not latest["alive"]:
+                _consume_worker_notify(root, wdir, name)
+    finally:
+        send_marker.unlink(missing_ok=True)
+    emit_json(payload)
+
+
+def _consume_worker_notify(root: Path, wdir: Path, name: str) -> None:
+    """Suppress redundant async completion wake-ups once a caller synchronously receives the result."""
+    try:
+        (wdir / "notify_consumed").write_text("1", encoding="utf-8")
+    except OSError:
+        pass
+    inbox = root / "state" / "inbox"
+    if inbox.is_dir():
+        for p in inbox.glob(f"*-wrk-{name}-*.json"):
+            p.unlink(missing_ok=True)
 
 
 def _read_proc_start_ticks(pid: int | None) -> int | None:
@@ -978,7 +1080,8 @@ def cmd_wait(root: Path, args: list[str]) -> None:
     if not names:
         raise ValueError("usage: agent ctl workers wait <name...> [--timeout SECS]")
     for n in names:
-        load_worker(root, n)
+        wdir, _, _ = load_worker(root, n)
+        _consume_worker_notify(root, wdir, n)
 
     deadline = time.monotonic() + float(timeout_secs)
     terminal = {"completed", "failed", "killed", "exited"}
@@ -994,6 +1097,9 @@ def cmd_wait(root: Path, args: list[str]) -> None:
         if all_done or time.monotonic() >= deadline:
             break
         time.sleep(0.1)
+
+    for n in names:
+        _consume_worker_notify(root, states[n]["wdir"], n)
 
     results: list[dict[str, Any]] = []
     for n in names:

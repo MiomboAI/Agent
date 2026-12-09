@@ -799,6 +799,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                 text=True,
             ))
             spawned_names.append(pty_res["name"])
+            self.assertIn("Proceed with deploy? [y/N]:", pty_res.get("output", ""))
             deadline = time.time() + 5.0
             got_blocked = False
             while time.time() < deadline:
@@ -820,6 +821,7 @@ class TestParallelMultiCliWorkers(unittest.TestCase):
                 [str(AGENT_BIN), "ctl", "workers", "send", "job-pty", "yes"], env=env, text=True
             ))
             self.assertTrue(send_out["sent"])
+            self.assertIn("PTY_UNBLOCKED:yes", send_out.get("output", ""))
             deadline = time.time() + 5.0
             while time.time() < deadline:
                 r_pty = json.loads(subprocess.check_output(
@@ -2611,9 +2613,9 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
             self.assertEqual(run_out["served_model"], "mock-deepseek-native")
             self.assertIn("NATIVE_OK:mock-deepseek-native:ping-sync", run_out["response"])
 
-            # 2. `workers spawn openai` runs detached, `workers wait` joins it cleanly, and completion signal lands in inbox
+            # 2a. `workers spawn openai` + `workers wait` joins synchronously and suppresses redundant inbox wake-up
             spawn_out = json.loads(subprocess.check_output(
-                [str(AGENT_BIN), "ctl", "workers", "spawn", "openai", "ping-async", "--name", "nat1"],
+                [str(AGENT_BIN), "ctl", "workers", "spawn", "openai", "ping-sync-wait", "--name", "nat1"],
                 env=env, text=True,
             ))
             self.assertTrue(spawn_out["spawned"])
@@ -2623,11 +2625,25 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
             ))
             self.assertTrue(wait_out["all_done"])
             self.assertEqual(wait_out["workers"][0]["status"], "completed")
-            self.assertIn("NATIVE_OK:mock-deepseek-native:ping-async", wait_out["workers"][0]["response"])
+            self.assertIn("NATIVE_OK:mock-deepseek-native:ping-sync-wait", wait_out["workers"][0]["response"])
             meta = json.loads((root / "state" / "workers" / "nat1" / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta.get("status"), "completed", f"meta={meta}")
-            inbox_files = list((root / "state" / "inbox").glob("*.json"))
-            self.assertTrue(inbox_files, "expected worker completion signal in state/inbox/")
+            self.assertEqual(list((root / "state" / "inbox").glob("*.json")), [])
+
+            # 2b. Pure async `workers spawn openai` (without `wait`) delivers its completion signal to `state/inbox/`
+            spawn_async = json.loads(subprocess.check_output(
+                [str(AGENT_BIN), "ctl", "workers", "spawn", "openai", "ping-async", "--name", "nat2"],
+                env=env, text=True,
+            ))
+            self.assertTrue(spawn_async["spawned"])
+            deadline = time.time() + 10.0
+            inbox_files: list[Path] = []
+            while time.time() < deadline:
+                inbox_files = list((root / "state" / "inbox").glob("*.json"))
+                if inbox_files:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(inbox_files, "expected async worker completion signal in state/inbox/")
             self.assertIn("NATIVE_OK:mock-deepseek-native:ping-async", inbox_files[0].read_text(encoding="utf-8"))
 
             # 3. Cross-engine isolation: claude front-end AGENT_MODEL MUST NOT leak into `workers run openai`

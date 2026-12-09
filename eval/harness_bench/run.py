@@ -364,7 +364,11 @@ def _run_task_pair(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Harness-agnostic coding & agentic eval benchmark")
     ap.add_argument("--self-check", action="store_true", help="Run $0 verifier sanity check on selected tasks")
-    ap.add_argument("--models", default="deepseek", help="Comma-separated model aliases (deepseek,kimi) or full IDs")
+    ap.add_argument(
+        "--models",
+        default="deepseek-direct",
+        help="Comma-separated model aliases (deepseek-direct,deepseek,kimi,kimi-direct,glm,mimo,grok) or full IDs",
+    )
     ap.add_argument("--arms", default="agent_v3,freehand", help="Comma-separated arms: agent_v3,freehand")
     ap.add_argument("--split", choices=["all", "dev", "holdout"], default="all", help="Task split filter")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs (overrides --split)")

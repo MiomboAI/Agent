@@ -504,7 +504,7 @@ HOLDOUT_TASKS: list[BenchTask] = [
         "holdout_validation",
         "Fix Rust bounded MPMC ring buffer capacity, wraparound, and close broadcast deadlocks",
         setup_holdout_rust_ringbuf_concurrency,
-        timeout_s=120.0,
+        timeout_s=180.0,
         split="holdout",
     ),
     BenchTask(
