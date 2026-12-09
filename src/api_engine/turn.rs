@@ -27,6 +27,8 @@ const MAX_TRUNCATED_RETRIES: usize = 3;
 const MAX_EOF_RETRIES: usize = 2;
 const LOW_TIME_WARN_SECS: u64 = 90;
 const MIN_BUDGET_FOR_TIME_WARN_SECS: u64 = 120;
+const BUDGET_SIGNAL_MIN_STEPS: usize = 4;
+const BUDGET_SIGNAL_MIN_ELAPSED_SECS: u64 = 30;
 const CANCEL_WATCH_POLL: Duration = Duration::from_millis(25);
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -38,6 +40,7 @@ enum BudgetStop {
 
 /// Coordinates wall-clock deadline, step limit, cancellation, and lossless live steering for one turn.
 struct TurnGovernor<'a> {
+    started: Instant,
     deadline: Instant,
     turn_budget_secs: u64,
     max_steps: usize,
@@ -52,8 +55,10 @@ impl<'a> TurnGovernor<'a> {
         max_steps: usize,
         poll_interrupt: Option<crate::engine::InterruptCallback<'a>>,
     ) -> Self {
+        let started = Instant::now();
         Self {
-            deadline: Instant::now() + turn_budget,
+            started,
+            deadline: started + turn_budget,
             turn_budget_secs: turn_budget.as_secs().max(1),
             max_steps,
             cancelled: AtomicBool::new(false),
@@ -487,12 +492,34 @@ pub(super) fn run_unified_turn(
                 max_tokens_retries += 1;
                 if step_out.text.trim().is_empty() {
                     // Reasoning exhausted max_tokens before emitting any visible reply or tool call:
-                    // avoid bloating history with a giant truncated CoT and nudge concise action.
-                    append_steer_message(
-                        rt.cfg.protocol,
-                        &mut state.session.messages,
-                        "[harness] previous step hit max_tokens while thinking before emitting a tool call or reply; think concisely and emit your next bash tool call or final answer directly.",
-                    );
+                    // avoid bloating history with a giant truncated CoT, replace any prior cutoff
+                    // steer instead of stacking duplicates, and hand off the final ~800 chars of
+                    // thought so the model emits a small incremental bash step instead of restarting.
+                    if state.session.messages.last().is_some_and(|m| {
+                        m.get("content").and_then(Value::as_str).is_some_and(|s| {
+                            s.starts_with("[harness] previous step hit max_tokens")
+                        })
+                    }) {
+                        state.session.messages.pop();
+                    }
+                    let tail = step_out
+                        .assistant_message
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .map(|rc| tail_chars(rc.trim(), 800))
+                        .unwrap_or("");
+                    let note = if tail.is_empty() {
+                        format!(
+                            "[harness] previous step hit max_tokens ({}) while thinking before emitting a tool call or reply; stop planning everything at once and emit a small, concrete bash tool call or concise answer now.",
+                            rt.cfg.max_tokens
+                        )
+                    } else {
+                        format!(
+                            "[harness] previous step hit max_tokens ({}) while thinking before emitting a tool call (thought ended with: \"...{tail}\"). Do NOT re-derive from scratch — immediately emit a small, concrete bash tool call to write/test the next piece and iterate incrementally.",
+                            rt.cfg.max_tokens
+                        )
+                    };
+                    append_steer_message(rt.cfg.protocol, &mut state.session.messages, &note);
                 } else {
                     state.session.messages.push(step_out.assistant_message);
                     append_steer_message(
@@ -526,7 +553,7 @@ pub(super) fn run_unified_turn(
             turn_deadline: gov.deadline,
             cancelled: &gov.cancelled,
         };
-        let outputs =
+        let mut outputs =
             run_tools_with_cancel_watch(&step_out.tool_calls, req, &rt.cfg.layout, &tool_ctx, &gov);
 
         completed_steps += 1;
@@ -536,6 +563,25 @@ pub(super) fn run_unified_turn(
         let cancelled_after_tools = gov.is_cancelled();
         let post_steers = gov.take_steers();
         let combined_steer = (!post_steers.is_empty()).then(|| post_steers.join("\n\n"));
+
+        // Resource signal on longer turns (0 overhead on quick 1-3 step turns): append a single
+        // compact budget/clock line to the last tool output so the model can pace itself honestly
+        // without adding an extra user message or breaking KV prompt caching.
+        let elapsed_secs = gov.started.elapsed().as_secs();
+        if !cancelled_after_tools
+            && (completed_steps >= BUDGET_SIGNAL_MIN_STEPS
+                || elapsed_secs >= BUDGET_SIGNAL_MIN_ELAPSED_SECS)
+        {
+            if let Some(last_out) = outputs.last_mut() {
+                if !last_out.text.is_empty() && !last_out.text.ends_with('\n') {
+                    last_out.text.push('\n');
+                }
+                last_out.text.push_str(&format!(
+                    "[budget: step {completed_steps}/{} | elapsed {elapsed_secs}s/{}s]",
+                    rt.cfg.max_tool_steps, gov.turn_budget_secs
+                ));
+            }
+        }
 
         let mut note_parts: Vec<String> = Vec::new();
         if step_out.stop_reason == StopReason::MaxTokens {
@@ -583,6 +629,14 @@ pub(super) fn run_unified_turn(
             ));
         }
     }
+}
+
+fn tail_chars(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let start = s.ceil_char_boundary(s.len() - max_bytes);
+    &s[start..]
 }
 
 fn is_context_overflow_err(err: &str) -> bool {

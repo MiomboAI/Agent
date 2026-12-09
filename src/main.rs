@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 const WORKER_SYSTEM_PROMPT: &str = "\
 You are a focused worker subagent executing one delegated task in the current working directory.
-- Tool (`bash`): chain inspect/edit/verify steps into compound commands; batch independent commands in parallel calls; verify all changes before finishing.
+- Tools (`bash`, `view_image`): chain inspect/edit/verify steps into compound commands; batch independent commands in parallel calls; use `view_image` to inspect local images.
 - Stay strictly scoped to the delegated brief; do not spawn nested LLM workers unless explicitly requested.
 - Reply concisely with exact outcomes, verified test/command results, and modified file paths.";
 

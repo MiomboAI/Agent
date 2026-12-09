@@ -326,6 +326,9 @@ pub(super) fn build_request_body(
                         }]),
                     );
                 }
+                if let Some(ref eff) = cfg.effort {
+                    obj.insert("output_config".into(), json!({ "effort": eff }));
+                }
             }
             body
         }

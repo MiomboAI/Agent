@@ -309,6 +309,7 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
                 .iter()
                 .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
             assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+            assert_eq!(body["output_config"]["effort"], "high");
             assert_eq!(
                 body["tools"]
                     .as_array()
@@ -385,6 +386,7 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
         "claude-sonnet-5-5",
         layout,
     );
+    cfg.effort = Some("high".into());
     cfg.max_tokens = 1024;
     cfg.max_tool_steps = 10;
     cfg.http_timeout = Duration::from_secs(10);
@@ -1137,24 +1139,32 @@ fn max_tokens_reasoning_recovery_and_reactive_context_overflow_trim() {
         Box::new(
             move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
                 // Call 0: model exhausts max_tokens during pure reasoning (empty content, no tool calls)
-                0 => MockReply::Sse(vec![
-                    sse(json!({
-                        "model": "ds-test",
-                        "choices": [{"delta": {"role": "assistant", "reasoning_content": "thinking very long..."}}]
-                    })),
-                    sse(json!({"choices": [{"delta": {}, "finish_reason": "length"}]})),
-                    "data: [DONE]\n\n".into(),
-                ]),
-                // Call 1: engine MUST recover with concise harness nudge and NOT abort! Model calls bash.
+                0 => {
+                    let long_rc =
+                        format!("EARLY_PREFIX_{}FINAL_CONCLUSION_TAIL", "x".repeat(1_500));
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "ds-test",
+                            "choices": [{"delta": {"role": "assistant", "reasoning_content": long_rc}}]
+                        })),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "length"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 1: engine MUST recover with concise tail-handoff nudge and NOT dump full CoT!
                 1 => {
                     let joined = body["messages"].to_string();
                     assert!(
-                        joined.contains("hit max_tokens while thinking"),
+                        joined.contains("hit max_tokens"),
                         "missing max_tokens recovery nudge: {joined}"
                     );
                     assert!(
-                        !joined.contains("thinking very long..."),
-                        "truncated empty reasoning blob should not bloat history"
+                        !joined.contains("EARLY_PREFIX_"),
+                        "giant truncated reasoning prefix should not bloat history"
+                    );
+                    assert!(
+                        joined.contains("FINAL_CONCLUSION_TAIL"),
+                        "missing thought tail handoff: {joined}"
                     );
                     MockReply::Sse(vec![
                         sse(json!({
@@ -1497,4 +1507,92 @@ fn view_image_multimodal_openai_anthropic_and_vision_fallback() {
     aserver.join().expect("aserver");
     assert_eq!(arecorded.lock().expect("arec").len(), 2);
     let _ = fs::remove_dir_all(&adir);
+}
+
+#[test]
+fn resource_budget_clock_appended_only_on_longer_turns() {
+    let dir = temp_dir("budget-clock");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        5,
+        Box::new(move |_path, _headers, body| {
+            let n = step_bg.fetch_add(1, Ordering::SeqCst);
+            let msgs = body["messages"].as_array().expect("messages");
+            if n == 0 {
+                assert_eq!(body["max_tokens"], 16_384);
+            } else if n < 4 {
+                // Steps 1-3: quick turns stay zero-overhead (no [budget: ...] suffix).
+                let last_tool = msgs.last().expect("last msg");
+                assert_eq!(last_tool["role"], "tool");
+                let txt = last_tool["content"].as_str().unwrap_or("");
+                assert!(
+                    !txt.contains("[budget:"),
+                    "unexpected budget clock on step {n}: {txt}"
+                );
+            } else {
+                // Step 4: compact budget/clock appended directly to tool output, no extra user msg.
+                let last_tool = msgs.last().expect("last msg");
+                assert_eq!(last_tool["role"], "tool");
+                let txt = last_tool["content"].as_str().unwrap_or("");
+                assert!(
+                    txt.contains("[budget: step 4/10 | elapsed ") && txt.contains("/300s]"),
+                    "missing budget clock on step 4: {txt}"
+                );
+            }
+            if n < 4 {
+                MockReply::Sse(vec![
+                    sse(json!({
+                        "model": "ds-test",
+                        "choices": [{"delta": {
+                            "role": "assistant",
+                            "tool_calls": [{"index": 0, "id": format!("cb_{n}"), "type": "function",
+                                            "function": {"name": "bash", "arguments": format!(r#"{{"command":"echo step_{n}"}}"#)}}]
+                        }}]
+                    })),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                    "data: [DONE]\n\n".into(),
+                ])
+            } else {
+                MockReply::Sse(vec![
+                    sse(
+                        json!({"model": "ds-test", "choices": [{"delta": {"content": "BUDGET_OK"}}]}),
+                    ),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                    "data: [DONE]\n\n".into(),
+                ])
+            }
+        }),
+    );
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "k",
+        "ds-test",
+        layout.clone(),
+    );
+    assert_eq!(cfg.max_tokens, 16_384);
+    cfg.max_tool_steps = 10;
+    let engine = ApiEngine::new(cfg);
+
+    let r = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Run four quick commands",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("budget clock turn");
+    assert_eq!(r.response, "BUDGET_OK");
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 5);
+    let _ = fs::remove_dir_all(&dir);
 }

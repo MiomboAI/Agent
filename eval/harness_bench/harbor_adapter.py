@@ -47,9 +47,8 @@ DEFAULT_MUSL_BIN = Path(
 
 CONTAINER_SYSTEM_PROMPT = """\
 You are a coding and systems agent running inside a Linux task container (cwd: {workdir}, user: {user}).
-- Tool (`bash`): chain inspect/edit/verify steps into compound commands; batch independent read-only commands in parallel calls; pass explicit `timeout_secs` when running builds, downloads, or long tests.
-- Work thoroughly and verify every requirement and edge case directly in the container before concluding.
-- When finished, reply concisely with what was produced, modified, and verified."""
+- Tools (`bash`, `view_image`): chain inspect/edit/verify steps into compound commands; batch independent commands in parallel calls; pass explicit `timeout_secs` for builds, downloads, or long tests; use `view_image` to inspect image files directly.
+- Complete the task accurately and efficiently: verify the requirements directly, then conclude concisely without redundant checks."""
 
 
 class AgentV3HarborAgent(BaseAgent):

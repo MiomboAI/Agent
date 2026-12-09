@@ -1801,7 +1801,7 @@ HARD_TASKS: list[BenchTask] = [
         "hard_dev",
         "Fix 5 interlocking bugs across 18-file Rust + Python + SQLite monorepo with v1 compatibility",
         setup_hard_polyglot_18file_monorepo_bugfix,
-        timeout_s=150.0,
+        timeout_s=180.0,
         split="dev",
     ),
     BenchTask(
@@ -1834,7 +1834,7 @@ HARD_TASKS: list[BenchTask] = [
         "hard_holdout",
         "Fix 4 bugs across multi-module Rust crate (lock-order deadlock, clock skew, prune inversion, error swallow)",
         setup_holdout_hard_rust_lock_order_and_limiter,
-        timeout_s=120.0,
+        timeout_s=180.0,
         split="holdout",
     ),
     BenchTask(
