@@ -49,8 +49,9 @@ def parse_engine_stdout(raw: str, fallback_session: str | None) -> dict[str, Any
                 "response": val["response"],
                 "session_id": val.get("session_id") or fallback_session,
                 "served_model": val.get("served_model"),
+                "usage": val.get("usage") if isinstance(val.get("usage"), dict) else None,
             }
-    return {"response": trimmed, "session_id": fallback_session, "served_model": None}
+    return {"response": trimmed, "session_id": fallback_session, "served_model": None, "usage": None}
 
 
 def _append_capped(buf: bytearray, chunk: bytes) -> None:
@@ -77,17 +78,26 @@ def execute_engine(
         stdin=subprocess.DEVNULL if is_shell else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        start_new_session=True,
     )
 
     killed_by_signal = False
 
+    def _kill_proc_tree(sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                proc.send_signal(sig)
+            except ProcessLookupError:
+                pass
+
     def _on_term(_signum: int, _frame: Any) -> None:
         nonlocal killed_by_signal
         killed_by_signal = True
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
+        _kill_proc_tree(signal.SIGTERM)
 
     prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
     prev_sighup = signal.signal(signal.SIGHUP, _on_term)
@@ -132,8 +142,11 @@ def execute_engine(
         try:
             rc = proc.wait(timeout=timeout_secs if (timeout_secs and timeout_secs > 0) else None)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+            _kill_proc_tree(signal.SIGKILL)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
             rc = 124
             _append_capped(stderr_buf, f"\nworker timed out after {timeout_secs}s\n".encode("utf-8"))
     finally:

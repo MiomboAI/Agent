@@ -8,6 +8,7 @@ use super::{Address, Event, EventKind, Outbound, TrustTier};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -67,8 +68,21 @@ impl InboxSpool {
     ///
     /// Returns an error if the directory cannot be listed.
     pub fn scan(&self) -> Result<Vec<SpooledEvent>> {
+        self.scan_excluding(&HashSet::new())
+    }
+
+    /// Load only newly arrived pending events whose paths are not in `already_seen`.
+    /// Avoids repeatedly reading and parsing already-queued files during active polling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be listed.
+    pub fn scan_excluding(&self, already_seen: &HashSet<PathBuf>) -> Result<Vec<SpooledEvent>> {
         let mut out = Vec::new();
         for path in list_sorted_json(&self.dir)? {
+            if already_seen.contains(&path) {
+                continue;
+            }
             match fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<Event>(&s).ok())
@@ -144,6 +158,13 @@ pub struct ThreadRecord {
     /// Optional cumulative + last-turn token/cache/cost telemetry (populated for CLI & API engines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<serde_json::Value>,
+    /// Monotonic revision bumped by control-plane mutations (`reset`, `compact`, `fork`) so an
+    /// active turn never overwrites a mid-turn session change.
+    #[serde(default)]
+    pub revision: u64,
+    /// Engine kind owning `session_id` (e.g. `"openai"`, `"anthropic"`, `"claude"`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// Per-address conversation store (`state/threads/`).
@@ -205,12 +226,15 @@ impl ThreadStore {
     pub fn reset_session(&self, addr: &Address) -> Result<Option<String>> {
         let prev = self.load(addr)?;
         let previous_sid = prev.as_ref().and_then(|r| r.session_id.clone());
+        let next_rev = prev.as_ref().map_or(1, |r| r.revision.saturating_add(1));
         self.save(&ThreadRecord {
             addr: addr.clone(),
             session_id: None,
-            last_model: prev.and_then(|r| r.last_model),
+            last_model: prev.as_ref().and_then(|r| r.last_model.clone()),
             updated_ms: now_ms(),
             usage: None,
+            revision: next_rev,
+            engine: prev.and_then(|r| r.engine),
         })?;
         Ok(previous_sid)
     }
@@ -363,13 +387,12 @@ impl TimerStore {
         Ok(entry)
     }
 
-    /// Atomically claim (remove) and return all timers with `fire_at_ms <= now`.
-    /// Recurring timers (`interval_secs = Some(s)`) are atomically rescheduled before removal.
+    /// List all due timer files (`fire_at_ms <= now`) without removing them yet.
     ///
     /// # Errors
     ///
     /// Returns an error if the directory cannot be listed.
-    pub fn pop_due(&self, now: u64) -> Result<Vec<TimerEntry>> {
+    pub fn list_due(&self, now: u64) -> Result<Vec<(PathBuf, TimerEntry)>> {
         let mut due = Vec::new();
         for path in list_sorted_json(&self.dir)? {
             let Ok(raw) = fs::read_to_string(&path) else {
@@ -379,21 +402,53 @@ impl TimerStore {
                 continue;
             };
             if entry.fire_at_ms <= now {
-                if let Some(every) = entry.interval_secs.filter(|&s| s > 0) {
-                    let next_fire = now.saturating_add(every.saturating_mul(1_000));
-                    let next_entry = TimerEntry {
-                        fire_at_ms: next_fire,
-                        ..entry.clone()
-                    };
-                    let next_path = self.dir.join(format!(
-                        "{:013}-{}.json",
-                        next_entry.fire_at_ms, next_entry.id
-                    ));
-                    let _ = write_json_atomic(&next_path, &next_entry);
-                }
-                if fs::remove_file(&path).is_ok() {
-                    due.push(entry);
-                }
+                due.push((path, entry));
+            }
+        }
+        Ok(due)
+    }
+
+    /// Complete a fired timer after its inbox event has been durably spooled:
+    /// reschedules recurring timers before removing `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if rescheduling a recurring timer fails.
+    pub fn finish_fired(&self, path: &Path, entry: &TimerEntry, now: u64) -> Result<()> {
+        if let Some(every) = entry.interval_secs.filter(|&s| s > 0) {
+            let next_fire = now.saturating_add(every.saturating_mul(1_000));
+            let next_entry = TimerEntry {
+                fire_at_ms: next_fire,
+                ..entry.clone()
+            };
+            let next_path = self.dir.join(format!(
+                "{:013}-{}.json",
+                next_entry.fire_at_ms, next_entry.id
+            ));
+            write_json_atomic(&next_path, &next_entry)?;
+        }
+        if let Err(err) = fs::remove_file(path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(Error::io(
+                    format!("removing fired timer {}", path.display()),
+                    err,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically claim (remove) and return all timers with `fire_at_ms <= now`.
+    /// Recurring timers (`interval_secs = Some(s)`) are atomically rescheduled before removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be listed.
+    pub fn pop_due(&self, now: u64) -> Result<Vec<TimerEntry>> {
+        let mut due = Vec::new();
+        for (path, entry) in self.list_due(now)? {
+            if self.finish_fired(&path, &entry, now).is_ok() {
+                due.push(entry);
             }
         }
         Ok(due)
@@ -579,13 +634,15 @@ fn read_last_event_seq(path: &Path) -> Option<u64> {
         } else {
             text.as_ref()
         };
-        if let Some(seq) = slice
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .and_then(|l| serde_json::from_str::<Value>(l).ok())
-            .and_then(|v| v.get("seq").and_then(Value::as_u64))
-        {
+        if let Some(seq) = slice.lines().rev().find_map(|l| {
+            let t = l.trim();
+            if t.is_empty() {
+                return None;
+            }
+            serde_json::from_str::<Value>(t)
+                .ok()
+                .and_then(|v| v.get("seq").and_then(Value::as_u64))
+        }) {
             return Some(seq);
         }
         if start == 0 {

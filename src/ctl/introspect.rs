@@ -10,7 +10,6 @@ use crate::store::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
@@ -369,10 +368,22 @@ fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
     let store = ThreadStore::new(layout.threads_dir());
     let prev = store.load(&addr)?;
     let prev_sid = prev.as_ref().and_then(|r| r.session_id.clone());
+    if let Some(eng) = prev.as_ref().and_then(|r| r.engine.as_deref()) {
+        if !matches!(eng, "openai" | "anthropic") {
+            return Err(Error::msg(format!(
+                "session compact is only supported for native API sessions (thread {addr} uses {eng:?}); use `agent ctl session reset {addr}` instead"
+            )));
+        }
+    }
     let prev_val: Option<Value> = prev_sid
         .as_deref()
         .and_then(|sid| fs::read_to_string(session_file_for_id(layout, sid)).ok())
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    if prev_sid.is_some() && prev_val.is_none() {
+        return Err(Error::msg(format!(
+            "session compact requires a native session file in state/sessions/ (none found for {addr}); use `agent ctl session reset {addr}` for CLI sessions"
+        )));
+    }
     let prev_system = prev_val
         .as_ref()
         .and_then(|v| v.get("system").and_then(Value::as_str))
@@ -412,12 +423,15 @@ fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
             "compacted_ms": now_ms(),
         }),
     )?;
+    let next_rev = prev.as_ref().map_or(1, |r| r.revision.saturating_add(1));
     store.save(&ThreadRecord {
         addr: addr.clone(),
         session_id: Some(new_sid.clone()),
         last_model: prev.as_ref().and_then(|r| r.last_model.clone()),
         updated_ms: now_ms(),
-        usage: prev.and_then(|r| r.usage),
+        usage: prev.as_ref().and_then(|r| r.usage.clone()),
+        revision: next_rev,
+        engine: prev.and_then(|r| r.engine),
     })?;
     Ok(json!({
         "compacted": true,
@@ -456,17 +470,25 @@ fn session_fork_value(layout: &Layout, args: &[String]) -> Result<Value> {
         obj.insert("forked_from".into(), json!(src_sid));
         obj.insert("forked_from_addr".into(), json!(src_addr));
         obj.insert("forked_ms".into(), json!(now_ms()));
+        // Reset cumulative usage on the fork so summing thread usage never double-counts parent spend.
+        obj.remove("usage");
     }
 
     let new_sid = next_id("api");
     create_private_dirs(&layout.sessions_dir())?;
     write_json_atomic(&session_file_for_id(layout, &new_sid), &payload)?;
+    let dst_prev = store.load(&dst_addr)?;
+    let next_rev = dst_prev
+        .as_ref()
+        .map_or(1, |r| r.revision.saturating_add(1));
     store.save(&ThreadRecord {
         addr: dst_addr.clone(),
         session_id: Some(new_sid.clone()),
         last_model: src_rec.last_model,
         updated_ms: now_ms(),
-        usage: src_rec.usage,
+        usage: None,
+        revision: next_rev,
+        engine: src_rec.engine,
     })?;
     Ok(json!({
         "forked": true,
@@ -599,26 +621,61 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
 }
 
 fn read_recent_events_for_addr(layout: &Layout, addr: &str, tail: usize) -> Vec<Value> {
-    let Ok(file) = fs::File::open(layout.event_log_path()) else {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if tail == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = fs::File::open(layout.event_log_path()) else {
         return Vec::new();
     };
-    let mut ring: VecDeque<Value> = VecDeque::with_capacity(tail);
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if !line.contains(addr) {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if val.get("addr").and_then(Value::as_str) == Some(addr) {
-            if ring.len() == tail {
-                ring.pop_front();
-            }
-            ring.push_back(val);
-        }
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return Vec::new();
     }
-    ring.into_iter().collect()
+    // Seek backward in doubling windows from EOF so multi-day L2 logs stay O(tail) instead of O(total).
+    let mut window: u64 = 256 * 1024;
+    loop {
+        let start = len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let slice = if start > 0 {
+            match text.find('\n') {
+                Some(idx) => &text[idx + 1..],
+                None => "",
+            }
+        } else {
+            text.as_ref()
+        };
+        let mut ring: VecDeque<Value> = VecDeque::with_capacity(tail);
+        for line in slice.lines() {
+            if !line.contains(addr) {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if val.get("addr").and_then(Value::as_str) == Some(addr) {
+                if ring.len() == tail {
+                    ring.pop_front();
+                }
+                ring.push_back(val);
+            }
+        }
+        if ring.len() >= tail || start == 0 {
+            return ring.into_iter().collect();
+        }
+        window = window.saturating_mul(4).min(len);
+    }
 }
 
 fn latest_thread_model(layout: &Layout) -> Option<String> {

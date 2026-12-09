@@ -2488,6 +2488,66 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_pi_late_step_error_not_masked_by_earlier_preamble(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-pi-late-err-"))
+        try:
+            pi_fake = root / "fake-pi"
+            pi_fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'type':'session','id':'s-err'}))\n"
+                "print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'Let me check that for you.'}],'stopReason':'toolUse'}}))\n"
+                "print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[],'stopReason':'error','errorMessage':'upstream 503 overloaded'}}))\n",
+                encoding="utf-8",
+            )
+            pi_fake.chmod(0o755)
+            env = {**os.environ, "AGENT_ROOT": str(root), "PI_BIN": str(pi_fake), "AGENT_MODEL": "test/m"}
+            proc = subprocess.run(
+                [str(REPO / "plugins" / "engines" / "pi" / "run")],
+                input="check", env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"expected failure, got stdout={proc.stdout!r}")
+            self.assertIn("upstream 503 overloaded", proc.stderr)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_worker_exclusive_spawn_and_pid_reuse_guard(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="agent-wrk-race-"))
+        try:
+            ctl = str(REPO / "plugins" / "workers" / "ctl")
+            env = {**os.environ, "AGENT_ROOT": str(root)}
+            first = subprocess.run(
+                [ctl, "spawn", "shell", "echo ok", "--name", "dup-job", "--no-notify"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn('"spawned": true', first.stdout)
+            dup = subprocess.run(
+                [ctl, "spawn", "shell", "echo two", "--name", "dup-job", "--no-notify"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(dup.returncode, 0)
+            self.assertIn("already exists", dup.stderr)
+
+            # Seed a worker pointing at our own PID with a mismatched proc_start_ticks -> kill must NOT signal us!
+            fake_dir = root / "state" / "workers" / "recycled-pid"
+            fake_dir.mkdir(parents=True, exist_ok=True)
+            (fake_dir / "meta.json").write_text(
+                json.dumps({
+                    "name": "recycled-pid", "engine": "shell",
+                    "pid": os.getpid(), "pgid": os.getpgrp(),
+                    "proc_start_ticks": 1, "status": "running",
+                }),
+                encoding="utf-8",
+            )
+            killed = subprocess.run(
+                [ctl, "kill", "recycled-pid"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            out = json.loads(killed.stdout)
+            self.assertEqual(out["was_live"], False)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,6 +101,19 @@ pub trait Engine: Send + Sync {
     fn supports_steer(&self) -> bool {
         false
     }
+
+    /// Whether this engine stores native JSON session transcripts compatible with
+    /// `agent ctl session compact|fork`.
+    fn supports_session_surgery(&self) -> bool {
+        false
+    }
+
+    /// Whether `session_id` is missing its system prompt on this engine (e.g. after switching
+    /// a thread from a CLI engine to the native API engine, or after a missing snapshot),
+    /// signaling the kernel to re-supply `identity.md` + system context.
+    fn session_needs_system(&self, _session_id: &str) -> bool {
+        false
+    }
 }
 
 /// Runs any executable plugin (`plugins/engines/<name>/run` or `AGENT_COMMAND`).

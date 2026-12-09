@@ -936,3 +936,225 @@ print(json.dumps({"response": "".join(words), "session_id": "st-1"}), flush=True
     assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn self_compaction_survives_turn_end_torn_log_recovers_seq_and_skills_reload_live() {
+    use agent::ctl::dispatch_ctl;
+    use agent::store::{EventLog, LogDirection, NewMemoryEntry, ThreadRecord, ThreadStore};
+
+    let layout = temp_layout("rev-torn-skills");
+    layout.ensure_dirs().expect("dirs");
+    fs::write(layout.identity_path(), "You are Data v1.").expect("id1");
+    let skill_dir = layout.root().join("skills").join("fated-work");
+    fs::create_dir_all(&skill_dir).expect("skill dir");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fated-work\ndescription: Manage Fated task worktrees safely.\n---\n# Guide\n",
+    )
+    .expect("skill");
+
+    // 1) Torn trailing line in events.jsonl must NOT reset seq back to 1!
+    let log_path = layout.event_log_path();
+    let log1 = EventLog::open(log_path.clone());
+    let addr = Address::try_new("cli:selfcmp").expect("addr");
+    for i in 1..=5 {
+        let seq = log1
+            .append(NewMemoryEntry {
+                addr: &addr,
+                direction: LogDirection::In,
+                kind: EventKind::Message,
+                sender: "owner",
+                trust: Some(TrustTier::Owner),
+                session_id: None,
+                model: None,
+                text: &format!("msg {i}"),
+                ts_ms: now_ms(),
+            })
+            .expect("append");
+        assert_eq!(seq, i);
+    }
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open log");
+        writeln!(f, "{{\"seq\": 99, \"text\": \"torn-crash").expect("write torn");
+    }
+    let log2 = EventLog::open(log_path);
+    assert_eq!(log2.last_seq(), 5, "must skip torn line and keep seq 5");
+    let next = log2
+        .append(NewMemoryEntry {
+            addr: &addr,
+            direction: LogDirection::Out,
+            kind: EventKind::Message,
+            sender: "agent",
+            trust: None,
+            session_id: None,
+            model: None,
+            text: "recovered",
+            ts_ms: now_ms(),
+        })
+        .expect("append after torn");
+    assert_eq!(next, 6);
+
+    // 2) CLI thread without a native session file rejects `ctl session compact`.
+    let threads = ThreadStore::new(layout.threads_dir());
+    threads
+        .save(&ThreadRecord {
+            addr: Address::try_new("cli:nonnative").expect("addr"),
+            session_id: Some("claude-opaque-99".into()),
+            last_model: Some("claude-opus".into()),
+            updated_ms: now_ms(),
+            usage: None,
+            revision: 0,
+            engine: Some("claude".into()),
+        })
+        .expect("save cli thread");
+    let err = dispatch_ctl(
+        &layout,
+        &[
+            "session".into(),
+            "compact".into(),
+            "cli:nonnative".into(),
+            "summary".into(),
+        ],
+        None,
+    )
+    .expect_err("compact must reject non-native CLI thread");
+    assert!(err.to_string().contains("native API sessions"), "got {err}");
+
+    // 3) Live kernel test: skills index appears on turn 1; self-compaction mid-turn is NOT
+    // overwritten by stale pre-turn session_id; live identity.md edit reloads automatically!
+    let seen_sys = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_sys_bg = Arc::clone(&seen_sys);
+    let layout_eng = layout.clone();
+    let turn_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let turn_n_bg = Arc::clone(&turn_n);
+    struct NativeMock<F>(F);
+    impl<
+            F: Fn(&agent::engine::TurnRequest<'_>) -> agent::error::Result<TurnResult> + Send + Sync,
+        > Engine for NativeMock<F>
+    {
+        fn run_turn(
+            &self,
+            req: &agent::engine::TurnRequest<'_>,
+        ) -> agent::error::Result<TurnResult> {
+            (self.0)(req)
+        }
+        fn info(&self) -> serde_json::Value {
+            serde_json::json!({ "kind": "api", "engine": "openai" })
+        }
+        fn supports_session_surgery(&self) -> bool {
+            true
+        }
+    }
+
+    let engine: Arc<dyn Engine> =
+        Arc::new(NativeMock(move |req: &agent::engine::TurnRequest<'_>| {
+            seen_sys_bg
+                .lock()
+                .expect("seen")
+                .push(req.system.map(str::to_string));
+            let n = turn_n_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                fs::create_dir_all(layout_eng.sessions_dir()).expect("sessions dir");
+                fs::write(
+                    layout_eng.sessions_dir().join("api-initial-1.json"),
+                    r#"{"system":"You are Data v1.","messages":[{"role":"user","content":"hi"}]}"#,
+                )
+                .expect("write native session");
+                return Ok(TurnResult {
+                    response: "turn-1-ok".into(),
+                    session_id: Some("api-initial-1".into()),
+                    served_model: Some("mock-api".into()),
+                    usage: None,
+                });
+            }
+            if n == 1 {
+                let _ = dispatch_ctl(
+                    &layout_eng,
+                    &[
+                        "session".into(),
+                        "compact".into(),
+                        "cli:selfcmp".into(),
+                        "Compacted mid-turn".into(),
+                    ],
+                    None,
+                )
+                .expect("self compact");
+                return Ok(TurnResult {
+                    response: "compacted-myself".into(),
+                    session_id: Some("api-initial-1".into()),
+                    served_model: Some("mock-api".into()),
+                    usage: None,
+                });
+            }
+            Ok(TurnResult {
+                response: "turn-3-ok".into(),
+                session_id: req.session_id.map(str::to_string),
+                served_model: Some("mock-api".into()),
+                usage: None,
+            })
+        }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let layout_bg = layout.clone();
+    let k = thread::spawn(move || run_kernel(layout_bg, engine, stop_bg));
+    wait_ready(&layout);
+
+    let spool = InboxSpool::new(layout.inbox_dir());
+    let push_msg = |id: &str, text: &str| {
+        spool
+            .push(&Event {
+                id: id.into(),
+                addr: addr.clone(),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                trust: Some(TrustTier::Owner),
+                text: text.into(),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient: false,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    };
+
+    push_msg("s1", "hello");
+    let _ = wait_outbox(&layout, "cli", 1, Duration::from_secs(5));
+
+    push_msg("s2", "compact yourself");
+    let _ = wait_outbox(&layout, "cli", 2, Duration::from_secs(5));
+    let after_self_cmp = threads.load(&addr).expect("load").expect("thread");
+    let compacted_sid = after_self_cmp.session_id.clone().expect("compacted sid");
+    assert_ne!(
+        compacted_sid, "api-initial-1",
+        "kernel overwrote mid-turn self-compaction with stale session_id!"
+    );
+    assert!(after_self_cmp.revision >= 1);
+
+    fs::write(layout.identity_path(), "You are Data v2 (upgraded live).").expect("id2");
+    push_msg("s3", "check identity");
+    let _ = wait_outbox(&layout, "cli", 3, Duration::from_secs(5));
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    let sys_log = seen_sys.lock().expect("seen");
+    let sys0 = sys_log[0].as_deref().expect("turn 1 system");
+    assert!(sys0.contains("You are Data v1."));
+    assert!(sys0.contains("[Available Skills"));
+    assert!(sys0.contains("fated-work: Manage Fated task worktrees safely."));
+    assert!(
+        sys_log[1].is_none(),
+        "unchanged turn 2 should not re-send system"
+    );
+    let sys2 = sys_log[2]
+        .as_deref()
+        .expect("turn 3 must re-send updated system prompt after live identity edit");
+    assert!(sys2.contains("You are Data v2 (upgraded live)."));
+
+    let _ = fs::remove_dir_all(layout.root());
+}

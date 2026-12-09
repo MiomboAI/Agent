@@ -197,11 +197,11 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
             &stop,
         ) {
             ReadyOutcome::Stopped => {
-                terminate(&mut child);
+                terminate_graceful(&mut child);
                 break;
             }
             ReadyOutcome::Failed(reason) => {
-                terminate(&mut child);
+                terminate_immediate(&mut child);
                 let stderr = snapshot_ring(&stderr_ring);
                 eprintln!("boot: {} failed startup ({reason})", active_bin.display());
                 if attempt_rollback(&config.layout, &active_bin, &reason, &stderr) {
@@ -214,7 +214,7 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
             ReadyOutcome::Ready(ready_at) => {
                 backoff_secs = 1;
                 let Some(status) = wait_until_exit(&mut child, &stop) else {
-                    terminate(&mut child);
+                    terminate_graceful(&mut child);
                     break;
                 };
                 if status.code() == Some(EXIT_RELOAD) {
@@ -344,7 +344,28 @@ fn wait_until_exit(child: &mut Child, stop: &AtomicBool) -> Option<ExitStatus> {
     None
 }
 
-fn terminate(child: &mut Child) {
+fn terminate_graceful(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let pid = child.id().to_string();
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    terminate_immediate(child);
+}
+
+fn terminate_immediate(child: &mut Child) {
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
         let _ = child.wait();

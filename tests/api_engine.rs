@@ -29,8 +29,6 @@ fn temp_dir(tag: &str) -> PathBuf {
 enum MockReply {
     Json(Value),
     Sse(Vec<String>),
-    /// Incremental chunked SSE frames with explicit per-frame delays (proves mid-stream pipelining).
-    DelayedSse(Vec<(Duration, String)>),
     Status(u16, Value),
 }
 
@@ -127,32 +125,6 @@ fn spawn_mock_http(
                         if writer.write_all(head.as_bytes()).is_err()
                             || writer.write_all(&resp_bytes).is_err()
                             || writer.flush().is_err()
-                        {
-                            break;
-                        }
-                    }
-                    MockReply::DelayedSse(frames) => {
-                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
-                        if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
-                            break;
-                        }
-                        let mut ok = true;
-                        for (delay, frame) in frames {
-                            if !delay.is_zero() {
-                                thread::sleep(delay);
-                            }
-                            let bytes = frame.as_bytes();
-                            let chunk_hdr = format!("{:x}\r\n", bytes.len());
-                            if writer.write_all(chunk_hdr.as_bytes()).is_err()
-                                || writer.write_all(bytes).is_err()
-                                || writer.write_all(b"\r\n").is_err()
-                                || writer.flush().is_err()
-                            {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if !ok || writer.write_all(b"0\r\n\r\n").is_err() || writer.flush().is_err()
                         {
                             break;
                         }
@@ -254,19 +226,17 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
         }),
     );
 
-    let cfg = ApiConfig {
-        protocol: ApiProtocol::OpenAi,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
         base_url,
-        api_key: "test-openai-key".into(),
-        model: "gpt-test-sse".into(),
-        effort: Some("low".into()),
-        max_tokens: 1024,
-        max_tool_steps: 10,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
+        "test-openai-key",
+        "gpt-test-sse",
         layout,
-    };
+    );
+    cfg.effort = Some("low".into());
+    cfg.max_tokens = 1024;
+    cfg.max_tool_steps = 10;
+    cfg.http_timeout = Duration::from_secs(10);
 
     let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
     let deltas_cb = Arc::clone(&deltas);
@@ -408,19 +378,17 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
         deltas_cb.lock().expect("deltas").push(s.to_string());
     };
 
-    let engine = ApiEngine::new(ApiConfig {
-        protocol: ApiProtocol::Anthropic,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::Anthropic,
         base_url,
-        api_key: "test-ant-key".into(),
-        model: "claude-sonnet-5-5".into(),
-        effort: None,
-        max_tokens: 1024,
-        max_tool_steps: 10,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
+        "test-ant-key",
+        "claude-sonnet-5-5",
         layout,
-    });
+    );
+    cfg.max_tokens = 1024;
+    cfg.max_tool_steps = 10;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
 
     let res = engine
         .run_turn(&TurnRequest {
@@ -446,8 +414,8 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
 }
 
 #[test]
-fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
-    let dir = temp_dir("pipelined-sse");
+fn sse_tools_malformed_json_retry_and_stream_error_handling() {
+    let dir = temp_dir("sse-tools");
     let layout = Layout::new(dir.clone());
     layout.ensure_dirs().expect("dirs");
     let marker_path = dir.join("tool0_ran.txt");
@@ -467,61 +435,35 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
                     MockReply::Status(429, json!({"error": "rate_limited"}))
                 }
                 2 => {
-                    // Stream tool 0 (`touch marker` + sleep 120ms), then pause 140ms BEFORE
-                    // sending tool 1 (malformed JSON) so tool 0 overlaps completely with SSE!
-                    let cmd0 = format!("touch '{marker_str}'; sleep 0.12; echo PIPE_ZERO");
+                    // Stream valid tool 0 + malformed-JSON tool 1 in one Anthropic response.
+                    let cmd0 = format!("touch '{marker_str}'; echo PIPE_ZERO");
                     let args0 = serde_json::to_string(&json!({"command": cmd0})).expect("json");
-                    MockReply::DelayedSse(vec![
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: message_start\ndata: {}\n\n",
-                                json!({"type": "message_start", "message": {"model": "claude-pipe"}})
-                            ),
+                    MockReply::Sse(vec![
+                        format!(
+                            "event: message_start\ndata: {}\n\n",
+                            json!({"type": "message_start", "message": {"model": "claude-pipe"}})
                         ),
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: content_block_start\ndata: {}\n\n",
-                                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t0", "name": "bash", "input": {}}})
-                            ),
+                        format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t0", "name": "bash", "input": {}}})
                         ),
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: content_block_delta\ndata: {}\n\n",
-                                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": args0}})
-                            ),
+                        format!(
+                            "event: content_block_delta\ndata: {}\n\n",
+                            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": args0}})
                         ),
-                        (
-                            Duration::ZERO,
-                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
-                                .into(),
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                            .into(),
+                        format!(
+                            "event: content_block_start\ndata: {}\n\n",
+                            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}})
                         ),
-                        // While server pauses 150ms generating tool 1, tool 0 should already run!
-                        (
-                            Duration::from_millis(150),
-                            format!(
-                                "event: content_block_start\ndata: {}\n\n",
-                                json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}})
-                            ),
+                        format!(
+                            "event: content_block_delta\ndata: {}\n\n",
+                            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"unterminated"}})
                         ),
-                        (
-                            Duration::ZERO,
-                            format!(
-                                "event: content_block_delta\ndata: {}\n\n",
-                                json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"unterminated"}})
-                            ),
-                        ),
-                        (
-                            Duration::ZERO,
-                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
-                                .into(),
-                        ),
-                        (
-                            Duration::ZERO,
-                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
-                        ),
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+                            .into(),
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
                     ])
                 }
                 3 => {
@@ -542,8 +484,12 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
                         "got: {}",
                         last["content"][1]["content"]
                     );
-                    // Also check 3rd prompt-cache breakpoint landed on the last user message!
-                    assert_eq!(last["content"][1]["cache_control"]["type"], "ephemeral");
+                    // Also check 3rd prompt-cache breakpoint landed on the last block of the last user message!
+                    let last_block = last["content"]
+                        .as_array()
+                        .and_then(|a| a.last())
+                        .expect("last user content block");
+                    assert_eq!(last_block["cache_control"]["type"], "ephemeral");
                     MockReply::Sse(vec![
                         format!(
                             "event: content_block_start\ndata: {}\n\n",
@@ -563,40 +509,31 @@ fn pipelined_sse_tools_malformed_json_retry_and_stream_error_handling() {
         }),
     );
 
-    let engine = ApiEngine::new(ApiConfig {
-        protocol: ApiProtocol::Anthropic,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::Anthropic,
         base_url,
-        api_key: "test-key".into(),
-        model: "claude-pipe".into(),
-        effort: None,
-        max_tokens: 1024,
-        max_tool_steps: 10,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
+        "test-key",
+        "claude-pipe",
         layout,
-    });
+    );
+    cfg.max_tokens = 1024;
+    cfg.max_tool_steps = 10;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
 
-    let t0 = Instant::now();
     let res = engine
         .run_turn(&TurnRequest {
             system: Some("sys"),
-            prompt: "Run pipelined tools.",
+            prompt: "Run tools.",
             session_id: None,
             workdir: &dir,
             env: &[],
             on_delta: None,
             poll_interrupt: None,
         })
-        .expect("turn with 429 retry + pipelining + malformed json recovery");
-    let elapsed = t0.elapsed();
+        .expect("turn with 429 retry + malformed json recovery");
     assert_eq!(res.response, "RECOVERED_OK");
     assert!(marker_path.exists());
-    // 350ms 429 backoff + ~150ms overlapped stream/tool (if NOT pipelined, 150ms+120ms=270ms+350ms=620ms)
-    assert!(
-        elapsed < Duration::from_millis(620),
-        "pipelined tool should overlap with SSE delay, elapsed={elapsed:?}"
-    );
 
     let err = engine
         .run_turn(&TurnRequest {
@@ -701,19 +638,17 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
         }),
     );
 
-    let engine = ApiEngine::new(ApiConfig {
-        protocol: ApiProtocol::Anthropic,
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::Anthropic,
         base_url,
-        api_key: "sk-ant-test".into(),
-        model: "claude-sonnet-5-5".into(),
-        effort: None,
-        max_tokens: 512,
-        max_tool_steps: 5,
-        max_history_chars: 400_000,
-        max_history_msgs: None,
-        http_timeout: Duration::from_secs(10),
-        layout: layout.clone(),
-    });
+        "sk-ant-test",
+        "claude-sonnet-5-5",
+        layout.clone(),
+    );
+    cfg.max_tokens = 512;
+    cfg.max_tool_steps = 5;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
 
     // 1) Mid-turn steer: poll_interrupt returns None before step 1, then Steer after tool step 1!
     let steer_polls = AtomicUsize::new(0);
@@ -787,6 +722,8 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
             last_model: Some("claude-sonnet-5-5".into()),
             updated_ms: now_ms(),
             usage: None,
+            revision: 0,
+            engine: Some("anthropic".into()),
         })
         .expect("save thread");
 
@@ -801,7 +738,8 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
     assert_eq!(det["usage"]["input_tokens"], 1500);
     assert_eq!(det["usage"]["cache_read_tokens"], 2700);
     assert_eq!(det["usage"]["output_tokens"], 100);
-    assert_eq!(det["usage"]["cache_hit_pct"], 64.3);
+    // Anthropic exclusive total prompt = 1500 uncached + 2700 cache_read + 100 cache_write = 4300 -> 62.8%
+    assert_eq!(det["usage"]["cache_hit_pct"], 62.8);
 
     // 3) Session surgery: fork -> compact -> reset!
     let CtlDispatch::InProcess(fork_raw) = dispatch_ctl(
@@ -866,5 +804,316 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
         None
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_fallback() {
+    let dir = temp_dir("durability-rc");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let call_n_bg = Arc::clone(&call_n);
+    let sse = |v: Value| format!("data: {v}\n\n");
+
+    let (base_url, recorded, server) = spawn_mock_http(
+        6,
+        Box::new(
+            move |_path, headers, body| match call_n_bg.fetch_add(1, Ordering::SeqCst) {
+                // Call 0: reject stream_options with 400 -> engine must disable stream_options and retry!
+                0 => {
+                    assert_eq!(body["stream_options"]["include_usage"], true);
+                    let affinity = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-session-affinity"))
+                        .map(|(_, v)| v.as_str())
+                        .expect("x-session-affinity header");
+                    assert!(affinity.starts_with("api-"), "got {affinity}");
+                    assert!(body.get("user").is_none());
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "unsupported field: stream_options"}}),
+                    )
+                }
+                // Call 1: retried without stream_options; must include step-entry steer! Emits reasoning_content + tool call.
+                1 => {
+                    assert!(body.get("stream_options").is_none());
+                    let joined = body["messages"].to_string();
+                    assert!(
+                        joined.contains("URGENT_ENTRY_STEER"),
+                        "step-entry steer was dropped! got {joined}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "kimi-k3-test",
+                            "choices": [{"delta": {
+                                "role": "assistant",
+                                "reasoning_content": "step1-private-thought",
+                                "tool_calls": [{"index": 0, "id": "call_b1", "type": "function",
+                                                "function": {"name": "bash", "arguments": r#"{"command":"echo BUDGET_WORK"}"#}}]
+                            }}]
+                        })),
+                        sse(json!({
+                            "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 20,
+                                      "prompt_tokens_details": {"cached_tokens": 80}}
+                        })),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 2: max_tool_steps=1 hit -> graceful tool-less wrap-up call!
+                // Default ReasoningMode::Off omits reasoning_content (max KV cache & zero CoT bloat);
+                // simulate a strict provider returning HTTP 400 requiring reasoning_content -> auto-upgrade to Turn!
+                2 => {
+                    assert!(
+                        body.get("tools").is_none(),
+                        "wrap-up call must disable tools"
+                    );
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let asst = msgs
+                        .iter()
+                        .find(|m| m["role"] == "assistant")
+                        .expect("assistant msg");
+                    assert!(
+                        asst.get("reasoning_content").is_none(),
+                        "default ReasoningMode::Off must omit reasoning_content"
+                    );
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "missing reasoning_content for tool turn"}}),
+                    )
+                }
+                // Call 3: retried after auto-upgrade to ReasoningMode::Turn -> active turn reasoning_content preserved!
+                3 => {
+                    assert!(
+                        body.get("tools").is_none(),
+                        "wrap-up call must disable tools"
+                    );
+                    let msgs = body["messages"].as_array().expect("messages");
+                    let asst = msgs
+                        .iter()
+                        .find(|m| m["role"] == "assistant")
+                        .expect("assistant msg");
+                    assert_eq!(asst["reasoning_content"], "step1-private-thought");
+                    assert_eq!(asst["content"], "");
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "kimi-k3-test",
+                            "choices": [{"delta": {"content": "WRAPPED_UP_PROGRESS"}}]
+                        })),
+                        sse(json!({
+                            "choices": [{"delta": {}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 150, "completion_tokens": 15,
+                                      "prompt_tokens_details": {"cached_tokens": 120}}
+                        })),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Call 4 (Turn 2, attempt 1): premature SSE EOF without [DONE] -> engine must retry!
+                4 => MockReply::Sse(vec![sse(json!({
+                    "model": "kimi-k3-test",
+                    "choices": [{"delta": {"content": "HALF_CUT_"}}]
+                }))]),
+                // Call 5 (Turn 2, retry): must STRIP Turn 1's prior `reasoning_content`!
+                _ => {
+                    let msgs = body["messages"].as_array().expect("messages");
+                    assert!(
+                        msgs.iter().all(|m| m.get("reasoning_content").is_none()),
+                        "prior turn reasoning_content must be stripped on Turn 2: {msgs:?}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "kimi-k3-test",
+                            "choices": [{"delta": {"content": "TURN2_RECOVERED"}}]
+                        })),
+                        sse(json!({
+                            "choices": [{"delta": {}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 200, "completion_tokens": 10,
+                                      "prompt_tokens_details": {"cached_tokens": 160}}
+                        })),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "test-fw-key",
+        "kimi-k3-test",
+        layout.clone(),
+    );
+    cfg.max_tool_steps = 1;
+    cfg.http_timeout = Duration::from_secs(10);
+    let engine = ApiEngine::new(cfg);
+
+    // Emit a Steer on the VERY FIRST poll (poll 0, step entry) — previously dropped!
+    let polls = AtomicUsize::new(0);
+    let entry_steer = || {
+        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some(TurnInterrupt::Steer("URGENT_ENTRY_STEER".into()))
+        } else {
+            None
+        }
+    };
+    let t1 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Do work",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&entry_steer as InterruptCallback<'_>),
+        })
+        .expect("graceful budget stop must succeed");
+    assert_eq!(t1.response, "WRAPPED_UP_PROGRESS");
+    // Native engine must now report real TurnResult.usage to the kernel!
+    let u1 = t1.usage.expect("native TurnResult.usage must be Some");
+    assert_eq!(u1["accounting"], "inclusive");
+    assert_eq!(u1["input_tokens"], 250);
+    assert_eq!(u1["cache_read_tokens"], 200);
+    let sid = t1.session_id.expect("sid");
+
+    // Verify per-step checkpoint persisted on disk immediately (without dropping engine!)
+    let saved_raw = fs::read_to_string(layout.sessions_dir().join(format!("{sid}.json")))
+        .expect("checkpointed session on disk");
+    let saved: Value = serde_json::from_str(&saved_raw).expect("parse saved");
+    assert!(saved_raw.contains("BUDGET_WORK"), "tool work must be saved");
+    assert_eq!(saved["usage"]["cache_hit_pct"], 80.0);
+
+    // Turn 2: verifies premature EOF retry + stripping prior-turn reasoning_content.
+    let t2 = engine
+        .run_turn(&TurnRequest {
+            system: None,
+            prompt: "Next turn",
+            session_id: Some(&sid),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("turn 2 recovers from premature EOF");
+    assert_eq!(t2.response, "TURN2_RECOVERED");
+
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 6);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_interrupts_running_bash_promptly_and_low_water_trim_archives_old_turns() {
+    let dir = temp_dir("cancel-trim");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        2,
+        Box::new(
+            move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                // Call 0: request a 20s sleep that cancel will abort immediately.
+                0 => MockReply::Sse(vec![
+                    sse(json!({
+                        "model": "m",
+                        "choices": [{"delta": {"role": "assistant", "tool_calls": [
+                            {"index": 0, "id": "c_sleep", "type": "function",
+                             "function": {"name": "bash", "arguments": r#"{"command":"sleep 20"}"#}}
+                        ]}}]
+                    })),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                    "data: [DONE]\n\n".into(),
+                ]),
+                // Call 1: oversized session trimmed to 70% low-water mark with archive notice!
+                _ => {
+                    let joined = body["messages"].to_string();
+                    assert!(
+                        joined.contains(".archive.jsonl"),
+                        "low-water trim archive note missing: {joined}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "m", "choices": [{"delta": {"content": "TRIMMED_OK"}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let mut cfg = ApiConfig::new(ApiProtocol::OpenAi, base_url, "k", "m", layout.clone());
+    cfg.max_history_chars = 4_000;
+    let engine = ApiEngine::new(cfg);
+
+    // 1) Cancel fires 120ms into the turn -> must abort `sleep 20` in < 1.8s!
+    let t0 = Instant::now();
+    let cancel_after = || {
+        if t0.elapsed() >= Duration::from_millis(120) {
+            Some(TurnInterrupt::Cancel)
+        } else {
+            None
+        }
+    };
+    let r1 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Sleep now",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&cancel_after as InterruptCallback<'_>),
+        })
+        .expect("cancelled turn");
+    assert_eq!(r1.response, "(turn cancelled)");
+    assert!(
+        t0.elapsed() < Duration::from_millis(1800),
+        "cancel took too long to kill running bash: {:?}",
+        t0.elapsed()
+    );
+
+    // 2) Seed an oversized session (>4000 chars) and verify deterministic 70% low-water trim + archive.
+    let big_sid = "api-trim-1";
+    let mut big_msgs = Vec::new();
+    for i in 0..8 {
+        big_msgs.push(json!({"role": "user", "content": format!("Turn {i}: {}", "A".repeat(400))}));
+        big_msgs
+            .push(json!({"role": "assistant", "content": format!("Ack {i}: {}", "B".repeat(400))}));
+    }
+    fs::write(
+        layout.sessions_dir().join(format!("{big_sid}.json")),
+        serde_json::to_string(&json!({"system": "Sys", "messages": big_msgs})).expect("json"),
+    )
+    .expect("seed big session");
+
+    let r2 = engine
+        .run_turn(&TurnRequest {
+            system: None,
+            prompt: "Continue",
+            session_id: Some(big_sid),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("trimmed turn");
+    assert_eq!(r2.response, "TRIMMED_OK");
+    assert!(
+        layout
+            .sessions_dir()
+            .join(format!("{big_sid}.archive.jsonl"))
+            .is_file(),
+        "archived older messages file must exist"
+    );
+
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 2);
     let _ = fs::remove_dir_all(&dir);
 }

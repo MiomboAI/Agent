@@ -7,7 +7,7 @@
     "listen": "listen",
     "ctl": "ctl"
   },
-  "prompt_hint": "Slack rich comms (`agent ctl comms slack`): `post <addr> [text] [--blocks-json JSON|@file] [--attachments-json JSON|@file]` (Block Kit cards/tables/images/dividers), `choices <addr> <question> <opt1> <opt2> [...]` (interactive buttons whose clicks return to this thread), `upload <addr> <path> [--title T] [--comment C]` (images/PDFs/files), `react|unreact <addr> <ts> <emoji>`, `update|delete <addr> <ts>`, `ephemeral <addr> <user_id> <text>`, `schedule <addr> <+secs|unix_ts> <text>`.",
+  "prompt_hint": "Slack (`agent ctl comms slack`): `post` (`--blocks-json`, `--attachments-json`), `choices`, `upload` (`--title`, `--comment`), `react|unreact`, `update|delete`, `ephemeral`, `schedule` (`--help` for args).",
   "env": {
     "required": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
     "optional": [
