@@ -151,7 +151,7 @@ def main() -> int:
 
     # Thread 1: zero-polling outbound watcher with live `vb edit` streaming.
     def _outbox_loop() -> None:
-        # addr -> (msg_id, last_edit_mono, last_text)
+        # stream_key -> (msg_id, last_edit_mono, last_text)
         live_drafts: dict[str, tuple[str, float, str]] = {}
         with DirWatcher([outbox_dir]) as watcher:
             abort_hooks.append(watcher.wakeup)
@@ -162,12 +162,14 @@ def main() -> int:
                     addr = str(out.get("addr") or "")
                     text = str(out.get("text") or "").strip()
                     is_partial = bool(out.get("partial"))
+                    stream_id = out.get("stream_id")
+                    draft_key = str(stream_id) if isinstance(stream_id, str) and stream_id else addr
                     if not text:
                         path.unlink(missing_ok=True)
                         continue
                     try:
                         ch, thread_id = parse_vb_addr(addr)
-                        draft = live_drafts.get(addr)
+                        draft = live_drafts.get(draft_key)
                         now_m = time.monotonic()
                         if is_partial:
                             if draft is None:
@@ -180,13 +182,15 @@ def main() -> int:
                                 pid = extract_posted_id(posted)
                                 if pid:
                                     _mark_seen(pid)
-                                    live_drafts[addr] = (pid, now_m, text)
+                                    live_drafts[draft_key] = (pid, now_m, text)
+                                    if len(live_drafts) > 256:
+                                        live_drafts.pop(next(iter(live_drafts)))
                             else:
                                 pid, last_m, last_txt = draft
                                 if text != last_txt and (now_m - last_m) >= STREAM_EDIT_THROTTLE_SECS:
                                     try:
                                         run_vb(cfg, ["edit", pid, text, "--json", "--as", cfg["profile"]])
-                                        live_drafts[addr] = (pid, now_m, text)
+                                        live_drafts[draft_key] = (pid, now_m, text)
                                     except Exception:
                                         pass
                             path.unlink(missing_ok=True)
@@ -207,7 +211,7 @@ def main() -> int:
                                         npid = extract_posted_id(posted)
                                         if npid:
                                             _mark_seen(npid)
-                                live_drafts.pop(addr, None)
+                                live_drafts.pop(draft_key, None)
                             else:
                                 argv = (
                                     ["reply", thread_id, text, "--json", "--as", cfg["profile"]]

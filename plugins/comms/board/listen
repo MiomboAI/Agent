@@ -116,7 +116,7 @@ def main() -> int:
 
     # Thread 2: zero-polling outbound watcher with live streaming (`post` + throttled `edit`).
     def _outbox_loop() -> None:
-        # addr -> (msg_id, last_edit_mono, last_text)
+        # stream_key -> (msg_id, last_edit_mono, last_text)
         live_drafts: dict[str, tuple[int, float, str]] = {}
         with DirWatcher([outbox_dir]) as watcher:
             abort_hooks.append(watcher.wakeup)
@@ -127,6 +127,8 @@ def main() -> int:
                     addr = str(out.get("addr") or "")
                     text = str(out.get("text") or "").strip()
                     is_partial = bool(out.get("partial"))
+                    stream_id = out.get("stream_id")
+                    draft_key = str(stream_id) if isinstance(stream_id, str) and stream_id else addr
                     if not text:
                         path.unlink(missing_ok=True)
                         continue
@@ -134,7 +136,7 @@ def main() -> int:
                         channel, thread_id = parse_board_addr(addr, cfg["name"])
                         with hop_lock:
                             hop = addr_next_hop.get(addr, 1) if out.get("reply_to_bot") else 0
-                        draft = live_drafts.get(addr)
+                        draft = live_drafts.get(draft_key)
                         now_m = time.monotonic()
                         if is_partial:
                             if draft is None:
@@ -142,19 +144,21 @@ def main() -> int:
                                     "post",
                                     {"channel": channel, "thread_id": thread_id, "sender": cfg["name"], "text": text, "hop": hop},
                                 )
-                                live_drafts[addr] = (int(res["id"]), now_m, text)
+                                live_drafts[draft_key] = (int(res["id"]), now_m, text)
+                                if len(live_drafts) > 256:
+                                    live_drafts.pop(next(iter(live_drafts)))
                             else:
                                 mid, last_m, last_txt = draft
                                 if text != last_txt and (now_m - last_m) >= STREAM_EDIT_THROTTLE_SECS:
                                     _call_out("edit", {"id": mid, "sender": cfg["name"], "text": text})
-                                    live_drafts[addr] = (mid, now_m, text)
+                                    live_drafts[draft_key] = (mid, now_m, text)
                             path.unlink(missing_ok=True)
                         else:
                             if draft is not None:
                                 mid, _, last_txt = draft
                                 if text != last_txt:
                                     _call_out("edit", {"id": mid, "sender": cfg["name"], "text": text})
-                                live_drafts.pop(addr, None)
+                                live_drafts.pop(draft_key, None)
                             else:
                                 _call_out(
                                     "post",

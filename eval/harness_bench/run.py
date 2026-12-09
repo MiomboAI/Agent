@@ -41,6 +41,7 @@ if __package__ in (None, ""):
     from harness_bench.tasks_holdout import HOLDOUT_TASKS  # type: ignore
     from harness_bench.tasks_multimodal import MULTIMODAL_TASKS  # type: ignore
     from harness_bench.tasks_multitask import MULTITASK_TASKS  # type: ignore
+    from harness_bench.tasks_realtime import REALTIME_TASKS  # type: ignore
     from harness_bench.tasks_workers import WORKER_TASKS  # type: ignore
 else:
     from . import BenchTask
@@ -57,6 +58,7 @@ else:
     from .tasks_holdout import HOLDOUT_TASKS
     from .tasks_multimodal import MULTIMODAL_TASKS
     from .tasks_multitask import MULTITASK_TASKS
+    from .tasks_realtime import REALTIME_TASKS
     from .tasks_workers import WORKER_TASKS
 
 ALL_TASKS: list[BenchTask] = (
@@ -68,6 +70,7 @@ ALL_TASKS: list[BenchTask] = (
     + HARD_TASKS
     + WORKER_TASKS
     + MULTIMODAL_TASKS
+    + REALTIME_TASKS
 )
 TASK_BY_ID: dict[str, BenchTask] = {t.id: t for t in ALL_TASKS}
 
@@ -119,6 +122,10 @@ def _cleanup_workspace_artifacts(ws: Path) -> None:
         ws.parent / f".cancel_meta_{ws.name}.json",
         ws.parent / f".worker_meta_{ws.name}.json",
         ws.parent / f".mcp_srv_{ws.name}",
+        ws.parent / f".rt_board_data_{ws.name}",
+        ws.parent / f".rt_board_daemon_{ws.name}.py",
+        ws.parent / f".rt_vb_srv_{ws.name}",
+        ws.parent / f".rt_vb_daemon_{ws.name}.py",
     ):
         if extra.is_dir():
             shutil.rmtree(extra, ignore_errors=True)
