@@ -23,6 +23,7 @@ import shlex
 import shutil
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -85,9 +86,19 @@ class AgentV3HarborAgent(BaseAgent):
         self.agent_bin = Path(str(self.overrides.pop("agent_bin", DEFAULT_MUSL_BIN)))
         self.protocol = str(self.overrides.pop("protocol", "openai")).strip().lower()
         self.api_base = str(self.overrides.pop("api_base", "https://api.fireworks.ai/inference/v1"))
-        self.max_turns = int(self.overrides.pop("max_turns", 100))
-        self.max_output_tokens = int(self.overrides.pop("max_output_tokens", 16384))
-        self.turn_timeout_s = int(self.overrides.pop("turn_timeout_s", 870))
+        self.max_turns = int(self.overrides.pop("max_turns", 250))
+        raw_max_tok = self.overrides.pop("max_output_tokens", None)
+        self.max_output_tokens: int | None = (
+            int(raw_max_tok)
+            if raw_max_tok not in (None, "", "auto", "none", 0, "0")
+            else None
+        )
+        raw_timeout = self.overrides.pop("turn_timeout_s", None)
+        self.turn_timeout_s: int | None = (
+            int(raw_timeout)
+            if raw_timeout not in (None, "", "auto", 0, "0")
+            else None
+        )
         self.http_timeout_ms = int(self.overrides.pop("http_timeout_ms", 180_000))
         self.max_history_chars = int(self.overrides.pop("max_history_chars", 400_000))
         self._user = "root"
@@ -120,6 +131,23 @@ class AgentV3HarborAgent(BaseAgent):
                 f"agent-v3 setup failed: no writable root among {cands} (user={self._user}): {(r.stderr or '')[-400:]}"
             )
         self.root = picked
+
+    def _resolve_turn_timeout_s(self, environment: BaseEnvironment) -> int:
+        """Use explicit override or read the task's real `[agent].timeout_sec` from `task.toml`."""
+        if self.turn_timeout_s is not None:
+            return self.turn_timeout_s
+        env_dir = getattr(environment, "environment_dir", None)
+        if env_dir is not None:
+            task_toml = Path(env_dir).parent / "task.toml"
+            if task_toml.is_file():
+                try:
+                    data = tomllib.loads(task_toml.read_text(encoding="utf-8"))
+                    t = (data.get("agent") or {}).get("timeout_sec")
+                    if t is not None and float(t) > 0:
+                        return max(60, int(float(t)) - 30)
+                except Exception:
+                    log.warning("agent-v3: failed reading timeout_sec from %s", task_toml, exc_info=True)
+        return 870
 
     async def setup(self, environment: BaseEnvironment) -> None:
         if not self.agent_bin.is_file():
@@ -172,23 +200,32 @@ class AgentV3HarborAgent(BaseAgent):
 
         sys_prompt = CONTAINER_SYSTEM_PROMPT.format(workdir=self._workdir, user=self._user)
         api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("FIREWORKS_API_KEY") or ""
+        turn_timeout_s = self._resolve_turn_timeout_s(environment)
         run_env = {
             "AGENT_ROOT": self.root,
             "AGENT_WORKDIR": self._workdir,
             "AGENT_ENGINE": self.protocol,
             "AGENT_API_URL": self.api_base,
             "AGENT_MODEL": model,
-            "AGENT_MAX_TOKENS": str(self.max_output_tokens),
             "AGENT_MAX_TOOL_STEPS": str(self.max_turns),
-            "AGENT_TURN_TIMEOUT_SECS": str(self.turn_timeout_s),
+            "AGENT_TURN_TIMEOUT_SECS": str(turn_timeout_s),
             "AGENT_HTTP_TIMEOUT_MS": str(self.http_timeout_ms),
             "AGENT_MAX_HISTORY_CHARS": str(self.max_history_chars),
             "AGENT_SYSTEM_PROMPT": sys_prompt,
         }
+        if self.max_output_tokens is not None:
+            run_env["AGENT_MAX_TOKENS"] = str(self.max_output_tokens)
         if api_key:
             run_env["OPENAI_API_KEY"] = api_key
         cmd = f"{q_root}/agent turn {shlex.quote(self.protocol)} < {q_root}/task.md > {q_root}/result.json 2> {q_root}/stderr.log"
-        log.info("agent-v3 run: model=%s api=%s max_steps=%s", model, self.api_base, self.max_turns)
+        log.info(
+            "agent-v3 run: model=%s api=%s max_steps=%s max_tok=%s timeout=%ss",
+            model,
+            self.api_base,
+            self.max_turns,
+            self.max_output_tokens or "auto",
+            turn_timeout_s,
+        )
         try:
             r = await environment.exec(f"sh -c {shlex.quote(cmd)}", cwd=self._workdir, env=run_env)
             log.info("agent-v3 exited rc=%s elapsed=%.1fs", r.return_code, time.time() - self._t0)

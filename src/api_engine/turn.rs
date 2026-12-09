@@ -508,15 +508,18 @@ pub(super) fn run_unified_turn(
                         .and_then(Value::as_str)
                         .map(|rc| tail_chars(rc.trim(), 800))
                         .unwrap_or("");
+                    let limit_label = rt
+                        .cfg
+                        .max_tokens
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
                     let note = if tail.is_empty() {
                         format!(
-                            "[harness] previous step hit max_tokens ({}) while thinking before emitting a tool call or reply; stop planning everything at once and emit a small, concrete bash tool call or concise answer now.",
-                            rt.cfg.max_tokens
+                            "[harness] previous step hit max_tokens{limit_label} while thinking before emitting a tool call or reply; stop planning everything at once and emit a small, concrete bash tool call or concise answer now."
                         )
                     } else {
                         format!(
-                            "[harness] previous step hit max_tokens ({}) while thinking before emitting a tool call (thought ended with: \"...{tail}\"). Do NOT re-derive from scratch — immediately emit a small, concrete bash tool call to write/test the next piece and iterate incrementally.",
-                            rt.cfg.max_tokens
+                            "[harness] previous step hit max_tokens{limit_label} while thinking before emitting a tool call (thought ended with: \"...{tail}\"). Do NOT re-derive from scratch — immediately emit a small, concrete bash tool call to write/test the next piece and iterate incrementally."
                         )
                     };
                     append_steer_message(rt.cfg.protocol, &mut state.session.messages, &note);

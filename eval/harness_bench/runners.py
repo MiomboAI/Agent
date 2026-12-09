@@ -1,4 +1,4 @@
-"""Symmetric isolated runners for Agent v3 and Microsoft Freehand."""
+"""Symmetric isolated runners for Agent v3, Microsoft Freehand, and OpenClaw."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -401,3 +402,192 @@ print(json.dumps({"replies": replies, "timings": timings, "cancel_meta": cancel_
     finally:
         shutil.rmtree(sess, ignore_errors=True)
         shutil.rmtree(fh_home, ignore_errors=True)
+
+
+def _extract_openclaw_reply(stdout: str) -> str:
+    """Parse OpenClaw `--local --json` stdout envelope into assistant reply text."""
+    text = stdout.strip()
+    if not text:
+        return ""
+    data: dict[str, object] | None = None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            data = parsed
+    except json.JSONDecodeError:
+        idx = text.rfind("\n{")
+        if idx != -1:
+            try:
+                parsed = json.loads(text[idx + 1 :])
+                if isinstance(parsed, dict):
+                    data = parsed
+            except json.JSONDecodeError:
+                pass
+    if not data:
+        return text
+    payloads = data.get("payloads")
+    if isinstance(payloads, list):
+        parts = [
+            str(p.get("text"))
+            for p in payloads
+            if isinstance(p, dict) and p.get("text") and not p.get("isReasoning")
+        ]
+        if parts:
+            return "\n".join(parts)
+    if isinstance(data.get("final"), str):
+        return str(data["final"])
+    return text
+
+
+def run_openclaw(
+    proxy_url: str,
+    model: str,
+    ws: Path,
+    prompts: list[str],
+    *,
+    openclaw_bin: str = "openclaw",
+    timeout_s: float = 120.0,
+    harness_cfg: dict[str, object] | None = None,
+    interrupt_spec: dict[str, object] | None = None,
+) -> tuple[list[str], float, str | None]:
+    """Run a multi-turn task against OpenClaw (`openclaw agent --local --json`) in workspace `ws`."""
+    state_dir = Path(tempfile.mkdtemp(prefix="hb_oc_"))
+    cfg_path = state_dir / "openclaw.json"
+    try:
+        cfg: dict[str, object] = {
+            "agents": {
+                "defaults": {
+                    "workspace": str(ws),
+                    "skipBootstrap": True,
+                    "model": {"primary": f"openai/{model}"},
+                }
+            },
+            "gateway": {"mode": "local"},
+            "models": {
+                "providers": {
+                    "openai": {
+                        "baseUrl": proxy_url,
+                        "apiKey": "proxy-key",
+                        "api": "openai-completions",
+                        "models": [
+                            {
+                                "id": model,
+                                "name": model,
+                                "reasoning": True,
+                                "contextWindow": 131072,
+                                "maxTokens": 16384,
+                            }
+                        ],
+                    }
+                }
+            },
+            "tools": {"deny": ["message"]},
+        }
+        if harness_cfg:
+            skills = harness_cfg.get("skills")
+            if isinstance(skills, dict) and skills:
+                for sname, body in skills.items():
+                    sdir = state_dir / "skills" / str(sname)
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    (sdir / "SKILL.md").write_text(str(body), encoding="utf-8")
+            mcp_servers = harness_cfg.get("mcp_servers")
+            if isinstance(mcp_servers, dict) and mcp_servers:
+                cfg["mcp"] = {"servers": mcp_servers}
+
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        env = {
+            **os.environ,
+            "OPENAI_API_KEY": "proxy-key",
+            "OPENAI_BASE_URL": proxy_url,
+            "OPENCLAW_STATE_DIR": str(state_dir),
+            "OPENCLAW_CONFIG_PATH": str(cfg_path),
+        }
+
+        replies: list[str] = []
+        timings: list[dict[str, float]] = []
+        cancel_meta: dict[str, object] = {"triggered": False, "cancel_latency_ms": None}
+        t0 = time.perf_counter()
+        err: str | None = None
+
+        for idx, p in enumerate(prompts):
+            ts = time.time()
+            tp = time.perf_counter()
+            proc = subprocess.Popen(
+                [
+                    openclaw_bin,
+                    "agent",
+                    "--local",
+                    "--json",
+                    "--session-id",
+                    "bench-session",
+                    "--timeout",
+                    str(max(10, int(timeout_s))),
+                    "-m",
+                    p,
+                ],
+                cwd=str(ws),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            stop_watch = threading.Event()
+            cancel_sent: list[float | None] = [None]
+            watcher: threading.Thread | None = None
+            if isinstance(interrupt_spec, dict) and int(interrupt_spec.get("turn", -1)) == (idx + 1):
+                wf = ws / str(interrupt_spec.get("wait_file", ".started"))
+                delay_s = float(interrupt_spec.get("delay_s", 1.0))
+
+                def _watch(p_ref: subprocess.Popen[str] = proc, wf_ref: Path = wf, d_ref: float = delay_s) -> None:
+                    while not stop_watch.is_set() and p_ref.poll() is None:
+                        if wf_ref.exists():
+                            if stop_watch.wait(d_ref):
+                                return
+                            cancel_sent[0] = time.perf_counter()
+                            cancel_meta["triggered"] = True
+                            try:
+                                os.killpg(os.getpgid(p_ref.pid), signal.SIGTERM)
+                            except Exception:
+                                p_ref.terminate()
+                            return
+                        stop_watch.wait(0.02)
+
+                watcher = threading.Thread(target=_watch, daemon=True)
+                watcher.start()
+
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_s + 15.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+                proc.communicate()
+                err = "timeout"
+                break
+            finally:
+                stop_watch.set()
+                if watcher is not None:
+                    watcher.join(timeout=1.0)
+
+            dt_turn_ms = round((time.perf_counter() - tp) * 1000.0, 1)
+            timings.append({"turn": float(idx + 1), "start": ts, "end": time.time(), "ms": dt_turn_ms})
+            if cancel_sent[0] is not None:
+                cancel_meta["cancel_latency_ms"] = round((time.perf_counter() - cancel_sent[0]) * 1000.0, 1)
+                replies.append("(turn cancelled)")
+                continue
+            if proc.returncode != 0:
+                err = f"rc={proc.returncode}: {(stderr or stdout)[-300:]}"
+                break
+            replies.append(_extract_openclaw_reply(stdout))
+
+        dt_ms = (time.perf_counter() - t0) * 1000
+        timings_path = ws.parent / f".turn_timings_{ws.name}.json"
+        timings_path.write_text(json.dumps(timings), encoding="utf-8")
+        if interrupt_spec is not None:
+            cancel_meta_path = ws.parent / f".cancel_meta_{ws.name}.json"
+            cancel_meta_path.write_text(json.dumps(cancel_meta), encoding="utf-8")
+        return replies, dt_ms, err
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)

@@ -234,7 +234,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
         layout,
     );
     cfg.effort = Some("low".into());
-    cfg.max_tokens = 1024;
+    cfg.max_tokens = Some(1024);
     cfg.max_tool_steps = 10;
     cfg.http_timeout = Duration::from_secs(10);
 
@@ -387,7 +387,7 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
         layout,
     );
     cfg.effort = Some("high".into());
-    cfg.max_tokens = 1024;
+    cfg.max_tokens = Some(1024);
     cfg.max_tool_steps = 10;
     cfg.http_timeout = Duration::from_secs(10);
     let engine = ApiEngine::new(cfg);
@@ -518,7 +518,7 @@ fn sse_tools_malformed_json_retry_and_stream_error_handling() {
         "claude-pipe",
         layout,
     );
-    cfg.max_tokens = 1024;
+    cfg.max_tokens = Some(1024);
     cfg.max_tool_steps = 10;
     cfg.http_timeout = Duration::from_secs(10);
     let engine = ApiEngine::new(cfg);
@@ -647,7 +647,7 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
         "claude-sonnet-5-5",
         layout.clone(),
     );
-    cfg.max_tokens = 512;
+    cfg.max_tokens = Some(512);
     cfg.max_tool_steps = 5;
     cfg.http_timeout = Duration::from_secs(10);
     let engine = ApiEngine::new(cfg);
@@ -1524,7 +1524,10 @@ fn resource_budget_clock_appended_only_on_longer_turns() {
             let n = step_bg.fetch_add(1, Ordering::SeqCst);
             let msgs = body["messages"].as_array().expect("messages");
             if n == 0 {
-                assert_eq!(body["max_tokens"], 16_384);
+                assert!(
+                    body.get("max_tokens").is_none(),
+                    "OpenAI default should omit max_tokens so provider uses native limit: {body}"
+                );
             } else if n < 4 {
                 // Steps 1-3: quick turns stay zero-overhead (no [budget: ...] suffix).
                 let last_tool = msgs.last().expect("last msg");
@@ -1576,7 +1579,7 @@ fn resource_budget_clock_appended_only_on_longer_turns() {
         "ds-test",
         layout.clone(),
     );
-    assert_eq!(cfg.max_tokens, 16_384);
+    assert_eq!(cfg.max_tokens, None);
     cfg.max_tool_steps = 10;
     let engine = ApiEngine::new(cfg);
 
