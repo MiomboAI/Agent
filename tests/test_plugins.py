@@ -1820,7 +1820,7 @@ class TestBoardCommsPlugin(unittest.TestCase):
                 self.assertEqual(ui_resp.status, 200)
                 self.assertIn("text/html", ui_resp.headers.get("Content-Type", ""))
                 html = ui_resp.read().decode("utf-8")
-                self.assertIn("Agent Board", html)
+                self.assertIn("Krill Board", html)
                 self.assertIn("threadFeed", html)
 
             # 1) Wrong Bearer token rejected (401)!
@@ -3161,6 +3161,372 @@ class TestSubagentDefaultsAndCliUsage(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TestWave3Hardening(unittest.TestCase):
+    """Targeted regression tests for Wave 3 protocol, security, concurrency & watcher fixes."""
+
+    def test_websocket_fragmented_frames_and_interleaved_control_ping(self) -> None:
+        import base64
+        import hashlib
+        import socket
+        import struct
+
+        sys.path.insert(0, str(REPO / "plugins" / "lib"))
+        from krill_plugin import WebSocketClient
+
+        GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        def make_server_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
+            b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+            n = len(payload)
+            if n < 126:
+                hdr = bytes([b0, n])
+            elif n < 65536:
+                hdr = bytes([b0, 126]) + struct.pack("!H", n)
+            else:
+                hdr = bytes([b0, 127]) + struct.pack("!Q", n)
+            return hdr + payload
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        got_pong = threading.Event()
+        client_done = threading.Event()
+        err_holder: list[BaseException] = []
+
+        def server_fn() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(5.0)
+                    req = b""
+                    while b"\r\n\r\n" not in req:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        req += chunk
+                    key = ""
+                    for line in req.decode("latin1").split("\r\n"):
+                        if line.lower().startswith("sec-websocket-key:"):
+                            key = line.split(":", 1)[1].strip()
+                    accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+                    conn.sendall(
+                        f"HTTP/1.1 101 Switching Protocols\r\n"
+                        f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode("latin1")
+                    )
+                    # Send fragmented text frame with an interleaved Ping control frame (RFC 6455 §5.4)!
+                    conn.sendall(make_server_frame(0x1, b"{\"part\":", fin=False))
+                    conn.sendall(make_server_frame(0x9, b"hb", fin=True))
+                    conn.sendall(make_server_frame(0x0, b"\"reassembled\"", fin=False))
+                    conn.sendall(make_server_frame(0x0, b"}", fin=True))
+                    # Read full client masked Pong (2 hdr + 4 mask + 2 payload = 8 bytes) before closing
+                    pong_buf = b""
+                    while len(pong_buf) < 8:
+                        chunk = conn.recv(8 - len(pong_buf))
+                        if not chunk:
+                            break
+                        pong_buf += chunk
+                    if len(pong_buf) == 8 and (pong_buf[0] & 0x0F) == 0xA:
+                        got_pong.set()
+                    client_done.wait(timeout=3.0)
+            except BaseException as exc:
+                err_holder.append(exc)
+
+        t = threading.Thread(target=server_fn, daemon=True)
+        t.start()
+        try:
+            ws = WebSocketClient.connect(f"ws://127.0.0.1:{port}/socket", timeout=5.0)
+            ws.settimeout(5.0)
+            try:
+                got = ws.recv()
+                self.assertEqual(got, ("text", '{"part":"reassembled"}'))
+                self.assertTrue(got_pong.wait(timeout=3.0), "client did not reply Pong to interleaved Ping")
+            finally:
+                client_done.set()
+                ws.close()
+        finally:
+            t.join(timeout=3.0)
+            srv.close()
+        self.assertEqual(err_holder, [])
+
+    def test_dir_watcher_reattaches_after_directory_recreation(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "lib"))
+        from krill_plugin import DirWatcher
+
+        base = Path(tempfile.mkdtemp(prefix="krill-dirwatch-"))
+        try:
+            target = base / "watched"
+            target.mkdir()
+            with DirWatcher([target]) as dw:
+                # Recreate the directory at the same path (new inode!)
+                shutil.rmtree(target)
+                target.mkdir()
+                # Trigger inode re-attachment on next wait cycle
+                dw.wait(0.05)
+
+                def writer() -> None:
+                    time.sleep(0.06)
+                    (target / "hello.json").write_text("{}", encoding="utf-8")
+
+                tw = threading.Thread(target=writer, daemon=True)
+                tw.start()
+                t0 = time.monotonic()
+                woke = dw.wait(2.0)
+                elapsed = time.monotonic() - t0
+                tw.join(timeout=2.0)
+                self.assertTrue(woke, "DirWatcher did not wake on recreated directory")
+                self.assertLess(elapsed, 1.5)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_slack_502_html_is_transient_lease_scopes_prefix_and_file_url_trusted(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
+        import inbound
+        import slack_lib
+
+        class Mock502Handler(http.server.BaseHTTPRequestHandler):
+            calls = 0
+
+            def do_POST(self) -> None:
+                Mock502Handler.calls += 1
+                self.send_response(502)
+                self.send_header("Content-Type", "text/html")
+                body = b"<html>502 Bad Gateway</html>"
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock502Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            api = slack_lib.SlackApi(
+                "xoxb-test",
+                base_url=f"http://127.0.0.1:{port}",
+            )
+            # Speed up retry sleep for unit test
+            old_sleep = slack_lib.time.sleep
+            slack_lib.time.sleep = lambda _s: None  # type: ignore[assignment]
+            try:
+                with self.assertRaises(slack_lib.SlackApiError) as ctx:
+                    api.post("chat.postMessage", {"channel": "C1", "text": "hi"})
+                self.assertFalse(ctx.exception.permanent, "HTTP 502 HTML must be transient, not permanent!")
+                self.assertNotIsInstance(ctx.exception, ValueError)
+                self.assertGreaterEqual(Mock502Handler.calls, 2)
+            finally:
+                slack_lib.time.sleep = old_sleep
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Lease.renew must ONLY delete scheduled messages matching its own alarm prefix
+        deleted_ids: list[str] = []
+
+        class FakeLeaseApi:
+            def scheduled_messages(self, _channel: str) -> list[dict[str, Any]]:
+                return [
+                    {"id": "Q_MINE", "text": "⚠ mybot has been silent since 2026-01-01T00:00:00.000Z"},
+                    {"id": "Q_OTHER_BOT", "text": "⚠ otherbot has been silent since 2026-01-01T00:00:00.000Z"},
+                    {"id": "Q_USER", "text": "Reminder: team standup at 10am"},
+                ]
+
+            def post(self, method: str, body: dict[str, Any]) -> dict[str, Any]:
+                if method == "chat.deleteScheduledMessage":
+                    deleted_ids.append(str(body.get("scheduled_message_id")))
+                    return {"ok": True}
+                if method == "chat.scheduleMessage":
+                    return {"ok": True, "scheduled_message_id": "Q_NEW"}
+                return {"ok": True}
+
+        lease = slack_lib.Lease(FakeLeaseApi(), "C_BRIDGE", 10, "mybot")  # type: ignore[arg-type]
+        lease.renew(int(time.time()))
+        self.assertEqual(deleted_ids, ["Q_MINE"])
+
+        # Untrusted external URL must be rejected before sending SLACK_BOT_TOKEN
+        self.assertFalse(inbound._is_trusted_slack_file_url("https://evil.example.com/steal-token"))
+        self.assertFalse(inbound._is_trusted_slack_file_url("http://files.slack.com/insecure"))
+        self.assertTrue(inbound._is_trusted_slack_file_url("https://files.slack.com/files-pri/T1-F1/a.png"))
+        self.assertTrue(inbound._is_trusted_slack_file_url("https://files.slack-edge.com/a.png"))
+
+    def test_workers_kill_grandchild_pgid_exact_notify_match_and_wait_timeout(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-wrk-hard-"))
+        try:
+            (root / "state" / "inbox").mkdir(parents=True)
+            ctl = str(REPO / "plugins" / "workers" / "ctl")
+            env = {**os.environ, "KRILL_ROOT": str(root), "KRILL_ADDR": "cli:test"}
+
+            # 1. Exact regex in _consume_worker_notify: consuming `foo` must NOT touch `foo-2`!
+            foo_notify = root / "state" / "inbox" / "100-worker-foo.json"
+            foo2_notify = root / "state" / "inbox" / "101-worker-foo-2.json"
+            foo_notify.write_text(json.dumps({"text": "done foo"}), encoding="utf-8")
+            foo2_notify.write_text(json.dumps({"text": "done foo-2"}), encoding="utf-8")
+            # Spawn a quick worker named `foo` and wait for it; `foo-2` inbox file must survive!
+            subprocess.check_call(
+                [ctl, "spawn", "shell", "echo ok", "--name", "foo"],
+                env=env, stdout=subprocess.DEVNULL,
+            )
+            w = json.loads(subprocess.check_output([ctl, "wait", "foo", "--timeout", "10"], env=env, text=True))
+            self.assertTrue(w["all_done"])
+            self.assertTrue(foo2_notify.exists(), "sibling worker notify foo-2 was erroneously deleted!")
+
+            # 2. Spawning a long shell command and killing it kills the grandchild process group
+            #    AND writes a durable `killed` sentinel that runner cannot overwrite.
+            marker = root / "child.pid"
+            subprocess.check_call(
+                [ctl, "spawn", "shell", f"echo $$ > {marker}; exec sleep 60", "--name", "sleeper"],
+                env=env, stdout=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 5.0
+            child_pid: int | None = None
+            while time.time() < deadline:
+                if marker.is_file() and marker.read_text(encoding="utf-8").strip().isdigit():
+                    child_pid = int(marker.read_text(encoding="utf-8").strip())
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(child_pid)
+
+            # `wait --timeout 1` times out WITHOUT leaving a stale notify consumed
+            w_to = json.loads(subprocess.check_output([ctl, "wait", "sleeper", "--timeout", "1"], env=env, text=True))
+            self.assertFalse(w_to["all_done"])
+
+            # Now kill sleeper -> grandchild sleep process must die, meta.json must stay `killed`!
+            kill_out = json.loads(subprocess.check_output([ctl, "kill", "sleeper"], env=env, text=True))
+            self.assertTrue(kill_out["killed"])
+            deadline = time.time() + 3.0
+            alive = True
+            while time.time() < deadline:
+                try:
+                    os.kill(child_pid, 0)  # type: ignore[arg-type]
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            self.assertFalse(alive, f"grandchild pid {child_pid} survived workers kill!")
+            meta = json.loads((root / "state" / "workers" / "sleeper" / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "killed")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_heartbeat_readonly_status_fenced_code_skip_and_crashed_worker(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-hb-hard-"))
+        try:
+            (root / "state" / "inbox").mkdir(parents=True)
+            (root / "state" / "workers" / "dead-worker").mkdir(parents=True)
+            # Dead PID worker with status=running must trigger `worker_crashed` signal!
+            (root / "state" / "workers" / "dead-worker" / "meta.json").write_text(
+                json.dumps({"name": "dead-worker", "engine": "shell", "status": "running", "pid": 99999999}),
+                encoding="utf-8",
+            )
+            probe_ran = root / "probe_ran.txt"
+            (root / "HEARTBEAT.md").write_text(
+                "# Checklist\n"
+                "```markdown\n"
+                f"- [ ] Example inside fence `when: touch {probe_ran} && exit 0`\n"
+                "```\n"
+                f"- [ ] Live probe `when: touch {probe_ran} && exit 0`\n",
+                encoding="utf-8",
+            )
+            ctl = str(REPO / "plugins" / "heartbeat" / "ctl")
+            env = {**os.environ, "KRILL_ROOT": str(root), "KRILL_HEARTBEAT_ADDR": "cli:test"}
+
+            # `heartbeat status` MUST be read-only and NEVER execute live probes!
+            st = json.loads(subprocess.check_output([ctl, "status"], env=env, text=True))
+            self.assertTrue(st["read_only"])
+            self.assertEqual(len(st["configured_probes"]), 1, "fenced code block probe should be skipped!")
+            self.assertFalse(probe_ran.exists(), "heartbeat status must NOT execute live shell probes!")
+
+            # `heartbeat check` executes the 1 real probe AND emits `worker_crashed` for dead-worker!
+            tk = json.loads(subprocess.check_output([ctl, "check"], env=env, text=True))
+            self.assertTrue(probe_ran.exists())
+            reasons = {s.get("reason") for s in tk.get("emitted", [])}
+            self.assertIn("worker_crashed", reasons)
+            self.assertIn("heartbeat_probe", reasons)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_memory_per_addr_context_like_escaping_and_wal_rebuild(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-mem-hard-"))
+        try:
+            mem_dir = root / "state" / "memory"
+            mem_dir.mkdir(parents=True)
+            # Write two separate threads with interleaved timestamps + literal `%` / `_` tokens
+            events = [
+                {"seq": 1, "ts_ms": 1000, "iso_utc": "2026-12-10T00:00:01Z", "addr": "cli:a", "direction": "in", "kind": "message", "sender": "u", "text": "alpha setup"},
+                {"seq": 2, "ts_ms": 2000, "iso_utc": "2026-12-10T00:00:02Z", "addr": "cli:b", "direction": "in", "kind": "message", "sender": "u", "text": "beta unrelated noise"},
+                {"seq": 3, "ts_ms": 3000, "iso_utc": "2026-12-10T00:00:03Z", "addr": "cli:a", "direction": "out", "kind": "reply", "sender": "bot", "text": "exact %%% literal_token match"},
+                {"seq": 4, "ts_ms": 4000, "iso_utc": "2026-12-10T00:00:04Z", "addr": "cli:b", "direction": "out", "kind": "reply", "sender": "bot", "text": "beta other noise"},
+                {"seq": 5, "ts_ms": 5000, "iso_utc": "2026-12-10T00:00:05Z", "addr": "cli:a", "direction": "in", "kind": "message", "sender": "u", "text": "alpha wrapup"},
+            ]
+            (mem_dir / "events.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in events) + "\n",
+                encoding="utf-8",
+            )
+            ctl = str(REPO / "plugins" / "memory" / "ctl")
+            env = {**os.environ, "KRILL_ROOT": str(root)}
+
+            # Rebuild cleanly even with bogus stale -wal / -shm files present
+            (mem_dir / "index.sqlite-wal").write_bytes(b"corrupt-wal-junk")
+            (mem_dir / "index.sqlite-shm").write_bytes(b"corrupt-shm-junk")
+            reb = json.loads(subprocess.check_output([ctl, "rebuild"], env=env, text=True))
+            self.assertEqual(reb["total_events"], 5)
+
+            # `--context 1` must only pull neighbors from `cli:a`, NOT interleaved `cli:b`!
+            res = json.loads(subprocess.check_output(
+                [ctl, "search", "literal_token", "--context", "1"],
+                env=env, text=True,
+            ))
+            self.assertEqual(len(res["matches"]), 1)
+            ctx_texts = [c["text"] for c in res["matches"][0]["context"]]
+            self.assertIn("alpha setup", ctx_texts)
+            self.assertIn("alpha wrapup", ctx_texts)
+            self.assertFalse(any("beta" in t for t in ctx_texts), f"cross-addr bleed in context: {ctx_texts}")
+
+            # `%` in fallback LIKE must NOT match every row as a SQL wildcard!
+            res_pct = json.loads(subprocess.check_output(
+                [ctl, "search", "%%%"],
+                env=env, text=True,
+            ))
+            self.assertEqual(res_pct["match_mode"], "substring")
+            self.assertEqual(len(res_pct["matches"]), 1)
+            self.assertIn("%%%", res_pct["matches"][0]["snippet"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_capabilities_redacts_env_secrets_in_public_mcp_view(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-cap-hard-"))
+        try:
+            (root / ".env").write_text("TOP_SECRET_MCP_TOKEN=sk-super-secret-value-999\n", encoding="utf-8")
+            (root / "mcp.json").write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "demo": {
+                            "url": "https://mcp.example.com/sse?key=${TOP_SECRET_MCP_TOKEN}",
+                            "headers": {"Authorization": "Bearer ${TOP_SECRET_MCP_TOKEN}"},
+                        },
+                        "stdio_demo": {
+                            "command": "echo",
+                            "args": ["--token", "${TOP_SECRET_MCP_TOKEN}"],
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+            ctl = str(REPO / "plugins" / "capabilities" / "ctl")
+            env = {k: v for k, v in os.environ.items() if k != "TOP_SECRET_MCP_TOKEN"}
+            env["KRILL_ROOT"] = str(root)
+            out = subprocess.check_output([ctl, "mcps"], env=env, text=True)
+            self.assertNotIn("sk-super-secret-value-999", out, "secret expanded in public mcp list output!")
+            self.assertIn("${TOP_SECRET_MCP_TOKEN}", out)
+        finally:
             shutil.rmtree(root, ignore_errors=True)
 
 

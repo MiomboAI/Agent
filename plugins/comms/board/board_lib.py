@@ -188,7 +188,7 @@ def load_board_config(root: Path) -> dict[str, Any]:
         "max_hops": max_hops,
         "token": (os.environ.get("KRILL_BOARD_TOKEN") or "").strip() or None,
         "ssh_bin": (os.environ.get("KRILL_BOARD_SSH_BIN") or "ssh").strip(),
-        "remote_agent": (os.environ.get("KRILL_BOARD_REMOTE_AGENT") or "agent").strip(),
+        "remote_agent": (os.environ.get("KRILL_BOARD_REMOTE_AGENT") or "krill").strip(),
     }
 
 
@@ -422,7 +422,9 @@ class LocalBoardStore:
             if not text:
                 raise ValueError("edited text must not be empty")
             with closing(self._connect()) as conn:
-                with conn:
+                conn.isolation_level = None
+                conn.execute("BEGIN IMMEDIATE")
+                try:
                     row = conn.execute(
                         "SELECT id, channel, thread_id, sender, text, hop, ts_ms, updated_ms "
                         "FROM messages WHERE id = ?",
@@ -438,6 +440,10 @@ class LocalBoardStore:
                         "UPDATE messages SET text = ?, updated_ms = ? WHERE id = ?",
                         (text, upd, msg_id),
                     )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
             msg = {
                 "id": int(row["id"]),
                 "channel": str(row["channel"]),
@@ -655,7 +661,9 @@ class BoardClient:
     def _ssh_argv(self, mode: str) -> list[str]:
         argv = [self.cfg["ssh_bin"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
         if not self.persistent:
-            argv += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=/tmp/agb-ssh-%C"]
+            ctrl_dir = Path.home() / ".cache" / "krill-ssh"
+            ensure_private_dir(ctrl_dir)
+            argv += ["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", f"ControlPath={ctrl_dir}/agb-%C"]
         if self.spec.get("port"):
             argv += ["-p", str(self.spec["port"])]
         remote = (
@@ -674,7 +682,7 @@ class BoardClient:
                         self._ssh_argv("_rpc-loop"),
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
                         text=True,
                         bufsize=1,
                     )
@@ -751,12 +759,14 @@ class BoardClient:
                 headers["Authorization"] = f"Bearer {self.cfg['token']}"
             req = urllib.request.Request(url, headers=headers, method="GET")
             resp: Any = None
+            hook: Callable[[], None] | None = None
+            got_event = False
             try:
                 resp = urllib.request.urlopen(req, timeout=35)
-                backoff = 0.25
                 if abort_hooks is not None:
                     r_ref = resp
-                    abort_hooks.append(lambda: r_ref.close())
+                    hook = lambda: r_ref.close()
+                    abort_hooks.append(hook)
                 evt_name = "message"
                 data_lines: list[str] = []
                 while not stop_event.is_set():
@@ -773,6 +783,8 @@ class BoardClient:
                             except json.JSONDecodeError:
                                 evt_name = "message"
                                 continue
+                            got_event = True
+                            backoff = 0.25
                             if evt_name == "message":
                                 mid = int(payload.get("id") or 0)
                                 if mid > cur_id:
@@ -790,12 +802,21 @@ class BoardClient:
                         evt_name = line[6:].strip()
                     elif line.startswith("data:"):
                         data_lines.append(line[5:].lstrip())
+                if not stop_event.is_set():
+                    stop_event.wait(0.25 if got_event else backoff)
+                    if not got_event:
+                        backoff = min(3.0, backoff * 2.0)
             except Exception as exc:
                 if not stop_event.is_set():
                     print(f"board: SSE reconnect ({exc})", file=sys.stderr, flush=True)
                     stop_event.wait(backoff)
                     backoff = min(3.0, backoff * 2.0)
             finally:
+                if hook is not None and abort_hooks is not None:
+                    try:
+                        abort_hooks.remove(hook)
+                    except ValueError:
+                        pass
                 if resp is not None:
                     try:
                         resp.close()
@@ -830,19 +851,21 @@ class BoardClient:
             )
             argv += [str(self.spec["target"]), remote]
             proc: subprocess.Popen[str] | None = None
+            hook: Callable[[], None] | None = None
+            got_event = False
             try:
                 proc = subprocess.Popen(
                     argv,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                     text=True,
                     bufsize=1,
                 )
-                backoff = 0.25
                 if abort_hooks is not None:
                     p_ref = proc
-                    abort_hooks.append(lambda: p_ref.terminate())
+                    hook = lambda: p_ref.terminate()
+                    abort_hooks.append(hook)
                 assert proc.stdout is not None
                 for line in proc.stdout:
                     if stop_event.is_set():
@@ -858,6 +881,8 @@ class BoardClient:
                     payload = ev.get("data")
                     if not isinstance(payload, dict):
                         continue
+                    got_event = True
+                    backoff = 0.25
                     if et == "message":
                         mid = int(payload.get("id") or 0)
                         if mid > cur_id:
@@ -865,12 +890,21 @@ class BoardClient:
                         yield "message", payload
                     elif et == "edit" and include_edits:
                         yield "edit", payload
+                if not stop_event.is_set():
+                    stop_event.wait(0.25 if got_event else backoff)
+                    if not got_event:
+                        backoff = min(3.0, backoff * 2.0)
             except Exception as exc:
                 if not stop_event.is_set():
                     print(f"board: SSH stream reconnect ({exc})", file=sys.stderr, flush=True)
                     stop_event.wait(backoff)
                     backoff = min(3.0, backoff * 2.0)
             finally:
+                if hook is not None and abort_hooks is not None:
+                    try:
+                        abort_hooks.remove(hook)
+                    except ValueError:
+                        pass
                 if proc is not None:
                     try:
                         proc.terminate()
@@ -879,6 +913,11 @@ class BoardClient:
                         try:
                             proc.kill()
                             proc.wait(timeout=1)
+                        except Exception:
+                            pass
+                    if proc.stdout:
+                        try:
+                            proc.stdout.close()
                         except Exception:
                             pass
 
@@ -1078,15 +1117,21 @@ def serve_http(
 
                 sent_max_id = after_id
                 if after_id > 0:
-                    res = store.dispatch(
-                        "read",
-                        {"channel": filt_chan, "thread_id": filt_tid, "after_id": after_id, "limit": 200},
-                    )
-                    for m in res.get("messages") or []:
-                        sent_max_id = max(sent_max_id, int(m["id"]))
-                        frame = f"event: message\ndata: {json.dumps(m, ensure_ascii=False)}\n\n"
-                        self.wfile.write(frame.encode("utf-8"))
-                    self.wfile.flush()
+                    while not stop_watcher.is_set():
+                        res = store.dispatch(
+                            "read",
+                            {"channel": filt_chan, "thread_id": filt_tid, "after_id": sent_max_id, "limit": 200},
+                        )
+                        batch = res.get("messages") or []
+                        if not batch:
+                            break
+                        for m in batch:
+                            sent_max_id = max(sent_max_id, int(m["id"]))
+                            frame = f"event: message\ndata: {json.dumps(m, ensure_ascii=False)}\n\n"
+                            self.wfile.write(frame.encode("utf-8"))
+                        self.wfile.flush()
+                        if len(batch) < 200:
+                            break
 
                 while not stop_watcher.is_set():
                     try:

@@ -1,8 +1,8 @@
 //! Layer 0 immutable watchdog, daemon supervisor, and atomic release promotion with auto-rollback.
 //!
 //! `krill boot` supervises BOTH `bin/current kernel` (with automatic rollback to `bin/previous`
-//! if a promoted binary crashes or hangs before `run/ready`) AND any configured plugin daemons
-//! (`daemons.json` / `KRILL_DAEMONS`, hot-restartable via `krill ctl restart <name|all>`).
+//! if a promoted binary crashes or hangs before `run/ready` or `min_uptime`) AND any configured
+//! plugin daemons (`daemons.json` / `KRILL_DAEMONS`, hot-restartable via `krill ctl restart <name|all>`).
 
 mod daemons;
 
@@ -10,27 +10,29 @@ use self::daemons::DaemonSupervisor;
 use crate::error::{Error, Result};
 use crate::kernel::EXIT_RELOAD;
 use crate::store::{
-    create_private_dirs, next_id, now_ms, replace_symlink_atomic, write_json_atomic, Address,
-    Event, EventKind, InboxSpool, Layout, PromoteMeta,
+    create_private_dirs, next_id, next_seq, now_ms, replace_symlink_atomic, signal_pid,
+    write_json_atomic, Address, Event, InboxSpool, Layout, PromoteMeta,
 };
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DEFAULT_READY_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_MIN_UPTIME_SECS: u64 = 3;
+const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 65;
 const MAX_BACKOFF_SECS: u64 = 30;
 const STDERR_RING_CAP: usize = 8_192;
+const STDERR_JOIN_GRACE: Duration = Duration::from_millis(300);
 
 /// Configuration for [`run_bootloader`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootConfig {
     /// Instance layout.
     pub layout: Layout,
@@ -65,7 +67,7 @@ impl BootConfig {
 }
 
 /// Outcome of staging and activating a new binary via [`promote_binary`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromoteOutcome {
     /// Immutable path inside `bin/releases/`.
     pub release_path: PathBuf,
@@ -89,27 +91,39 @@ pub fn promote_binary(
     let meta = fs::metadata(source_binary)
         .map_err(|err| Error::io(format!("inspecting {}", source_binary.display()), err))?;
     if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
-        return Err(Error::msg(format!(
+        return Err(Error::invalid_input(format!(
             "candidate binary must be an executable regular file: {}",
             source_binary.display()
         )));
     }
 
     let ts = now_ms();
-    let release_name = format!("krill-{ts}-{}", std::process::id());
+    let release_name = format!("krill-{ts}-{}-{}", std::process::id(), next_seq());
     let release_path = layout.releases_dir().join(&release_name);
     let tmp_path = layout.releases_dir().join(format!(".{release_name}.tmp"));
 
     create_private_dirs(&layout.releases_dir())?;
-    fs::copy(source_binary, &tmp_path)
-        .map_err(|err| Error::io(format!("copying candidate to {}", tmp_path.display()), err))?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o700))
-        .map_err(|err| Error::io("chmod release binary", err))?;
-    if let Ok(file) = fs::File::open(&tmp_path) {
-        let _ = file.sync_all();
+    let copy_res = (|| -> io::Result<()> {
+        let mut src = fs::File::open(source_binary)?;
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp_path)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.set_permissions(fs::Permissions::from_mode(0o700))?;
+        dst.sync_all()?;
+        drop(dst);
+        fs::rename(&tmp_path, &release_path)?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::io(
+            format!("staging release binary {}", release_path.display()),
+            err,
+        ));
     }
-    fs::rename(&tmp_path, &release_path)
-        .map_err(|err| Error::io("installing release binary", err))?;
 
     let previous_target = resolve_link_or_file(&layout.current_bin());
     if let Some(ref prev) = previous_target {
@@ -123,25 +137,21 @@ pub fn promote_binary(
             notify_addr: notify_addr.clone(),
             release_path: release_path.display().to_string(),
             promoted_ms: ts,
+            pending_verify: true,
         },
     )?;
 
     if let Some(note) = continuation_note.map(str::trim).filter(|n| !n.is_empty()) {
-        InboxSpool::new(layout.inbox_dir()).push(&Event {
-            id: next_id("promote"),
-            addr: notify_addr,
-            kind: EventKind::Signal,
-            sender: "promote".into(),
-            trust: None,
-            text: format!(
+        InboxSpool::new(layout.inbox_dir()).push(&Event::signal(
+            next_id("promote"),
+            notify_addr,
+            "promote",
+            format!(
                 "Post-reload continuation (release {}):\n{note}",
                 release_path.display()
             ),
-            ts_ms: now_ms(),
-            from_bot: false,
-            ambient: false,
-            addressed_to_other: false,
-        })?;
+            now_ms(),
+        ))?;
     }
 
     Ok(PromoteOutcome {
@@ -165,17 +175,34 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
         replace_symlink_atomic(&config.layout.current_bin(), &exe)?;
     }
 
-    // Supervise declared plugin daemons across kernel reloads and shut them down cleanly on Drop.
-    let _daemons = DaemonSupervisor::spawn(config.layout.clone(), Arc::clone(&stop));
+    // Daemons run on a dedicated stop flag and remain alive while the kernel drains on shutdown,
+    // shutting down cleanly only after the kernel loop exits and `daemons` is dropped.
+    let daemons = DaemonSupervisor::spawn(config.layout.clone());
+    let shutdown_grace = std::env::var("KRILL_BOOT_SHUTDOWN_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS));
 
     let mut backoff_secs: u64 = 1;
     while !stop.load(Ordering::Relaxed) {
-        let active_bin = resolve_link_or_file(&config.layout.current_bin())
-            .ok_or_else(|| Error::msg("bin/current is missing"))?;
+        let Some(active_bin) = resolve_link_or_file(&config.layout.current_bin()) else {
+            if attempt_rollback(
+                &config.layout,
+                &config.layout.current_bin(),
+                "bin/current missing",
+                "",
+            ) {
+                backoff_secs = 1;
+                continue;
+            }
+            return Err(Error::msg("bin/current is missing"));
+        };
         let _ = fs::remove_file(config.layout.ready_path());
 
-        let (mut child, stderr_ring) = match spawn_kernel_child(&active_bin, &config) {
-            Ok(pair) => pair,
+        let spawned = match spawn_kernel_child(&active_bin, &config) {
+            Ok(s) => s,
             Err(err) => {
                 eprintln!("boot: spawn failed for {}: {err}", active_bin.display());
                 if attempt_rollback(&config.layout, &active_bin, &err.to_string(), "") {
@@ -187,6 +214,9 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
                 continue;
             }
         };
+        let mut child = spawned.child;
+        let stderr_ring = spawned.stderr_ring;
+        let stderr_handle = spawned.stderr_handle;
 
         let pid = child.id();
         match wait_for_ready(
@@ -197,11 +227,12 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
             &stop,
         ) {
             ReadyOutcome::Stopped => {
-                terminate_graceful(&mut child);
+                terminate_graceful(&mut child, shutdown_grace);
                 break;
             }
             ReadyOutcome::Failed(reason) => {
                 terminate_immediate(&mut child);
+                join_stderr_grace(stderr_handle, STDERR_JOIN_GRACE);
                 let stderr = snapshot_ring(&stderr_ring);
                 eprintln!("boot: {} failed startup ({reason})", active_bin.display());
                 if attempt_rollback(&config.layout, &active_bin, &reason, &stderr) {
@@ -213,8 +244,15 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
             }
             ReadyOutcome::Ready(ready_at) => {
                 backoff_secs = 1;
-                let Some(status) = wait_until_exit(&mut child, &stop) else {
-                    terminate_graceful(&mut child);
+                let Some(status) = wait_until_exit(
+                    &mut child,
+                    &stop,
+                    ready_at,
+                    config.min_uptime,
+                    &config.layout,
+                    &active_bin,
+                ) else {
+                    terminate_graceful(&mut child, shutdown_grace);
                     break;
                 };
                 if status.code() == Some(EXIT_RELOAD) {
@@ -223,6 +261,7 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
                 }
                 let uptime = ready_at.elapsed();
                 if !status.success() && uptime < config.min_uptime {
+                    join_stderr_grace(stderr_handle, STDERR_JOIN_GRACE);
                     let stderr = snapshot_ring(&stderr_ring);
                     let reason = format!(
                         "exited {status} {}ms after READY (< {}ms)",
@@ -241,6 +280,8 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
             }
         }
     }
+    // Kernel is now stopped and drained; stop supervised daemons cleanly.
+    drop(daemons);
     Ok(())
 }
 
@@ -250,18 +291,25 @@ enum ReadyOutcome {
     Stopped,
 }
 
-fn resolve_link_or_file(path: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_link_or_file(path: &Path) -> Option<PathBuf> {
     if let Ok(target) = fs::read_link(path) {
-        return Some(if target.is_absolute() {
+        let resolved = if target.is_absolute() {
             target
         } else {
             path.parent().unwrap_or_else(|| Path::new(".")).join(target)
-        });
+        };
+        return resolved.exists().then_some(resolved);
     }
     path.exists().then(|| path.to_path_buf())
 }
 
-fn spawn_kernel_child(bin: &Path, config: &BootConfig) -> Result<(Child, Arc<Mutex<Vec<u8>>>)> {
+struct SpawnedKernel {
+    child: Child,
+    stderr_ring: Arc<Mutex<Vec<u8>>>,
+    stderr_handle: Option<JoinHandle<()>>,
+}
+
+fn spawn_kernel_child(bin: &Path, config: &BootConfig) -> Result<SpawnedKernel> {
     let mut child = Command::new(bin)
         .arg("kernel")
         .args(&config.kernel_args)
@@ -272,7 +320,7 @@ fn spawn_kernel_child(bin: &Path, config: &BootConfig) -> Result<(Child, Arc<Mut
         .map_err(|err| Error::msg(format!("exec {}: {err}", bin.display())))?;
 
     let ring = Arc::new(Mutex::new(Vec::new()));
-    if let Some(mut stderr) = child.stderr.take() {
+    let handle = child.stderr.take().map(|mut stderr| {
         let ring = Arc::clone(&ring);
         thread::spawn(move || {
             let mut buf = [0u8; 4_096];
@@ -291,9 +339,26 @@ fn spawn_kernel_child(bin: &Path, config: &BootConfig) -> Result<(Child, Arc<Mut
                     }
                 }
             }
-        });
+        })
+    });
+    Ok(SpawnedKernel {
+        child,
+        stderr_ring: ring,
+        stderr_handle: handle,
+    })
+}
+
+fn join_stderr_grace(handle: Option<JoinHandle<()>>, grace: Duration) {
+    let Some(h) = handle else {
+        return;
+    };
+    let deadline = Instant::now() + grace;
+    while !h.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
     }
-    Ok((child, ring))
+    if h.is_finished() {
+        let _ = h.join();
+    }
 }
 
 fn wait_for_ready(
@@ -333,8 +398,34 @@ fn ready_matches_pid(ready_path: &Path, expected_pid: u32) -> bool {
         == Some(u64::from(expected_pid))
 }
 
-fn wait_until_exit(child: &mut Child, stop: &AtomicBool) -> Option<ExitStatus> {
+fn mark_promotion_verified(layout: &Layout, active_bin: &Path) {
+    let path = layout.promote_meta_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut meta) = serde_json::from_str::<PromoteMeta>(&raw) else {
+        return;
+    };
+    if meta.pending_verify && Path::new(&meta.release_path) == active_bin {
+        meta.pending_verify = false;
+        let _ = write_json_atomic(&path, &meta);
+    }
+}
+
+fn wait_until_exit(
+    child: &mut Child,
+    stop: &AtomicBool,
+    ready_at: Instant,
+    min_uptime: Duration,
+    layout: &Layout,
+    active_bin: &Path,
+) -> Option<ExitStatus> {
+    let mut verified = false;
     while !stop.load(Ordering::Relaxed) {
+        if !verified && ready_at.elapsed() >= min_uptime {
+            verified = true;
+            mark_promotion_verified(layout, active_bin);
+        }
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) => thread::sleep(Duration::from_millis(80)),
@@ -344,18 +435,12 @@ fn wait_until_exit(child: &mut Child, stop: &AtomicBool) -> Option<ExitStatus> {
     None
 }
 
-fn terminate_graceful(child: &mut Child) {
+fn terminate_graceful(child: &mut Child, grace: Duration) {
     if child.try_wait().ok().flatten().is_some() {
         return;
     }
-    let pid = child.id().to_string();
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let _ = signal_pid(child.id(), libc::SIGTERM);
+    let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if child.try_wait().ok().flatten().is_some() {
             return;
@@ -372,11 +457,26 @@ fn terminate_immediate(child: &mut Child) {
     }
 }
 
-fn snapshot_ring(ring: &Arc<Mutex<Vec<u8>>>) -> String {
+fn snapshot_ring(ring: &Mutex<Vec<u8>>) -> String {
     String::from_utf8_lossy(&ring.lock().expect("stderr ring lock poisoned")).into_owned()
 }
 
 fn attempt_rollback(layout: &Layout, failed_bin: &Path, reason: &str, stderr: &str) -> bool {
+    let promote_meta = fs::read_to_string(layout.promote_meta_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<PromoteMeta>(&s).ok());
+    // Never silently downgrade an already-verified release back to an obsolete `bin/previous`
+    // on a transient startup hiccup after routine reloads.
+    if let Some(ref meta) = promote_meta {
+        if Path::new(&meta.release_path) == failed_bin && !meta.pending_verify {
+            eprintln!(
+                "boot: {} already passed health gate; skipping rollback to obsolete previous",
+                failed_bin.display()
+            );
+            return false;
+        }
+    }
+
     let Some(prev) = resolve_link_or_file(&layout.previous_bin()) else {
         return false;
     };
@@ -387,9 +487,7 @@ fn attempt_rollback(layout: &Layout, failed_bin: &Path, reason: &str, stderr: &s
         eprintln!("boot: rollback swap failed: {err}");
         return false;
     }
-    let notify_addr = fs::read_to_string(layout.promote_meta_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<PromoteMeta>(&s).ok())
+    let notify_addr = promote_meta
         .map(|m| m.notify_addr)
         .unwrap_or_else(|| Address::system("boot"));
 
@@ -408,18 +506,13 @@ fn attempt_rollback(layout: &Layout, failed_bin: &Path, reason: &str, stderr: &s
         prev.display(),
         if tail.is_empty() { "(no stderr captured)" } else { &tail },
     );
-    if let Err(err) = InboxSpool::new(layout.inbox_dir()).push(&Event {
-        id: next_id("rollback"),
-        addr: notify_addr,
-        kind: EventKind::Signal,
-        sender: "boot".into(),
-        trust: None,
-        text: report,
-        ts_ms: now_ms(),
-        from_bot: false,
-        ambient: false,
-        addressed_to_other: false,
-    }) {
+    if let Err(err) = InboxSpool::new(layout.inbox_dir()).push(&Event::signal(
+        next_id("rollback"),
+        notify_addr,
+        "boot",
+        report,
+        now_ms(),
+    )) {
         eprintln!("boot: failed to spool rollback report: {err}");
     }
     eprintln!(

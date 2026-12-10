@@ -19,7 +19,7 @@ DEFAULT_KRILL_BIN = Path(
 DEFAULT_FREEHAND_SRC = Path(
     os.environ.get(
         "BENCH_FREEHAND_SRC",
-        "/root/.gemini/antigravity-cli/brain/15260865-92c4-4c61-b4c1-5cbd2edfbea9/scratch/freehand-src/src",
+        str(REPO_ROOT.parent / "freehand" / "src"),
     )
 )
 
@@ -60,7 +60,6 @@ def run_krill(
         f"KRILL_API_URL={proxy_url}",
         "KRILL_API_KEY=proxy-key",
         f"KRILL_MODEL={model}",
-        "KRILL_MAX_TOKENS=16384",
         f"KRILL_MAX_TOOL_STEPS={max_steps}",
         f"KRILL_TURN_TIMEOUT_SECS={int(timeout_s)}",
     ]
@@ -219,15 +218,19 @@ def run_krill(
         wroot = root / "state" / "workers"
         if wroot.is_dir():
             for entry in wroot.iterdir():
-                for fname in ("meta.json", "spawn.json"):
+                for fname in ("child.json", "meta.json", "spawn.json"):
                     mpath = entry / fname
                     if not mpath.is_file():
                         continue
                     try:
                         m = json.loads(mpath.read_text(encoding="utf-8"))
-                        pgid = m.get("pgid") or m.get("pid")
-                        if isinstance(pgid, int) and pgid > 1 and pgid != os.getpgrp():
-                            os.killpg(pgid, signal.SIGKILL)
+                        for key in ("child_pgid", "pgid", "pid"):
+                            pgid = m.get(key)
+                            if isinstance(pgid, int) and pgid > 1 and pgid != os.getpgrp():
+                                try:
+                                    os.killpg(pgid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
                     except Exception:
                         pass
         if proc.poll() is None:

@@ -3,7 +3,17 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from krill_plugin import StreamEmitter, emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
+from krill_plugin import (
+    StreamEmitter,
+    emit_progress,
+    emit_turn,
+    engine_config,
+    extract_error_message,
+    extract_usage,
+    merge_usage,
+    read_prompt,
+    run_cli_stream,
+)
 
 cfg = engine_config(__file__)
 prompt = read_prompt()
@@ -17,12 +27,13 @@ if effort:
 if session_id:
     argv.extend(["--session-id", session_id])
 argv.extend(cfg["extra_args"])
-argv.append(prompt)
+argv.extend(["--", prompt])
 
 sid = session_id
 served = None
 response = ""
 completed = False
+last_error = None
 usage_acc: dict = {}
 live = StreamEmitter()
 for ev in run_cli_stream(argv):
@@ -31,10 +42,16 @@ for ev in run_cli_stream(argv):
         sid = stream["id"]
     ptype = ev.get("payload_type")
     payload = ev.get("payload") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    err_msg = extract_error_message(ev)
+    if err_msg:
+        last_error = err_msg
     if ptype == "run.model.configured" and isinstance(payload.get("model_id"), str):
         served = payload["model_id"]
         emit_progress(f"muse model {served}")
     elif ptype == "tool.call.started" and payload.get("name"):
+        live.reset()
         emit_progress(f"tool: {payload['name']}")
     elif ptype == "run.output.delta":
         live.append(str(payload.get("text") or ""))
@@ -51,6 +68,9 @@ for ev in run_cli_stream(argv):
         merge_usage(usage_acc, extract_usage(payload["usage"]))
 
 if not completed or not response:
-    sys.stderr.write("no completed terminal text in muse output\n")
+    if last_error:
+        sys.stderr.write(f"muse error: {last_error[:400]}\n")
+    else:
+        sys.stderr.write("no completed terminal text in muse output\n")
     sys.exit(1)
 emit_turn(response=response, session_id=sid, served_model=served or model, usage=usage_acc or None)

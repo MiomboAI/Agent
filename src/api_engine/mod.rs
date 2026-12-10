@@ -25,7 +25,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 use turn::{run_unified_turn, TurnRuntime};
-use wire::encode_user_message;
+use wire::push_user_message;
 
 const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
@@ -36,8 +36,8 @@ const DEFAULT_MAX_TOOL_STEPS: usize = 40;
 /// Default stored session history character budget (~100k tokens at ~4 chars/token).
 const DEFAULT_MAX_HISTORY_CHARS: usize = 400_000;
 /// Minimum allowed `KRILL_MAX_HISTORY_CHARS` floor so multi-turn context stays coherent.
-const MIN_MAX_HISTORY_CHARS: usize = 4_000;
-const DEFAULT_HTTP_TIMEOUT_MS: u64 = 60_000;
+pub(super) const MIN_MAX_HISTORY_CHARS: usize = 4_000;
+const DEFAULT_HTTP_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 300;
 
 /// Supported direct wire protocols.
@@ -242,6 +242,9 @@ pub struct ApiEngine {
     stream_options_supported: AtomicBool,
     send_active_reasoning: AtomicBool,
     vision_supported: AtomicBool,
+    use_max_completion_tokens: AtomicBool,
+    effort_supported: AtomicBool,
+    tool_choice_none_supported: AtomicBool,
 }
 
 impl fmt::Debug for ApiEngine {
@@ -255,6 +258,7 @@ impl ApiEngine {
     #[must_use]
     pub fn new(cfg: ApiConfig) -> Self {
         let http = ureq::AgentBuilder::new()
+            .max_idle_connections_per_host(16)
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(cfg.http_timeout)
             .timeout_write(Duration::from_secs(30))
@@ -281,6 +285,9 @@ impl ApiEngine {
             stream_options_supported: AtomicBool::new(true),
             send_active_reasoning: AtomicBool::new(true),
             vision_supported: AtomicBool::new(true),
+            use_max_completion_tokens: AtomicBool::new(false),
+            effort_supported: AtomicBool::new(true),
+            tool_choice_none_supported: AtomicBool::new(true),
         }
     }
 
@@ -296,6 +303,7 @@ impl ApiEngine {
 
 impl Engine for ApiEngine {
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult> {
+        self.store.prune_stale_spools();
         let session_id = req
             .session_id
             .map(str::to_string)
@@ -308,18 +316,17 @@ impl Engine for ApiEngine {
             }
         }
         if repaired > 0 {
-            session.messages.push(encode_user_message(
+            push_user_message(
                 self.cfg.protocol,
+                &mut session.messages,
                 &format!(
                     "[harness] repaired {repaired} unpaired tool call(s) from an interrupted previous turn"
                 ),
-            ));
+            );
         }
 
         let active_turn_start = session.messages.len();
-        session
-            .messages
-            .push(encode_user_message(self.cfg.protocol, req.prompt));
+        push_user_message(self.cfg.protocol, &mut session.messages, req.prompt);
 
         let started = Instant::now();
         let rt = TurnRuntime {
@@ -329,6 +336,9 @@ impl Engine for ApiEngine {
             stream_options_supported: &self.stream_options_supported,
             send_active_reasoning: &self.send_active_reasoning,
             vision_supported: &self.vision_supported,
+            use_max_completion_tokens: &self.use_max_completion_tokens,
+            effort_supported: &self.effort_supported,
+            tool_choice_none_supported: &self.tool_choice_none_supported,
         };
         let (response, served_model, turn_stats) =
             run_unified_turn(&rt, &session_id, &mut session, active_turn_start, req)?;
@@ -398,7 +408,7 @@ mod tests {
     use tools::{execute_one_tool, try_parse_pure_ctl_command, ToolContext};
     use wire::{
         build_request_body, with_anthropic_cache_breakpoint, RequestOptions, StepUsage,
-        TokenAccounting, ToolCall,
+        TokenAccounting, ToolCall, ToolMode,
     };
 
     #[test]
@@ -518,6 +528,19 @@ mod tests {
         });
         assert_eq!(ant.cache_hit_pct, Some(80.0));
         assert_eq!(ant.last_context_tokens, 1000);
+
+        // 0% cache hit is distinguished from None (no observed tokens).
+        let mut zero = SessionUsage::default();
+        zero.record_step(StepUsage {
+            accounting: TokenAccounting::Inclusive,
+            observed: true,
+            input_tokens: 500,
+            output_tokens: 10,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        });
+        assert_eq!(zero.cache_hit_pct, Some(0.0));
     }
 
     #[test]
@@ -546,11 +569,13 @@ mod tests {
             Some("Sys"),
             &msgs,
             RequestOptions {
-                allow_tools: true,
+                tool_mode: ToolMode::Auto,
                 include_stream_usage: true,
                 active_turn_start: 2,
                 send_active_reasoning: false,
                 send_images: true,
+                use_max_completion_tokens: false,
+                send_effort: true,
             },
         );
         let wire_off = body_off["messages"].as_array().expect("messages");
@@ -563,11 +588,13 @@ mod tests {
             Some("Sys"),
             &msgs,
             RequestOptions {
-                allow_tools: true,
+                tool_mode: ToolMode::Auto,
                 include_stream_usage: true,
                 active_turn_start: 2,
                 send_active_reasoning: true,
                 send_images: true,
+                use_max_completion_tokens: false,
+                send_effort: true,
             },
         );
         let wire_turn = body_turn["messages"].as_array().expect("messages");
@@ -592,14 +619,20 @@ mod tests {
 
         let mut ant = vec![
             json!({ "role": "user", "content": [{ "type": "text", "text": "run" }] }),
-            json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "tu1", "name": "bash", "input": {} }] }),
+            json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "tu1", "name": "bash", "input": {} },
+                { "type": "tool_use", "id": "tu2", "name": "bash", "input": {} }
+            ] }),
+            json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu2", "content": "ok" }] }),
         ];
         assert_eq!(
             repair_unpaired_tool_calls(&mut ant, ApiProtocol::Anthropic),
             1
         );
+        // Must merge into the existing user message instead of inserting consecutive user messages!
         assert_eq!(ant.len(), 3);
         assert_eq!(ant[2]["content"][0]["tool_use_id"], "tu1");
+        assert_eq!(ant[2]["content"][1]["tool_use_id"], "tu2");
     }
 
     #[test]
@@ -620,7 +653,7 @@ mod tests {
         assert!(msgs[4]["content"][0].get("cache_control").is_none());
 
         let trim_ant = trim_history_low_water(&mut msgs, 200, ApiProtocol::Anthropic);
-        assert_eq!(trim_ant.dropped.len(), 4);
+        assert_eq!(trim_ant.dropped_messages, 4);
         assert!(!trim_ant.pinned_root);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"][0]["text"], "turn 2");
@@ -634,17 +667,49 @@ mod tests {
             json!({ "role": "assistant", "content": "a2" }),
         ];
         let trim_oa = trim_history_low_water(&mut oa, 1_000, ApiProtocol::OpenAi);
-        assert_eq!(trim_oa.dropped.len(), 4);
+        assert_eq!(trim_oa.dropped_messages, 4);
         assert!(!trim_oa.pinned_root);
         assert_eq!(oa.len(), 2);
         assert_eq!(oa[0]["content"], "u2");
 
         // Latest tiny turn is never dropped even if it alone exceeds the budget.
         let trim_latest = trim_history_low_water(&mut oa, 10, ApiProtocol::OpenAi);
-        assert!(trim_latest.dropped.is_empty());
+        assert!(!trim_latest.did_work());
         assert_eq!(oa.len(), 2);
 
-        // Long single turn with many tool steps + [harness] notes MUST keep messages[0] pinned
+        // Long single turn with big older tool outputs MUST compact older tool outputs first
+        // while keeping command trajectory and the last 3 steps intact!
+        let mut big_tools = vec![json!({ "role": "user", "content": "ROOT_TASK" })];
+        for i in 0..5 {
+            big_tools.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{ "id": format!("ct{i}") }]
+            }));
+            big_tools.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("ct{i}"),
+                "content": format!("HEAD_{i}_{}_TAIL_{i}", "M".repeat(3_500)),
+            }));
+        }
+        let trim_cmp = trim_history_low_water(&mut big_tools, 15_000, ApiProtocol::OpenAi);
+        assert!(trim_cmp.compacted_outputs >= 2);
+        assert_eq!(trim_cmp.dropped_messages, 0);
+        assert_eq!(big_tools.len(), 11);
+        assert!(big_tools[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("HEAD_0_"));
+        assert!(big_tools[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("_TAIL_0"));
+        assert!(big_tools[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("compacted"));
+
+        // Long single turn with many small steps MUST keep messages[0] pinned
         // and trim oldest complete assistant+tool step groups down to 70% low-water mark!
         let mut long_single = vec![json!({ "role": "user", "content": "ROOT_TASK_PROMPT" })];
         for i in 0..6 {
@@ -665,7 +730,7 @@ mod tests {
         }));
         let trim_single = trim_history_low_water(&mut long_single, 2_500, ApiProtocol::OpenAi);
         assert!(trim_single.pinned_root);
-        assert!(!trim_single.dropped.is_empty());
+        assert!(trim_single.dropped_messages > 0);
         assert_eq!(long_single[0]["content"], "ROOT_TASK_PROMPT");
         assert_eq!(long_single[1]["role"], "assistant");
         assert!(long_single.len() >= 5);
@@ -694,6 +759,7 @@ mod tests {
         let ctx = ToolContext {
             turn_deadline: Instant::now() + Duration::from_secs(120),
             cancelled: &cancel,
+            vision_supported: true,
         };
         let call = |name: &str, input: Value| ToolCall {
             id: "t".into(),

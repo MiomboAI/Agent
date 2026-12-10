@@ -1,7 +1,8 @@
-//! Time, hashing, `.env` loading, and atomic `0600`/`0700` filesystem primitives.
+//! Time, hashing, `.env` parsing, and atomic `0600`/`0700` filesystem primitives.
 
 use crate::error::{Error, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -13,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn next_seq() -> u64 {
+/// Monotonic per-process sequence counter for unique IDs and release names.
+#[must_use]
+pub(crate) fn next_seq() -> u64 {
     ID_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -25,10 +28,13 @@ pub(super) fn next_temp_seq() -> u64 {
 /// Current Unix timestamp in milliseconds.
 #[must_use]
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 /// Generate a monotonic, process-unique ID.
@@ -62,28 +68,76 @@ pub fn iso_utc(ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Stable 64-bit FNV-1a hex digest for filesystem-safe address filenames.
+/// Stable 64-bit FNV-1a digest.
 #[must_use]
-pub fn fnv1a_hex(input: &str) -> String {
+pub fn fnv1a_u64(input: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in input.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{hash:016x}")
+    hash
 }
 
-/// Load key=value pairs from `.env` without overriding existing environment variables.
-pub fn load_env_file(path: &Path) {
+/// Stable 64-bit FNV-1a hex digest for filesystem-safe address filenames.
+#[must_use]
+pub fn fnv1a_hex(input: &str) -> String {
+    format!("{:016x}", fnv1a_u64(input))
+}
+
+/// Whether `name` is a safe single lowercase slug (`[a-z0-9_-]+`, non-empty).
+#[must_use]
+pub fn is_safe_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Canonical filesystem stem for native session IDs (shared by `SessionStore` and `ctl`).
+#[must_use]
+pub fn sanitize_session_id(session_id: &str) -> String {
+    let mapped: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if mapped.is_empty() {
+        return "session".to_string();
+    }
+    if mapped.len() <= 128 {
+        return mapped;
+    }
+    let prefix: String = mapped.chars().take(96).collect();
+    format!("{prefix}-{}", fnv1a_hex(session_id))
+}
+
+/// Parse a `.env` file into a sorted key-value map without mutating process environment.
+///
+/// Supports optional leading `export `, ignores blank/comment lines, and strips one matching pair
+/// of surrounding single or double quotes.
+#[must_use]
+pub fn parse_env_file(path: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     let Ok(text) = fs::read_to_string(path) else {
-        return;
+        return out;
     };
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let Some((key, rest)) = trimmed.split_once('=') else {
+        let body = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+            .unwrap_or(trimmed)
+            .trim();
+        let Some((key, rest)) = body.split_once('=') else {
             continue;
         };
         let key = key.trim();
@@ -91,7 +145,6 @@ pub fn load_env_file(path: &Path) {
             || !key
                 .chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            || std::env::var_os(key).is_some()
         {
             continue;
         }
@@ -102,8 +155,35 @@ pub fn load_env_file(path: &Path) {
         {
             val = &val[1..val.len() - 1];
         }
-        std::env::set_var(key, val);
+        out.insert(key.to_string(), val.to_string());
     }
+    out
+}
+
+/// Build a `PATH` string with `run_bin` prepended (deduplicated) when `run_bin` exists.
+#[must_use]
+pub fn build_path_with_shim(run_bin: &Path) -> String {
+    let bin_str = run_bin.display().to_string();
+    let has_bin = run_bin.is_dir();
+    match std::env::var("PATH") {
+        Ok(existing) if !existing.is_empty() => {
+            if !has_bin || existing.split(':').any(|p| p == bin_str) {
+                existing
+            } else {
+                format!("{bin_str}:{existing}")
+            }
+        }
+        _ if has_bin => bin_str,
+        _ => String::new(),
+    }
+}
+
+/// Return `true` when `path` is an existing regular file with at least one execute bit set.
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
 }
 
 /// Create `path` and missing parent directories with mode `0700`.
@@ -119,16 +199,21 @@ pub fn create_private_dirs(path: &Path) -> Result<()> {
         .map_err(|err| Error::io(format!("creating private dir {}", path.display()), err))
 }
 
-/// Atomically write `bytes` to `path` with mode `0600` (rejecting symlinks/non-regular files).
-///
-/// # Errors
-///
-/// Returns an error if `path` is not a regular file or persistence fails.
-pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteDurability {
+    Synced,
+    Ephemeral,
+}
+
+fn write_private_atomic_inner(
+    path: &Path,
+    bytes: &[u8],
+    durability: WriteDurability,
+) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => {
-            return Err(Error::msg(format!(
+            return Err(Error::invalid_input(format!(
                 "destination must be a regular file: {}",
                 path.display()
             )))
@@ -140,10 +225,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    create_private_dirs(parent)?;
+    if !parent.is_dir() {
+        create_private_dirs(parent)?;
+    }
     let name = path
         .file_name()
-        .ok_or_else(|| Error::msg("destination path has no filename"))?;
+        .ok_or_else(|| Error::invalid_input("destination path has no filename"))?;
 
     let (tmp_path, mut file) = loop {
         let mut tmp_name = OsString::from(".");
@@ -168,12 +255,16 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
     let res = (|| -> io::Result<()> {
         file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        if durability == WriteDurability::Synced {
+            file.sync_all()?;
+        }
         drop(file);
         fs::rename(&tmp_path, path)?;
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
+        if durability == WriteDurability::Synced {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
         }
         Ok(())
     })();
@@ -184,7 +275,25 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Serialize `value` as pretty JSON and persist via [`write_private_atomic`].
+/// Atomically write `bytes` to `path` with mode `0600` and `fsync` (rejecting symlinks/non-regular files).
+///
+/// # Errors
+///
+/// Returns an error if `path` is not a regular file or persistence fails.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_atomic_inner(path, bytes, WriteDurability::Synced)
+}
+
+/// Atomically write `bytes` to `path` with mode `0600` without `fsync` (for ephemeral runtime snapshots).
+///
+/// # Errors
+///
+/// Returns an error if `path` is not a regular file or writing fails.
+pub fn write_private_atomic_ephemeral(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_atomic_inner(path, bytes, WriteDurability::Ephemeral)
+}
+
+/// Serialize `value` as pretty JSON and persist durably via [`write_private_atomic`].
 ///
 /// # Errors
 ///
@@ -193,6 +302,28 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     write_private_atomic(path, &bytes)
+}
+
+/// Serialize `value` as compact JSON and persist durably via [`write_private_atomic`].
+///
+/// # Errors
+///
+/// Returns an error if serialization or atomic persistence fails.
+pub fn write_json_compact_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    write_private_atomic(path, &bytes)
+}
+
+/// Serialize `value` as JSON and atomically replace `path` without `fsync` (for transient `run/*.json`).
+///
+/// # Errors
+///
+/// Returns an error if serialization or atomic replacement fails.
+pub fn write_json_atomic_ephemeral<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    write_private_atomic_ephemeral(path, &bytes)
 }
 
 /// Atomically replace a symlink at `link` pointing to `target`.
@@ -205,20 +336,32 @@ pub fn replace_symlink_atomic(link: &Path, target: &Path) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    create_private_dirs(parent)?;
+    if !parent.is_dir() {
+        create_private_dirs(parent)?;
+    }
     let name = link
         .file_name()
-        .ok_or_else(|| Error::msg("symlink path has no filename"))?;
-    let mut tmp_name = OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(
-        ".{}.{}.lnk",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = parent.join(tmp_name);
-    std::os::unix::fs::symlink(target, &tmp)
-        .map_err(|err| Error::io(format!("creating symlink {}", tmp.display()), err))?;
+        .ok_or_else(|| Error::invalid_input("symlink path has no filename"))?;
+    let tmp = loop {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".{}.{}.lnk",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let candidate = parent.join(tmp_name);
+        match std::os::unix::fs::symlink(target, &candidate) {
+            Ok(()) => break candidate,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(Error::io(
+                    format!("creating symlink {}", candidate.display()),
+                    err,
+                ))
+            }
+        }
+    };
     if let Err(err) = fs::rename(&tmp, link) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::io(
@@ -234,11 +377,12 @@ pub fn replace_symlink_atomic(link: &Path, target: &Path) -> Result<()> {
 
 /// List non-hidden `.json` files in `dir` sorted lexicographically by path.
 pub(super) fn list_sorted_json(dir: &Path) -> Result<Vec<PathBuf>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|err| Error::io(format!("reading {}", dir.display()), err))?
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(Error::io(format!("reading {}", dir.display()), err)),
+    };
+    let mut files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|entry| entry.path()))
         .filter(|p| {
             p.extension().is_some_and(|ext| ext == "json")
@@ -254,8 +398,14 @@ pub(super) fn list_sorted_json(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// Sanitize an identifier for safe inclusion in spool filenames.
 pub(super) fn sanitize_stem(id: &str) -> String {
-    id.chars()
+    let s: String = id
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(48)
-        .collect()
+        .collect();
+    if s.is_empty() {
+        fnv1a_hex(id)
+    } else {
+        s
+    }
 }

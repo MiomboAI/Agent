@@ -120,13 +120,25 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
     if not force_rebuild and _is_index_current(log_path, db_path):
         return db_path
 
-    if force_rebuild and db_path.exists():
-        db_path.unlink()
+    # On force_rebuild, build into a sibling temp DB and atomically replace so concurrent
+    # read-only queries never hit a missing DB or stale `-wal`/`-shm` sidecars.
+    target_path = (
+        db_path.with_name(f".index.sqlite.rebuild.{os.getpid()}")
+        if force_rebuild
+        else db_path
+    )
+    if force_rebuild:
+        for p in (
+            target_path,
+            Path(f"{target_path}-wal"),
+            Path(f"{target_path}-shm"),
+        ):
+            p.unlink(missing_ok=True)
 
-    con = sqlite3.connect(str(db_path), timeout=15.0)
+    con = sqlite3.connect(str(target_path), timeout=15.0)
     try:
         try:
-            os.chmod(db_path, 0o600)
+            os.chmod(target_path, 0o600)
         except OSError:
             pass
         con.execute("PRAGMA journal_mode = WAL")
@@ -144,7 +156,10 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
         except sqlite3.OperationalError:
             pass
         if need_upgrade:
-            con.executescript("DROP TRIGGER IF EXISTS events_ai; DROP TRIGGER IF EXISTS events_ad; DROP TABLE IF EXISTS events_fts; DROP TABLE IF EXISTS events; DELETE FROM meta;")
+            con.executescript(
+                "DROP TRIGGER IF EXISTS events_ai; DROP TRIGGER IF EXISTS events_ad; "
+                "DROP TABLE IF EXISTS events_fts; DROP TABLE IF EXISTS events; DELETE FROM meta;"
+            )
 
         con.executescript(SCHEMA_SQL)
         con.execute("BEGIN IMMEDIATE")
@@ -155,58 +170,70 @@ def sync_index(root: Path, force_rebuild: bool = False) -> Path:
         if not log_path.is_file():
             con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('log_offset', '0')")
             con.commit()
-            return db_path
+        else:
+            size = log_path.stat().st_size
+            if size < offset:
+                # Stay inside the BEGIN IMMEDIATE transaction (never call executescript here!).
+                con.execute("DELETE FROM events")
+                con.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
+                offset = 0
 
-        size = log_path.stat().st_size
-        if size < offset:
-            con.executescript("DELETE FROM events; INSERT INTO events_fts(events_fts) VALUES('rebuild');")
-            offset = 0
-
-        if size > offset:
-            insert_sql = (
-                "INSERT OR IGNORE INTO events "
-                "(seq, ts_ms, iso_utc, addr, direction, kind, sender, session_id, model, text) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            )
-            with log_path.open("rb") as f:
-                f.seek(offset)
-                batch: list[tuple[Any, ...]] = []
-                new_offset = offset
-                for raw in f:
-                    if not raw.endswith(b"\n"):
-                        break
-                    new_offset += len(raw)
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if "seq" not in rec or "ts_ms" not in rec:
-                        continue
-                    batch.append((
-                        int(rec["seq"]),
-                        int(rec["ts_ms"]),
-                        str(rec.get("iso_utc", "")),
-                        str(rec.get("addr", "")),
-                        str(rec.get("direction", rec.get("dir", ""))),
-                        str(rec.get("kind", "message")),
-                        str(rec.get("sender", "")),
-                        rec.get("session_id"),
-                        rec.get("model"),
-                        str(rec.get("text", "")),
-                    ))
-                    if len(batch) >= 2000:
-                        con.executemany(insert_sql, batch)
-                        batch.clear()
-            if batch:
-                con.executemany(insert_sql, batch)
-                batch.clear()
-            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('log_offset', ?)", (str(new_offset),))
-        con.commit()
+            if size > offset:
+                insert_sql = (
+                    "INSERT OR IGNORE INTO events "
+                    "(seq, ts_ms, iso_utc, addr, direction, kind, sender, session_id, model, text) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                )
+                with log_path.open("rb") as f:
+                    f.seek(offset)
+                    batch: list[tuple[Any, ...]] = []
+                    new_offset = offset
+                    for raw in f:
+                        if not raw.endswith(b"\n"):
+                            break
+                        new_offset += len(raw)
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if "seq" not in rec or "ts_ms" not in rec:
+                            continue
+                        batch.append((
+                            int(rec["seq"]),
+                            int(rec["ts_ms"]),
+                            str(rec.get("iso_utc", "")),
+                            str(rec.get("addr", "")),
+                            str(rec.get("direction", rec.get("dir", ""))),
+                            str(rec.get("kind", "message")),
+                            str(rec.get("sender", "")),
+                            rec.get("session_id"),
+                            rec.get("model"),
+                            str(rec.get("text", "")),
+                        ))
+                        if len(batch) >= 2000:
+                            con.executemany(insert_sql, batch)
+                            batch.clear()
+                if batch:
+                    con.executemany(insert_sql, batch)
+                    batch.clear()
+                con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('log_offset', ?)", (str(new_offset),))
+            con.commit()
+        if force_rebuild:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.execute("PRAGMA journal_mode = DELETE")
     finally:
         con.close()
+
+    if force_rebuild:
+        for sidecar in (Path(f"{target_path}-wal"), Path(f"{target_path}-shm")):
+            sidecar.unlink(missing_ok=True)
+        for old_sidecar in (Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            old_sidecar.unlink(missing_ok=True)
+        os.chmod(target_path, 0o600)
+        os.replace(target_path, db_path)
     return db_path
 
 
@@ -249,6 +276,10 @@ def _run_fts(
     return [dict(r) for r in con.execute(sql, params).fetchall()]
 
 
+def _escape_like(token: str) -> str:
+    return token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _run_substring(
     con: sqlite3.Connection,
     tokens: list[str],
@@ -261,8 +292,8 @@ def _run_substring(
 ) -> list[dict[str, Any]]:
     if not tokens:
         return []
-    conds = ["lower(text) LIKE ?" for _ in tokens]
-    params: list[object] = [f"%{t.lower()}%" for t in tokens]
+    conds = ["lower(text) LIKE ? ESCAPE '\\'" for _ in tokens]
+    params: list[object] = [f"%{_escape_like(t.lower())}%" for t in tokens]
     sql = (
         "SELECT seq, iso_utc, addr, direction, kind, sender, substr(text, 1, 240) AS snippet "
         "FROM events WHERE (" + " OR ".join(conds) + ")"
@@ -371,12 +402,21 @@ def cmd_search(db_path: Path, args: list[str]) -> dict[str, Any]:
         if context > 0 and rows:
             for row in rows[:10]:
                 seq = int(row["seq"])
-                ctx_rows = con.execute(
+                before_rows = list(
+                    reversed(
+                        con.execute(
+                            "SELECT seq, iso_utc, direction, sender, substr(text, 1, 500) AS text "
+                            "FROM events WHERE addr = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+                            (row["addr"], seq, context),
+                        ).fetchall()
+                    )
+                )
+                after_rows = con.execute(
                     "SELECT seq, iso_utc, direction, sender, substr(text, 1, 500) AS text "
-                    "FROM events WHERE addr = ? AND seq BETWEEN ? AND ? ORDER BY seq ASC",
-                    (row["addr"], max(1, seq - context), seq + context),
+                    "FROM events WHERE addr = ? AND seq >= ? ORDER BY seq ASC LIMIT ?",
+                    (row["addr"], seq, context + 1),
                 ).fetchall()
-                row["context"] = [dict(c) for c in ctx_rows]
+                row["context"] = [dict(c) for c in (*before_rows, *after_rows)]
 
         return {"query": query, "match_mode": match_mode, "count": len(rows), "matches": rows}
     finally:

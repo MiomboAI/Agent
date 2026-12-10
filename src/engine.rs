@@ -6,8 +6,9 @@
 
 use crate::api_engine::{ApiEngine, ApiProtocol};
 use crate::error::{Error, Result};
-use crate::store::{find_plugin, Layout, PluginKind};
+use crate::store::{find_plugin, signal_pgid, Layout, PluginKind};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -20,7 +21,9 @@ use std::time::{Duration, Instant};
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 const STDOUT_CAP_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_CAP_BYTES: usize = 65_536;
+const MAX_STREAM_LINE_BYTES: u64 = 16 * 1024 * 1024;
 const PIPE_FLUSH_GRACE: Duration = Duration::from_millis(500);
+const TIMEOUT_STDERR_GRACE: Duration = Duration::from_millis(120);
 
 /// Callback invoked with cumulative visible text while an engine streams a reply.
 pub type StreamCallback<'a> = &'a (dyn Fn(&str) + Send + Sync);
@@ -34,8 +37,17 @@ pub enum TurnInterrupt {
     Steer(String),
 }
 
-/// Callback polled between tool-loop steps for live cancel or owner steering.
-pub type InterruptCallback<'a> = &'a (dyn Fn() -> Option<TurnInterrupt> + Send + Sync);
+/// What interrupt signals the caller is currently willing to consume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptMask {
+    /// Only check for hard turn cancellation; leave queued follow-up messages untouched.
+    CancelOnly,
+    /// Check for cancellation first, then optionally pop an eligible owner live-steer message.
+    CancelOrSteer,
+}
+
+/// Callback polled for live cancel or (when allowed by [`InterruptMask`]) owner steering.
+pub type InterruptCallback<'a> = &'a (dyn Fn(InterruptMask) -> Option<TurnInterrupt> + Send + Sync);
 
 /// Inputs for one synchronous engine turn.
 pub struct TurnRequest<'a> {
@@ -91,26 +103,26 @@ pub trait Engine: Send + Sync {
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult>;
 
     /// Secret-safe runtime metadata for self-introspection (`run/ready` & `krill ctl status`).
+    #[must_use]
     fn info(&self) -> Value {
         json!({ "kind": "unknown" })
     }
 
     /// Whether this engine can inject mid-turn `TurnInterrupt::Steer` messages live.
-    /// Engines returning `false` only consume `TurnInterrupt::Cancel`, leaving queued
-    /// follow-up messages intact for strict FIFO execution on the next turn.
+    #[must_use]
     fn supports_steer(&self) -> bool {
         false
     }
 
     /// Whether this engine stores native JSON session transcripts compatible with
     /// `krill ctl session compact|fork`.
+    #[must_use]
     fn supports_session_surgery(&self) -> bool {
         false
     }
 
-    /// Whether `session_id` is missing its system prompt on this engine (e.g. after switching
-    /// a thread from a CLI engine to the native API engine, or after a missing snapshot),
-    /// signaling the kernel to re-supply `identity.md` + system context.
+    /// Whether `session_id` is missing its system prompt on this engine.
+    #[must_use]
     fn session_needs_system(&self, _session_id: &str) -> bool {
         false
     }
@@ -151,6 +163,7 @@ impl PluginEngine {
         let timeout_ms = std::env::var("KRILL_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_TIMEOUT_MS);
         let timeout = Duration::from_millis(timeout_ms);
 
@@ -159,7 +172,7 @@ impl PluginEngine {
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
-                Error::msg(
+                Error::invalid_input(
                     "KRILL_ENGINE must be set (plugin name under plugins/engines/ or \"command\")",
                 )
             })?;
@@ -168,12 +181,14 @@ impl PluginEngine {
             let cmd = std::env::var("KRILL_COMMAND")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| Error::msg("KRILL_ENGINE=command requires KRILL_COMMAND"))?;
-            let mut eng = Self::new("sh", vec!["-c".into(), cmd.clone()], timeout);
+                .ok_or_else(|| {
+                    Error::invalid_input("KRILL_ENGINE=command requires KRILL_COMMAND")
+                })?;
+            let mut eng = Self::new("sh", vec!["-c".into(), cmd], timeout);
+            // Omit raw KRILL_COMMAND from secret-safe runtime metadata.
             eng.info = json!({
                 "kind": "command",
                 "engine": "command",
-                "command": cmd,
                 "timeout_ms": timeout_ms,
             });
             return Ok(eng);
@@ -228,27 +243,26 @@ impl PluginEngine {
 impl Engine for PluginEngine {
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult> {
         let mut env = req.env.to_vec();
-        env.push(("KRILL_WORKDIR".into(), req.workdir.display().to_string()));
+        if !env.iter().any(|(k, _)| k == "KRILL_WORKDIR") {
+            env.push(("KRILL_WORKDIR".into(), req.workdir.display().to_string()));
+        }
         if let Some(sid) = req.session_id {
             env.push(("KRILL_SESSION_ID".into(), sid.to_string()));
         }
         if req.on_delta.is_some() {
-            // Ask the plugin to emit `{"partial": "<cumulative text>"}` stdout lines while it works.
             env.push(("KRILL_STREAM".into(), "1".into()));
         }
-        let full_prompt;
-        let stdin_bytes = match req.system {
+        let stdin_owned = match req.system {
             Some(sys) if !sys.trim().is_empty() => {
-                full_prompt = format!("{}\n\n{}", sys.trim(), req.prompt);
-                full_prompt.as_bytes()
+                format!("{}\n\n{}", sys.trim(), req.prompt).into_bytes()
             }
-            _ => req.prompt.as_bytes(),
+            _ => req.prompt.as_bytes().to_vec(),
         };
         let stdout = run_subprocess(
             &self.program,
             &self.args,
             &env,
-            stdin_bytes,
+            stdin_owned,
             self.timeout,
             req,
         )?;
@@ -366,7 +380,7 @@ pub fn resolve_engine(layout: &Layout, mode: EngineMode) -> Result<Arc<dyn Engin
 }
 
 /// Parse plugin stdout: JSON `{"response", "session_id"?, "served_model"?, "usage"?}` (whole stdout or
-/// the last such line of JSONL output, e.g. after streamed `{"partial": ...}` lines) or plain text.
+/// the last such line of JSONL output, even after warning preamble lines) or plain text.
 #[must_use]
 pub fn parse_plugin_output(stdout: &str, fallback_session_id: Option<&str>) -> TurnResult {
     let trimmed = stdout.trim();
@@ -386,7 +400,7 @@ pub fn parse_plugin_output(stdout: &str, fallback_session_id: Option<&str>) -> T
             usage: val.get("usage").filter(|u| u.is_object()).cloned(),
         })
     };
-    if trimmed.starts_with('{') {
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Some(turn) = serde_json::from_str::<Value>(trimmed)
             .ok()
             .as_ref()
@@ -394,19 +408,19 @@ pub fn parse_plugin_output(stdout: &str, fallback_session_id: Option<&str>) -> T
         {
             return turn;
         }
-        for line in trimmed
-            .lines()
-            .rev()
-            .map(str::trim)
-            .filter(|l| l.starts_with('{'))
+    }
+    for line in trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+    {
+        if let Some(turn) = serde_json::from_str::<Value>(line)
+            .ok()
+            .as_ref()
+            .and_then(as_turn)
         {
-            if let Some(turn) = serde_json::from_str::<Value>(line)
-                .ok()
-                .as_ref()
-                .and_then(as_turn)
-            {
-                return turn;
-            }
+            return turn;
         }
     }
     TurnResult {
@@ -419,12 +433,7 @@ pub fn parse_plugin_output(stdout: &str, fallback_session_id: Option<&str>) -> T
 
 fn terminate_process_group(child: &mut std::process::Child) {
     let pgid = child.id();
-    let _ = Command::new("kill")
-        .args(["-TERM", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = signal_pgid(pgid, libc::SIGTERM);
     let grace = Instant::now() + Duration::from_millis(250);
     while Instant::now() < grace {
         if child.try_wait().ok().flatten().is_some() {
@@ -432,12 +441,7 @@ fn terminate_process_group(child: &mut std::process::Child) {
         }
         thread::sleep(Duration::from_millis(15));
     }
-    let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = signal_pgid(pgid, libc::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -448,7 +452,7 @@ fn run_subprocess(
     program: &Path,
     args: &[String],
     env: &[(String, String)],
-    stdin_bytes: &[u8],
+    stdin_bytes: Vec<u8>,
     timeout: Duration,
     req: &TurnRequest<'_>,
 ) -> Result<String> {
@@ -468,14 +472,13 @@ fn run_subprocess(
         .map_err(|err| Error::msg(format!("spawning {}: {err}", program.display())))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let owned = stdin_bytes.to_vec();
         thread::spawn(move || {
-            let _ = stdin.write_all(&owned);
+            let _ = stdin.write_all(&stdin_bytes);
         });
     }
 
-    let out_buf = Arc::new(Mutex::new(Vec::new()));
-    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let out_buf = Arc::new(Mutex::new(VecDeque::new()));
+    let err_buf = Arc::new(Mutex::new(VecDeque::new()));
     let (partial_tx, partial_rx) = mpsc::channel::<String>();
     let stdout_pipe = child.stdout.take().expect("stdout piped");
     let out_handle = if on_partial.is_some() {
@@ -494,7 +497,6 @@ fn run_subprocess(
         STDERR_CAP_BYTES,
         Arc::clone(&err_buf),
     );
-    // Forward only the newest cumulative partial to the kernel's (throttled) stream callback.
     let forward_partials = || {
         if let Some(cb) = on_partial {
             if let Some(latest) = partial_rx.try_iter().last() {
@@ -514,15 +516,16 @@ fn run_subprocess(
             Some(status) => break status,
             None => {
                 if let Some(poll) = poll_interrupt {
-                    if matches!(poll(), Some(TurnInterrupt::Cancel)) {
+                    if matches!(poll(InterruptMask::CancelOnly), Some(TurnInterrupt::Cancel)) {
                         terminate_process_group(&mut child);
-                        return Err(Error::msg("turn cancelled by operator"));
+                        return Err(Error::cancelled("turn cancelled by operator"));
                     }
                 }
                 if Instant::now() >= deadline {
                     terminate_process_group(&mut child);
-                    let tail = tail_chars(read_buf(&err_buf).trim(), 500);
-                    return Err(Error::msg(if tail.is_empty() {
+                    wait_handle_grace(&err_handle, TIMEOUT_STDERR_GRACE);
+                    let tail = tail_chars(read_ring(&err_buf).trim(), 500);
+                    return Err(Error::timeout(if tail.is_empty() {
                         format!("engine timed out: {}", program.display())
                     } else {
                         format!("engine timed out: {}: {tail}", program.display())
@@ -539,9 +542,15 @@ fn run_subprocess(
     {
         thread::sleep(Duration::from_millis(5));
     }
+    if out_handle.is_finished() {
+        let _ = out_handle.join();
+    }
+    if err_handle.is_finished() {
+        let _ = err_handle.join();
+    }
 
-    let stdout = read_buf(&out_buf);
-    let stderr = read_buf(&err_buf);
+    let stdout = read_ring(&out_buf);
+    let stderr = read_ring(&err_buf);
     if status.success() {
         return Ok(stdout);
     }
@@ -557,10 +566,33 @@ fn run_subprocess(
     }))
 }
 
+fn wait_handle_grace(handle: &thread::JoinHandle<()>, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn push_ring(ring: &mut VecDeque<u8>, bytes: &[u8], cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    if bytes.len() >= cap {
+        ring.clear();
+        ring.extend(&bytes[bytes.len() - cap..]);
+        return;
+    }
+    let overflow = ring.len().saturating_add(bytes.len()).saturating_sub(cap);
+    if overflow > 0 {
+        ring.drain(..overflow);
+    }
+    ring.extend(bytes);
+}
+
 fn drain_capped<R: Read + Send + 'static>(
     mut reader: R,
     cap: usize,
-    sink: Arc<Mutex<Vec<u8>>>,
+    sink: Arc<Mutex<VecDeque<u8>>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut chunk = [0u8; 8_192];
@@ -569,23 +601,20 @@ fn drain_capped<R: Read + Send + 'static>(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let mut buf = sink.lock().expect("pipe buffer lock poisoned");
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > cap {
-                        let excess = buf.len() - cap;
-                        buf.drain(..excess);
-                    }
+                    push_ring(&mut buf, &chunk[..n], cap);
                 }
             }
         }
     })
 }
 
-/// Line-oriented stdout drain for streaming plugins: `{"partial": "..."}` lines are forwarded through
-/// `partials` (and kept out of the final output buffer); every other line is buffered as usual.
+/// Line-oriented stdout drain for streaming plugins: `{"partial": "..."}` lines (without a
+/// `"response"` field) are forwarded through `partials` (and kept out of the final output buffer);
+/// every other line is buffered in O(1) amortized ring storage with a hard line-length bound.
 fn drain_lines_with_partials<R: Read + Send + 'static>(
     reader: R,
     cap: usize,
-    sink: Arc<Mutex<Vec<u8>>>,
+    sink: Arc<Mutex<VecDeque<u8>>>,
     partials: mpsc::Sender<String>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -593,33 +622,45 @@ fn drain_lines_with_partials<R: Read + Send + 'static>(
         let mut line = Vec::new();
         loop {
             line.clear();
-            match reader.read_until(b'\n', &mut line) {
+            let read_res = (&mut reader)
+                .take(MAX_STREAM_LINE_BYTES)
+                .read_until(b'\n', &mut line);
+            match read_res {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if line.starts_with(b"{\"partial\"") {
-                        if let Some(text) =
-                            serde_json::from_slice::<Value>(&line).ok().and_then(|v| {
-                                v.get("partial").and_then(Value::as_str).map(str::to_string)
-                            })
-                        {
-                            let _ = partials.send(text);
-                            continue;
+                    let trimmed_start = line
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .map_or(&line[..], |i| &line[i..]);
+                    if trimmed_start.starts_with(b"{")
+                        && trimmed_start
+                            .windows(b"\"partial\"".len())
+                            .any(|w| w == b"\"partial\"")
+                    {
+                        if let Ok(v) = serde_json::from_slice::<Value>(trimmed_start) {
+                            if v.get("response").is_none() {
+                                if let Some(text) = v.get("partial").and_then(Value::as_str) {
+                                    let _ = partials.send(text.to_string());
+                                    continue;
+                                }
+                            }
                         }
                     }
                     let mut buf = sink.lock().expect("pipe buffer lock poisoned");
-                    buf.extend_from_slice(&line);
-                    if buf.len() > cap {
-                        let excess = buf.len() - cap;
-                        buf.drain(..excess);
-                    }
+                    push_ring(&mut buf, &line, cap);
                 }
             }
         }
     })
 }
 
-fn read_buf(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-    String::from_utf8_lossy(&buf.lock().expect("pipe buffer lock poisoned")).into_owned()
+fn read_ring(buf: &Mutex<VecDeque<u8>>) -> String {
+    let guard = buf.lock().expect("pipe buffer lock poisoned");
+    let (a, b) = guard.as_slices();
+    let mut flat = Vec::with_capacity(guard.len());
+    flat.extend_from_slice(a);
+    flat.extend_from_slice(b);
+    String::from_utf8_lossy(&flat).into_owned()
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
@@ -636,7 +677,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plugin_output_supports_json_and_plain_text() {
+    fn plugin_output_supports_json_preamble_and_plain_text() {
         let j = parse_plugin_output(
             r#"{"response":"ok","session_id":"s-9","served_model":"neon"}"#,
             Some("old"),
@@ -649,6 +690,14 @@ mod tests {
         assert_eq!(p.response, "plain text");
         assert_eq!(p.session_id.as_deref(), Some("keep"));
 
+        // Warning preamble before final JSON line must still parse cleanly.
+        let with_warn = parse_plugin_output(
+            "Warning: experimental flag enabled\n{\"response\":\"Hello world\",\"session_id\":\"s-2\"}\n",
+            None,
+        );
+        assert_eq!(with_warn.response, "Hello world");
+        assert_eq!(with_warn.session_id.as_deref(), Some("s-2"));
+
         // Streamed JSONL: earlier partial lines are ignored; the final turn line wins.
         let s = parse_plugin_output(
             "{\"partial\":\"Hel\"}\n{\"partial\":\"Hello\"}\n{\"response\":\"Hello world\",\"session_id\":\"s-2\"}\n",
@@ -656,5 +705,14 @@ mod tests {
         );
         assert_eq!(s.response, "Hello world");
         assert_eq!(s.session_id.as_deref(), Some("s-2"));
+    }
+
+    #[test]
+    fn push_ring_keeps_exact_tail_without_exceeding_cap() {
+        let mut ring = VecDeque::new();
+        push_ring(&mut ring, b"abcdef", 4);
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), b"cdef");
+        push_ring(&mut ring, b"gh", 4);
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), b"efgh");
     }
 }

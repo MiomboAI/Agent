@@ -1,38 +1,43 @@
 //! Live self-introspection and working-memory curation (`status`, `daemons`, `sessions`, `session`).
 
-use super::ops::collect_declared_config_files;
+use super::next_flag_value;
+use super::ops::collect_declared_config_files_from;
 use crate::error::{Error, Result};
 use crate::store::{
-    create_private_dirs, discover_plugins, discover_tool_plugins, next_id, now_ms,
-    write_json_atomic, Address, EventLog, InboxSpool, Layout, PluginKind, ThreadRecord,
-    ThreadStore, TimerStore,
+    create_private_dirs, discover_plugins, discover_tool_plugins, is_pid_alive, next_id, now_ms,
+    parse_env_file, write_json_atomic, Address, EventLog, InboxSpool, Layout, PluginKind,
+    ThreadRecord, ThreadStore, TimerStore,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+
+const TAIL_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+
+fn live_ready_snapshot(layout: &Layout) -> Option<(u64, Value)> {
+    let val: Value = fs::read_to_string(layout.ready_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())?;
+    let pid = val.get("pid").and_then(Value::as_u64)?;
+    let pid32 = u32::try_from(pid).ok()?;
+    is_pid_alive(pid32).then_some((pid, val))
+}
 
 pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value {
-    let ready: Option<Value> = fs::read_to_string(layout.ready_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
-    let pid = ready
-        .as_ref()
-        .and_then(|v| v.get("pid").and_then(Value::as_u64));
-    let started_ms = ready
-        .as_ref()
-        .and_then(|v| v.get("started_ms").and_then(Value::as_u64));
+    let live_ready = live_ready_snapshot(layout);
+    let pid = live_ready.as_ref().map(|(p, _)| *p);
+    let ready = live_ready.as_ref().map(|(_, v)| v);
+    let started_ms = ready.and_then(|v| v.get("started_ms").and_then(Value::as_u64));
     let uptime_ms = started_ms.map(|s| now_ms().saturating_sub(s));
     let version = ready
-        .as_ref()
         .and_then(|v| v.get("version").and_then(Value::as_str))
         .unwrap_or(env!("CARGO_PKG_VERSION"));
     let runtime = ready
-        .as_ref()
         .and_then(|v| v.get("runtime").cloned())
         .unwrap_or(Value::Null);
     let binary = ready
-        .as_ref()
         .and_then(|v| v.get("binary").and_then(Value::as_str))
         .map(str::to_string)
         .or_else(|| {
@@ -41,7 +46,6 @@ pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value
                 .map(|p| p.display().to_string())
         });
     let source_dir = ready
-        .as_ref()
         .and_then(|v| v.get("source_dir").and_then(Value::as_str))
         .map(str::to_string)
         .or_else(|| {
@@ -63,18 +67,17 @@ pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value
         .and_then(|t| t.last_model.clone())
         .or_else(|| latest_thread_model(layout));
 
-    let engines: Vec<String> = discover_plugins(layout, PluginKind::Engine)
-        .into_iter()
-        .map(|p| p.name)
-        .collect();
-    let comms: Vec<String> = discover_plugins(layout, PluginKind::Comms)
-        .into_iter()
-        .map(|p| p.name)
-        .collect();
-    let tools: Vec<String> = discover_tool_plugins(layout)
-        .into_iter()
-        .map(|p| p.name)
-        .collect();
+    let engine_plugins = discover_plugins(layout, PluginKind::Engine);
+    let comms_plugins = discover_plugins(layout, PluginKind::Comms);
+    let tool_plugins = discover_tool_plugins(layout);
+    let engines: Vec<String> = engine_plugins.iter().map(|p| p.name.clone()).collect();
+    let comms: Vec<String> = comms_plugins.iter().map(|p| p.name.clone()).collect();
+    let tools: Vec<String> = tool_plugins.iter().map(|p| p.name.clone()).collect();
+
+    let mut all_plugins = engine_plugins;
+    all_plugins.extend(comms_plugins);
+    all_plugins.extend(tool_plugins);
+
     let memory_events = EventLog::open(layout.event_log_path()).last_seq();
     let mut candidate_files: Vec<String> = [
         "identity.md",
@@ -86,17 +89,23 @@ pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value
     .into_iter()
     .map(str::to_string)
     .collect();
-    candidate_files.extend(collect_declared_config_files(layout));
+    candidate_files.extend(collect_declared_config_files_from(&all_plugins));
     candidate_files.sort();
     candidate_files.dedup();
     let workspace_files: Vec<String> = candidate_files
         .into_iter()
         .filter(|name| layout.root().join(name).is_file())
         .collect();
-    let env_keys = read_env_key_names(&layout.env_path());
+    let env_keys: Vec<String> = parse_env_file(&layout.env_path()).into_keys().collect();
     let workers = summarize_workers(layout);
     let active_turns = read_active_turns(layout, pid);
     let daemons = read_daemons_snapshot(layout);
+
+    let current_target = fs::read_link(layout.current_bin()).ok();
+    let previous_target = fs::read_link(layout.previous_bin()).ok();
+    let can_rollback = previous_target.as_ref().is_some_and(|prev| {
+        current_target.as_ref() != Some(prev) && layout.previous_bin().exists()
+    });
 
     json!({
         "running": pid.is_some(),
@@ -112,9 +121,9 @@ pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value
         "daemons": daemons,
         "self_mod": {
             "binary": binary,
-            "current_symlink": fs::read_link(layout.current_bin()).ok().map(|p| p.display().to_string()),
-            "previous_symlink": fs::read_link(layout.previous_bin()).ok().map(|p| p.display().to_string()),
-            "can_rollback": layout.previous_bin().exists(),
+            "current_symlink": current_target.map(|p| p.display().to_string()),
+            "previous_symlink": previous_target.map(|p| p.display().to_string()),
+            "can_rollback": can_rollback,
             "source_dir": source_dir,
             "check_cmd": "krill ctl check",
             "promote_cmd": "krill ctl promote <new-bin> --addr \"$KRILL_ADDR\" --note \"<summary>\"",
@@ -126,7 +135,7 @@ pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value
         "workers": workers,
         "pending_inbox": InboxSpool::new(layout.inbox_dir()).count(),
         "threads": thread_store.count(),
-        "pending_timers": TimerStore::new(layout.timers_dir()).list().map(|t| t.len()).unwrap_or(0),
+        "pending_timers": TimerStore::new(layout.timers_dir()).count(),
         "memory_events": memory_events,
         "engine_plugins": engines,
         "comms_plugins": comms,
@@ -152,10 +161,21 @@ pub(super) fn daemons_value(layout: &Layout) -> Value {
 }
 
 fn read_daemons_snapshot(layout: &Layout) -> Value {
-    fs::read_to_string(layout.daemons_state_path())
+    let Some(val) = fs::read_to_string(layout.daemons_state_path())
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or_else(|| json!({ "supervisor_pid": Value::Null, "daemons": [] }))
+    else {
+        return json!({ "supervisor_pid": Value::Null, "daemons": [] });
+    };
+    let sup_alive = val
+        .get("supervisor_pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .is_some_and(is_pid_alive);
+    if !sup_alive {
+        return json!({ "supervisor_pid": Value::Null, "daemons": [] });
+    }
+    val
 }
 
 fn read_active_turns(layout: &Layout, ready_pid: Option<u64>) -> Vec<Value> {
@@ -179,15 +199,6 @@ fn read_active_turns(layout: &Layout, ready_pid: Option<u64>) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn session_file_for_id(layout: &Layout, session_id: &str) -> PathBuf {
-    let safe: String = session_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(64)
-        .collect();
-    layout.sessions_dir().join(format!("{safe}.json"))
-}
-
 struct SessionStats {
     msgs: usize,
     chars: usize,
@@ -195,7 +206,7 @@ struct SessionStats {
 }
 
 fn session_file_stats(layout: &Layout, session_id: &str) -> Option<SessionStats> {
-    let path = session_file_for_id(layout, session_id);
+    let path = layout.session_path(session_id);
     let raw = fs::read_to_string(path).ok()?;
     let chars = raw.len();
     let val: Value = serde_json::from_str(&raw).ok()?;
@@ -205,6 +216,17 @@ fn session_file_stats(layout: &Layout, session_id: &str) -> Option<SessionStats>
         .map_or(0, Vec::len);
     let usage = val.get("usage").filter(|u| !u.is_null()).cloned();
     Some(SessionStats { msgs, chars, usage })
+}
+
+enum SessionCandidate {
+    Stored {
+        rec: ThreadRecord,
+        active: Option<Value>,
+    },
+    ActiveOnly {
+        addr: String,
+        active: Value,
+    },
 }
 
 pub(super) fn sessions_value(
@@ -221,25 +243,22 @@ pub(super) fn sessions_value(
                 only_active = true;
                 i += 1;
             }
-            "--limit" if i + 1 < args.len() => {
-                limit = args[i + 1]
+            "--limit" => {
+                let val = next_flag_value(args, &mut i, "--limit")?;
+                limit = val
                     .parse::<usize>()
-                    .map_err(|_| Error::msg("--limit must be a positive integer"))?
+                    .map_err(|_| Error::invalid_input("--limit must be a positive integer"))?
                     .clamp(1, 500);
-                i += 2;
             }
             other => {
-                return Err(Error::msg(format!(
+                return Err(Error::invalid_input(format!(
                     "unknown sessions option: {other}\nusage: krill ctl sessions [--active] [--limit N]"
                 )));
             }
         }
     }
 
-    let ready_pid = fs::read_to_string(layout.ready_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("pid").and_then(Value::as_u64));
+    let ready_pid = live_ready_snapshot(layout).map(|(p, _)| p);
     let active_turns = read_active_turns(layout, ready_pid);
     let mut active_by_addr: BTreeMap<String, Value> = BTreeMap::new();
     for item in active_turns {
@@ -250,45 +269,23 @@ pub(super) fn sessions_value(
 
     let stored = ThreadStore::new(layout.threads_dir()).list()?;
     let mut seen: HashSet<String> = HashSet::new();
-    let mut rows: Vec<(bool, u64, Value)> = Vec::new();
+    let mut candidates: Vec<(bool, u64, SessionCandidate)> = Vec::new();
 
     for rec in stored {
         let addr_str = rec.addr.to_string();
         seen.insert(addr_str.clone());
-        let active = active_by_addr.get(&addr_str);
+        let active = active_by_addr.get(&addr_str).cloned();
         let in_flight = active.is_some();
         if only_active && !in_flight {
             continue;
         }
-        let stats = rec
-            .session_id
-            .as_deref()
-            .and_then(|sid| session_file_stats(layout, sid));
         let sort_ts = active
+            .as_ref()
             .and_then(|a| a.get("started_ms").and_then(Value::as_u64))
             .unwrap_or(rec.updated_ms);
-        rows.push((
-            in_flight,
-            sort_ts,
-            json!({
-                "addr": addr_str,
-                "session_id": rec.session_id,
-                "last_model": rec.last_model,
-                "updated_ms": rec.updated_ms,
-                "in_flight": in_flight,
-                "in_flight_since_ms": active.and_then(|a| a.get("started_ms").and_then(Value::as_u64)),
-                "in_flight_sender": active.and_then(|a| a.get("sender").and_then(Value::as_str)),
-                "in_flight_trust": active.and_then(|a| a.get("trust").and_then(Value::as_str)),
-                "in_flight_preview": active.and_then(|a| a.get("prompt_preview").and_then(Value::as_str)),
-                "queued": active.and_then(|a| a.get("queued").and_then(Value::as_u64)).unwrap_or(0),
-                "message_count": stats.as_ref().map(|s| s.msgs),
-                "history_chars": stats.as_ref().map(|s| s.chars),
-                "usage": stats.and_then(|s| s.usage).or_else(|| rec.usage.clone()),
-            }),
-        ));
+        candidates.push((in_flight, sort_ts, SessionCandidate::Stored { rec, active }));
     }
 
-    // Include brand-new addresses whose very first turn is currently in-flight.
     for (addr_str, active) in &active_by_addr {
         if seen.contains(addr_str) {
             continue;
@@ -297,30 +294,68 @@ pub(super) fn sessions_value(
             .get("started_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        rows.push((
+        candidates.push((
             true,
             started,
-            json!({
-                "addr": addr_str,
-                "session_id": Value::Null,
-                "last_model": Value::Null,
-                "updated_ms": started,
-                "in_flight": true,
-                "in_flight_since_ms": started,
-                "in_flight_sender": active.get("sender").and_then(Value::as_str),
-                "in_flight_trust": active.get("trust").and_then(Value::as_str),
-                "in_flight_preview": active.get("prompt_preview").and_then(Value::as_str),
-                "queued": active.get("queued").and_then(Value::as_u64).unwrap_or(0),
-                "message_count": Value::Null,
-                "history_chars": Value::Null,
-                "usage": Value::Null,
-            }),
+            SessionCandidate::ActiveOnly {
+                addr: addr_str.clone(),
+                active: active.clone(),
+            },
         ));
     }
 
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let total = rows.len();
-    let sessions: Vec<Value> = rows.into_iter().take(limit).map(|(_, _, v)| v).collect();
+    // Sort and apply `--limit` BEFORE reading potentially large session transcript JSONs.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let total = candidates.len();
+    let sessions: Vec<Value> = candidates
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, item)| match item {
+            SessionCandidate::Stored { rec, active } => {
+                let in_flight = active.is_some();
+                let stats = rec
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| session_file_stats(layout, sid));
+                json!({
+                    "addr": rec.addr,
+                    "session_id": rec.session_id,
+                    "last_model": rec.last_model,
+                    "updated_ms": rec.updated_ms,
+                    "in_flight": in_flight,
+                    "in_flight_since_ms": active.as_ref().and_then(|a| a.get("started_ms").and_then(Value::as_u64)),
+                    "in_flight_sender": active.as_ref().and_then(|a| a.get("sender").and_then(Value::as_str)),
+                    "in_flight_trust": active.as_ref().and_then(|a| a.get("trust").and_then(Value::as_str)),
+                    "in_flight_preview": active.as_ref().and_then(|a| a.get("prompt_preview").and_then(Value::as_str)),
+                    "queued": active.as_ref().and_then(|a| a.get("queued").and_then(Value::as_u64)).unwrap_or(0),
+                    "message_count": stats.as_ref().map(|s| s.msgs),
+                    "history_chars": stats.as_ref().map(|s| s.chars),
+                    "usage": stats.and_then(|s| s.usage).or(rec.usage),
+                })
+            }
+            SessionCandidate::ActiveOnly { addr, active } => {
+                let started = active
+                    .get("started_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                json!({
+                    "addr": addr,
+                    "session_id": Value::Null,
+                    "last_model": Value::Null,
+                    "updated_ms": started,
+                    "in_flight": true,
+                    "in_flight_since_ms": started,
+                    "in_flight_sender": active.get("sender").and_then(Value::as_str),
+                    "in_flight_trust": active.get("trust").and_then(Value::as_str),
+                    "in_flight_preview": active.get("prompt_preview").and_then(Value::as_str),
+                    "queued": active.get("queued").and_then(Value::as_u64).unwrap_or(0),
+                    "message_count": Value::Null,
+                    "history_chars": Value::Null,
+                    "usage": Value::Null,
+                })
+            }
+        })
+        .collect();
 
     Ok(json!({
         "current_addr": current_addr,
@@ -342,7 +377,9 @@ pub(super) fn session_command_value(layout: &Layout, args: &[String]) -> Result<
 
 fn session_reset_value(layout: &Layout, args: &[String]) -> Result<Value> {
     let Some(raw_addr) = args.first() else {
-        return Err(Error::msg("usage: krill ctl session reset <addr>"));
+        return Err(Error::invalid_input(
+            "usage: krill ctl session reset <addr>",
+        ));
     };
     let addr = Address::try_new(raw_addr)?;
     let previous_sid = ThreadStore::new(layout.threads_dir()).reset_session(&addr)?;
@@ -355,14 +392,14 @@ fn session_reset_value(layout: &Layout, args: &[String]) -> Result<Value> {
 
 fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
     if args.len() < 2 {
-        return Err(Error::msg(
+        return Err(Error::invalid_input(
             "usage: krill ctl session compact <addr> <summary...>",
         ));
     }
     let addr = Address::try_new(&args[0])?;
     let summary = args[1..].join(" ");
     if summary.trim().is_empty() {
-        return Err(Error::msg("compact summary must be non-empty"));
+        return Err(Error::invalid_input("compact summary must be non-empty"));
     }
 
     let store = ThreadStore::new(layout.threads_dir());
@@ -377,7 +414,7 @@ fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
     }
     let prev_val: Option<Value> = prev_sid
         .as_deref()
-        .and_then(|sid| fs::read_to_string(session_file_for_id(layout, sid)).ok())
+        .and_then(|sid| fs::read_to_string(layout.session_path(sid)).ok())
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     if prev_sid.is_some() && prev_val.is_none() {
         return Err(Error::msg(format!(
@@ -388,13 +425,17 @@ fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
         .as_ref()
         .and_then(|v| v.get("system").and_then(Value::as_str))
         .map(str::to_string);
-    // Preserve wire format (Anthropic array content vs OpenAI string content) if detectable.
-    let is_anthropic = prev_val
-        .as_ref()
-        .and_then(|v| v.get("messages").and_then(Value::as_array))
-        .and_then(|arr| arr.first())
-        .and_then(|m| m.get("content"))
-        .is_some_and(Value::is_array);
+    // Prefer recorded engine kind over message-shape sniffing so empty Anthropic sessions format cleanly.
+    let is_anthropic = match prev.as_ref().and_then(|r| r.engine.as_deref()) {
+        Some("anthropic") => true,
+        Some("openai") => false,
+        _ => prev_val
+            .as_ref()
+            .and_then(|v| v.get("messages").and_then(Value::as_array))
+            .and_then(|arr| arr.first())
+            .and_then(|m| m.get("content"))
+            .is_some_and(Value::is_array),
+    };
 
     let checkpoint_user = "[Context checkpoint curated by agent; full verbatim history remains in L2 state/memory/events.jsonl.]";
     let messages = if is_anthropic {
@@ -409,11 +450,9 @@ fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
         ]
     };
 
-    // Always mint a fresh session_id so any running kernel picks up the compacted context cleanly
-    // without stale RAM cache collisions, while preserving the old session file for forensics.
     let new_sid = next_id("api");
     create_private_dirs(&layout.sessions_dir())?;
-    let new_path = session_file_for_id(layout, &new_sid);
+    let new_path = layout.session_path(&new_sid);
     write_json_atomic(
         &new_path,
         &json!({
@@ -431,20 +470,21 @@ fn session_compact_value(layout: &Layout, args: &[String]) -> Result<Value> {
         updated_ms: now_ms(),
         usage: prev.as_ref().and_then(|r| r.usage.clone()),
         revision: next_rev,
-        engine: prev.and_then(|r| r.engine),
+        engine: prev.as_ref().and_then(|r| r.engine.clone()),
+        prompt_hash: prev.and_then(|r| r.prompt_hash),
     })?;
     Ok(json!({
         "compacted": true,
         "addr": addr,
         "previous_session_id": prev_sid,
         "session_id": new_sid,
-        "summary_chars": summary.len(),
+        "summary_chars": summary.chars().count(),
     }))
 }
 
 fn session_fork_value(layout: &Layout, args: &[String]) -> Result<Value> {
     if args.len() != 2 {
-        return Err(Error::msg(
+        return Err(Error::invalid_input(
             "usage: krill ctl session fork <src-addr> <dst-addr>",
         ));
     }
@@ -458,25 +498,25 @@ fn session_fork_value(layout: &Layout, args: &[String]) -> Result<Value> {
         .session_id
         .as_deref()
         .ok_or_else(|| Error::msg(format!("source thread {src_addr} has no active session")))?;
-    let src_path = session_file_for_id(layout, src_sid);
+    let src_path = layout.session_path(src_sid);
     let raw = fs::read_to_string(&src_path).map_err(|err| {
         Error::io(
             format!("reading source session {}", src_path.display()),
             err,
         )
     })?;
-    let mut payload: Value = serde_json::from_str(&raw)?;
+    let mut payload: Value = serde_json::from_str(&raw)
+        .map_err(|err| Error::json(format!("parsing {}", src_path.display()), err))?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("forked_from".into(), json!(src_sid));
         obj.insert("forked_from_addr".into(), json!(src_addr));
         obj.insert("forked_ms".into(), json!(now_ms()));
-        // Reset cumulative usage on the fork so summing thread usage never double-counts parent spend.
         obj.remove("usage");
     }
 
     let new_sid = next_id("api");
     create_private_dirs(&layout.sessions_dir())?;
-    write_json_atomic(&session_file_for_id(layout, &new_sid), &payload)?;
+    write_json_atomic(&layout.session_path(&new_sid), &payload)?;
     let dst_prev = store.load(&dst_addr)?;
     let next_rev = dst_prev
         .as_ref()
@@ -489,6 +529,7 @@ fn session_fork_value(layout: &Layout, args: &[String]) -> Result<Value> {
         usage: None,
         revision: next_rev,
         engine: src_rec.engine,
+        prompt_hash: src_rec.prompt_hash,
     })?;
     Ok(json!({
         "forked": true,
@@ -505,15 +546,15 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--tail" if i + 1 < args.len() => {
-                tail = args[i + 1]
+            "--tail" => {
+                let val = next_flag_value(args, &mut i, "--tail")?;
+                tail = val
                     .parse::<usize>()
-                    .map_err(|_| Error::msg("--tail must be a positive integer"))?
+                    .map_err(|_| Error::invalid_input("--tail must be a positive integer"))?
                     .clamp(1, 200);
-                i += 2;
             }
             other if other.starts_with('-') => {
-                return Err(Error::msg(format!(
+                return Err(Error::invalid_input(format!(
                     "unknown session option: {other}\nusage: krill ctl session <addr|session_id> [--tail N]"
                 )));
             }
@@ -521,7 +562,7 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
                 if target.is_none() {
                     target = Some(other.to_string());
                 } else {
-                    return Err(Error::msg(
+                    return Err(Error::invalid_input(
                         "usage: krill ctl session <addr|session_id> [--tail N]",
                     ));
                 }
@@ -530,20 +571,26 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
         }
     }
     let Some(query) = target else {
-        return Err(Error::msg(
+        return Err(Error::invalid_input(
             "usage: krill ctl session <addr|session_id> [--tail N] | reset <addr> | compact <addr> <summary> | fork <src> <dst>",
         ));
     };
 
-    let stored = ThreadStore::new(layout.threads_dir()).list()?;
-    let matched_thread = stored
-        .into_iter()
-        .find(|t| t.addr.as_str() == query || t.session_id.as_deref() == Some(query.as_str()));
+    let thread_store = ThreadStore::new(layout.threads_dir());
+    // Direct O(1) lookup when `query` is an address before falling back to scanning all threads by session_id.
+    let matched_thread = if let Ok(addr) = Address::try_new(&query) {
+        thread_store.load(&addr).ok().flatten()
+    } else {
+        None
+    }
+    .or_else(|| {
+        thread_store.list().ok().and_then(|all| {
+            all.into_iter()
+                .find(|t| t.session_id.as_deref() == Some(query.as_str()))
+        })
+    });
 
-    let ready_pid = fs::read_to_string(layout.ready_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("pid").and_then(Value::as_u64));
+    let ready_pid = live_ready_snapshot(layout).map(|(p, _)| p);
     let active_turns = read_active_turns(layout, ready_pid);
 
     let resolved_addr = matched_thread
@@ -561,7 +608,7 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
         .as_ref()
         .and_then(|t| t.session_id.clone())
         .or_else(|| {
-            let candidate = session_file_for_id(layout, &query);
+            let candidate = layout.session_path(&query);
             candidate.is_file().then(|| query.clone())
         });
 
@@ -573,7 +620,7 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
 
     let session_json: Option<(usize, Value)> = resolved_sid
         .as_deref()
-        .and_then(|sid| fs::read_to_string(session_file_for_id(layout, sid)).ok())
+        .and_then(|sid| fs::read_to_string(layout.session_path(sid)).ok())
         .and_then(|raw| {
             let len = raw.len();
             serde_json::from_str::<Value>(&raw).ok().map(|v| (len, v))
@@ -585,7 +632,7 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
         .or_else(|| matched_thread.as_ref().and_then(|t| t.usage.clone()));
     let (transcript_total, transcript) = session_json
         .as_ref()
-        .and_then(|(_, v)| v.get("messages").and_then(Value::as_array).cloned())
+        .and_then(|(_, v)| v.get("messages").and_then(Value::as_array))
         .map(|msgs| {
             let total = msgs.len();
             let start = total.saturating_sub(tail);
@@ -620,9 +667,9 @@ fn session_detail_value(layout: &Layout, args: &[String]) -> Result<Value> {
     }))
 }
 
+/// Read the last `tail` JSONL records matching `addr` by scanning fixed 64 KiB chunks backward
+/// from EOF (zero overlapping re-reads, O(chunk) RAM regardless of `events.jsonl` size).
 fn read_recent_events_for_addr(layout: &Layout, addr: &str, tail: usize) -> Vec<Value> {
-    use std::io::{Read, Seek, SeekFrom};
-
     if tail == 0 {
         return Vec::new();
     }
@@ -632,57 +679,81 @@ fn read_recent_events_for_addr(layout: &Layout, addr: &str, tail: usize) -> Vec<
     let Ok(meta) = file.metadata() else {
         return Vec::new();
     };
-    let len = meta.len();
-    if len == 0 {
+    let mut pos = meta.len();
+    if pos == 0 {
         return Vec::new();
     }
-    // Seek backward in doubling windows from EOF so multi-day L2 logs stay O(tail) instead of O(total).
-    let mut window: u64 = 256 * 1024;
-    loop {
-        let start = len.saturating_sub(window);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            return Vec::new();
+    let needle = serde_json::to_string(addr).unwrap_or_else(|_| format!("\"{addr}\""));
+    let mut found: VecDeque<Value> = VecDeque::with_capacity(tail);
+    let mut carry: Vec<u8> = Vec::new();
+
+    while pos > 0 && found.len() < tail {
+        let to_read = usize::try_from(pos.min(TAIL_SCAN_CHUNK_BYTES as u64)).unwrap_or(0);
+        pos -= to_read as u64;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            break;
         }
-        let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
-            return Vec::new();
+        let mut chunk = vec![0u8; to_read];
+        if file.read_exact(&mut chunk).is_err() {
+            break;
         }
-        let text = String::from_utf8_lossy(&buf);
-        let slice = if start > 0 {
-            match text.find('\n') {
-                Some(idx) => &text[idx + 1..],
-                None => "",
-            }
-        } else {
-            text.as_ref()
-        };
-        let mut ring: VecDeque<Value> = VecDeque::with_capacity(tail);
-        for line in slice.lines() {
-            if !line.contains(addr) {
+        if !carry.is_empty() {
+            chunk.extend_from_slice(&carry);
+            carry.clear();
+        }
+        let mut slice: &[u8] = &chunk;
+        if pos > 0 {
+            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                carry.extend_from_slice(&slice[..nl]);
+                slice = &slice[nl + 1..];
+            } else {
+                carry = chunk;
                 continue;
             }
-            let Ok(val) = serde_json::from_str::<Value>(line) else {
+        }
+        for raw_line in slice.rsplit(|&b| b == b'\n') {
+            if raw_line.is_empty() {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(raw_line) else {
                 continue;
             };
-            if val.get("addr").and_then(Value::as_str) == Some(addr) {
-                if ring.len() == tail {
-                    ring.pop_front();
+            if !line.contains(&needle) {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(line) {
+                if val.get("addr").and_then(Value::as_str) == Some(addr) {
+                    found.push_front(val);
+                    if found.len() >= tail {
+                        break;
+                    }
                 }
-                ring.push_back(val);
             }
         }
-        if ring.len() >= tail || start == 0 {
-            return ring.into_iter().collect();
-        }
-        window = window.saturating_mul(4).min(len);
     }
+    if found.len() < tail && !carry.is_empty() {
+        if let Ok(line) = std::str::from_utf8(&carry) {
+            if line.contains(&needle) {
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    if val.get("addr").and_then(Value::as_str) == Some(addr) {
+                        found.push_front(val);
+                    }
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 fn latest_thread_model(layout: &Layout) -> Option<String> {
     let entries = fs::read_dir(layout.threads_dir()).ok()?;
     let mut best: Option<(u64, String)> = None;
     for entry in entries.flatten() {
-        let Ok(raw) = fs::read_to_string(entry.path()) else {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
@@ -697,32 +768,6 @@ fn latest_thread_model(layout: &Layout) -> Option<String> {
         }
     }
     best.map(|(_, m)| m)
-}
-
-/// Extract ONLY key names from `.env` (never values — zero secret leakage).
-fn read_env_key_names(path: &Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut keys = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((key, _)) = trimmed.split_once('=') {
-            let k = key.trim();
-            if !k.is_empty()
-                && k.chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            {
-                keys.push(k.to_string());
-            }
-        }
-    }
-    keys.sort();
-    keys.dedup();
-    keys
 }
 
 fn summarize_workers(layout: &Layout) -> Value {
@@ -747,4 +792,47 @@ fn summarize_workers(layout: &Layout) -> Value {
         }
     }
     json!({ "running": running, "blocked": blocked, "total": total })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{EventKind, LogDirection, NewMemoryEntry};
+
+    #[test]
+    fn read_recent_events_backward_chunk_scan_returns_exact_chronological_tail() {
+        let dir = std::env::temp_dir().join(format!("krill-introspect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let layout = Layout::new(dir.clone());
+        layout.ensure_dirs().expect("dirs");
+        let log = EventLog::open(layout.event_log_path());
+        let a1 = Address::try_new("cli:a1").expect("a1");
+        let a2 = Address::try_new("cli:a2").expect("a2");
+        let filler = "z".repeat(4_000);
+        for i in 0..40u64 {
+            let target = if i % 4 == 0 { &a1 } else { &a2 };
+            log.append(NewMemoryEntry {
+                addr: target,
+                direction: LogDirection::In,
+                kind: EventKind::Message,
+                sender: "u",
+                trust: None,
+                session_id: None,
+                model: None,
+                text: &format!("msg-{i}-{filler}"),
+                ts_ms: 1_000 + i,
+            })
+            .expect("append");
+        }
+        let tail = read_recent_events_for_addr(&layout, "cli:a1", 3);
+        assert_eq!(tail.len(), 3);
+        let texts: Vec<&str> = tail
+            .iter()
+            .filter_map(|v| v.get("text").and_then(Value::as_str))
+            .collect();
+        assert!(texts[0].starts_with("msg-28-"));
+        assert!(texts[1].starts_with("msg-32-"));
+        assert!(texts[2].starts_with("msg-36-"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

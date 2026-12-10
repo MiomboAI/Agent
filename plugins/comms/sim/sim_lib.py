@@ -19,6 +19,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from krill_plugin import atomic_write_json, ensure_private_dir, now_ms
 from slack_lib import (
     SlackTarget,
     _MENTION_RE,
+    is_silence_text,
     parse_slack_addr,
     plan_post,
     route_slack_event,
@@ -143,6 +145,7 @@ class SimWorkspace:
             or os.environ.get("SIM_BOT_USER_ID", "").strip()
             or DEFAULT_BOT_USER_ID
         )
+        self._ch_lock = threading.Lock()
         for d in (self.sim_dir, self.wire_in_dir, self.channels_dir, self.attachments_dir):
             ensure_private_dir(d)
         if not self.roster_path.is_file():
@@ -191,7 +194,8 @@ class SimWorkspace:
             "text": str(event.get("text") or ""),
             "ts_ms": now_ms(),
         }
-        _append_jsonl(self.channels_dir / _safe_channel_file(channel), record)
+        with self._ch_lock:
+            _append_jsonl(self.channels_dir / _safe_channel_file(channel), record)
 
     def deliver_rendered(
         self,
@@ -211,6 +215,17 @@ class SimWorkspace:
             stripped = strip_allowlisted_bot_mentions(text_for_plan, bot_allowlist)
             mentions_stripped = stripped != text_for_plan
             text_for_plan = stripped
+
+        if is_silence_text(text_for_plan):
+            self.record_audit(
+                "outbound_empty",
+                source=source,
+                addr=addr,
+                channel=target.channel,
+                thread_ts=target.thread_ts,
+                raw_text=raw_text,
+            )
+            return {"posted": False, "plan_kind": "empty"}
 
         plan = plan_post(text_for_plan)
         kind = plan["kind"]
@@ -255,49 +270,50 @@ class SimWorkspace:
         ch_path = self.channels_dir / _safe_channel_file(target.channel)
         now = now_ms()
         if stream_id:
-            rows = _read_jsonl(ch_path)
-            existing_idx = next(
-                (i for i in range(len(rows) - 1, -1, -1) if rows[i].get("stream_id") == stream_id),
-                None,
-            )
-            if existing_idx is not None:
-                prev = rows[existing_idx]
-                updates = int(prev.get("stream_updates") or 0) + 1
-                prev.update({
-                    "raw_text": raw_text,
-                    "plan_kind": kind,
-                    "text": rendered_text,
-                    "blocks": blocks,
-                    "chunks": chunks,
-                    "chunk_count": len(chunks),
-                    "attachment_file": attachment_file,
-                    "reply_to_bot": reply_to_bot,
-                    "mentions_stripped": mentions_stripped,
-                    "partial": partial,
-                    "stream_updates": updates,
-                    "updated_ms": now,
-                })
-                payload_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
-                tmp = ch_path.parent / f".{ch_path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp"
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                try:
-                    os.write(fd, payload_lines.encode("utf-8"))
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                os.replace(tmp, ch_path)
-                self.record_audit(
-                    "stream_update" if partial else "stream_finalize",
-                    source=source,
-                    addr=addr,
-                    channel=target.channel,
-                    stream_id=stream_id,
-                    ts=prev.get("ts"),
-                    plan_kind=kind,
-                    stream_updates=updates,
+            with self._ch_lock:
+                rows = _read_jsonl(ch_path)
+                existing_idx = next(
+                    (i for i in range(len(rows) - 1, -1, -1) if rows[i].get("stream_id") == stream_id),
+                    None,
                 )
-                return {
-                    "posted": True,
+                if existing_idx is not None:
+                    prev = rows[existing_idx]
+                    updates = int(prev.get("stream_updates") or 0) + 1
+                    prev.update({
+                        "raw_text": raw_text,
+                        "plan_kind": kind,
+                        "text": rendered_text,
+                        "blocks": blocks,
+                        "chunks": chunks,
+                        "chunk_count": len(chunks),
+                        "attachment_file": attachment_file,
+                        "reply_to_bot": reply_to_bot,
+                        "mentions_stripped": mentions_stripped,
+                        "partial": partial,
+                        "stream_updates": updates,
+                        "updated_ms": now,
+                    })
+                    payload_lines = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
+                    tmp = ch_path.parent / f".{ch_path.name}.{os.getpid()}.{secrets.token_hex(3)}.tmp"
+                    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        os.write(fd, payload_lines.encode("utf-8"))
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp, ch_path)
+                    self.record_audit(
+                        "stream_update" if partial else "stream_finalize",
+                        source=source,
+                        addr=addr,
+                        channel=target.channel,
+                        stream_id=stream_id,
+                        ts=prev.get("ts"),
+                        plan_kind=kind,
+                        stream_updates=updates,
+                    )
+                    return {
+                        "posted": True,
                     "ts": prev.get("ts"),
                     "plan_kind": kind,
                     "chunk_count": len(chunks),

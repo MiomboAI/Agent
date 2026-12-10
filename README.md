@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Minimal, self-modifiable personal agent harness — designed for the model of the future.</strong><br>
-  2.3 MB Rust binary (4 crates, zero Tokio) &middot; filesystem bus &middot; $0-ingest memory &middot; stdlib Python plugins
+  2.3 MB Rust binary (5 crates, zero Tokio) &middot; filesystem bus &middot; $0-ingest memory &middot; stdlib Python plugins
 </p>
 
 <p align="center">
@@ -67,16 +67,18 @@ All runs use **DeepSeek Direct (`deepseek-reasoner`)** in isolated sandboxes/con
 | Metric | Krill (Rust) | Freehand (Python) | Delta |
 | :--- | :---: | :---: | :---: |
 | **Cold boot** | **2.6 ms** | 82.3 ms | **32× faster** |
-| **Peak RAM (warm ping)** | **4.04 MB** | 29.04 MB | **7.2× less RAM** |
-| **Peak RAM (10-step `bash`)** | **4.33 MB** | 35.61 MB | **8.2× less RAM** |
-| **Peak RAM (150-turn history)** | **6.70 MB** | 33.55 MB | **5.0× less RAM** |
-| **Warm 1-turn ping** | **3.34 ms** | 8.05 ms | **2.4× faster** |
-| **10-step `bash` loop** | **30.2 ms** (`3.02 ms/step`) | 139.8 ms (`13.98 ms/step`) | **4.6× faster** |
-| **4× 200 ms parallel `bash`** | **412.9 ms** | 1,076.5 ms | **2.6× faster** |
-| **1.5 MB stdout tail capture** | **30.8 ms** (`4.29 MB`) | 49.7 ms (`33.50 MB`) | **1.6× faster, 7.8× less RAM** |
-| **10× control CLI (`ctl`)** | **19.6 ms** | 146.6 ms | **7.5× faster** |
-| **Base wire prompt** | **2.45 KB** | 3.11 KB | **−21% smaller** |
-| **HTTPS keep-alive** | Persistent TLS pool | Fresh TLS/step (`+12.6 ms`) | **Zero re-handshake** |
+| **Idle CPU (3s)** | **0.00%** (`inotify`/`kqueue`) | — | **Zero idle polling** |
+| **Peak RAM (warm ping)** | **4.16 MB** | 29.40 MB | **7.1× less RAM** |
+| **Peak RAM (10-step `bash`)** | **4.43 MB** | 35.76 MB | **8.1× less RAM** |
+| **Peak RAM (150-turn history)** | **6.72 MB** | 34.00 MB | **5.1× less RAM** |
+| **Warm 1-turn ping** | **1.18 ms** | 8.29 ms | **7.0× faster** |
+| **10-step `bash` loop** | **35.7 ms** (`3.57 ms/step`) | 140.3 ms (`14.03 ms/step`) | **3.9× faster** |
+| **4× 200 ms parallel `bash`** | **414.2 ms** | 1,075.5 ms | **2.6× faster** |
+| **1.5 MB stdout tail capture** | **30.8 ms** (`4.33 MB`) | 49.7 ms (`33.50 MB`) | **1.6× faster, 7.7× less RAM** |
+| **10× control CLI (`ctl`)** | **12.3 ms** (`1.23 ms/call`) | 146.6 ms | **11.9× faster** |
+| **16-address fan-out** | **26.8 ms** (`4.95 MB`) | — | **Lock-free parallel** |
+| **Base wire prompt** | **2.51 KB** | 3.11 KB | **−19% smaller** |
+| **HTTP/1.1 keep-alive** | **1 socket / 5 chunked SSE turns** | Fresh TLS/step (`+12.6 ms`) | **Zero re-handshake** |
 
 ## Quick Start
 

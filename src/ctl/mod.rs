@@ -12,9 +12,11 @@ pub use ops::trigger_reload;
 
 use crate::error::{Error, Result};
 use crate::store::{
-    discover_tool_plugins, find_plugin, find_tool_plugin, Address, Layout, PluginKind, TimerStore,
+    discover_tool_plugins, find_plugin, find_tool_plugin, is_safe_identifier, Address, Layout,
+    PluginInfo, PluginKind, TimerStore,
 };
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -22,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Result of dispatching one `krill ctl <args...>` invocation.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtlDispatch {
     /// Executed directly in-process with formatted output (zero subprocess forks).
     InProcess(String),
@@ -47,10 +49,14 @@ pub fn dispatch_ctl(
     default_agent_addr: Option<&str>,
 ) -> Result<CtlDispatch> {
     let Some((cmd, rest)) = args.split_first() else {
-        return Err(Error::msg(ctl_usage(layout)));
+        let tools = discover_tool_plugins(layout);
+        return Err(Error::invalid_input(ctl_usage(&tools)));
     };
     match cmd.as_str() {
-        "-h" | "--help" | "help" => Ok(CtlDispatch::InProcess(ctl_usage(layout))),
+        "-h" | "--help" | "help" => {
+            let tools = discover_tool_plugins(layout);
+            Ok(CtlDispatch::InProcess(ctl_usage(&tools)))
+        }
         "status" => Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
             &introspect::status_value(layout, default_agent_addr),
         )?)),
@@ -77,7 +83,7 @@ pub fn dispatch_ctl(
             let id = rest
                 .first()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| Error::msg("usage: krill ctl cancel-timer <id>"))?;
+                .ok_or_else(|| Error::invalid_input("usage: krill ctl cancel-timer <id>"))?;
             let removed = TimerStore::new(layout.timers_dir()).cancel(id)?;
             Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
                 &json!({ "removed": removed }),
@@ -103,7 +109,9 @@ pub fn dispatch_ctl(
         )?)),
         "send" => {
             if rest.len() < 2 {
-                return Err(Error::msg("usage: krill ctl send <addr> <text...>"));
+                return Err(Error::invalid_input(
+                    "usage: krill ctl send <addr> <text...>",
+                ));
             }
             let addr = Address::try_new(&rest[0])?;
             let mut plugin_args = vec!["send".to_string(), addr.to_string()];
@@ -112,7 +120,7 @@ pub fn dispatch_ctl(
         }
         "read" => {
             let Some(raw) = rest.first() else {
-                return Err(Error::msg(
+                return Err(Error::invalid_input(
                     "usage: krill ctl read <addr> [--limit N] [--cursor C]",
                 ));
             };
@@ -125,23 +133,25 @@ pub fn dispatch_ctl(
             let plugin = rest
                 .first()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| Error::msg("usage: krill ctl who <plugin>"))?;
+                .ok_or_else(|| Error::invalid_input("usage: krill ctl who <plugin>"))?;
             resolve_comms_ctl(layout, plugin, vec!["who".to_string()])
         }
         "comms" => {
             let Some((plugin, plugin_args)) = rest.split_first() else {
-                return Err(Error::msg("usage: krill ctl comms <plugin> <args...>"));
+                return Err(Error::invalid_input(
+                    "usage: krill ctl comms <plugin> <args...>",
+                ));
             };
             resolve_comms_ctl(layout, plugin, plugin_args.to_vec())
         }
         other => {
+            if let Some(ctl) = find_tool_plugin(layout, other, "ctl") {
+                return Ok(CtlDispatch::Plugin {
+                    program: ctl,
+                    args: rest.to_vec(),
+                });
+            }
             if is_valid_tool_name(other) {
-                if let Some(ctl) = find_tool_plugin(layout, other, "ctl") {
-                    return Ok(CtlDispatch::Plugin {
-                        program: ctl,
-                        args: rest.to_vec(),
-                    });
-                }
                 if let Some(non_exec) = find_non_executable_tool_ctl(layout, other) {
                     return Err(Error::msg(format!(
                         "tool plugin {other:?} entrypoint {} is not executable (run: chmod +x {})",
@@ -150,16 +160,17 @@ pub fn dispatch_ctl(
                     )));
                 }
             }
-            let hint = suggest_tool_plugin_for_subcommand(layout, other)
+            let tools = discover_tool_plugins(layout);
+            let hint = suggest_tool_plugin_for_subcommand(&tools, other)
                 .map(|plugin| {
                     format!(
                         "\nhint: `{other}` is a command of tool plugin `{plugin}` — try: `krill ctl {plugin} {other} ...`"
                     )
                 })
                 .unwrap_or_default();
-            Err(Error::msg(format!(
+            Err(Error::invalid_input(format!(
                 "unknown ctl subcommand: {other}{hint}\n\n{}",
-                ctl_usage(layout)
+                ctl_usage(&tools)
             )))
         }
     }
@@ -180,6 +191,19 @@ pub fn run_ctl(layout: &Layout, args: &[String]) -> Result<()> {
     }
 }
 
+pub(super) fn next_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<&'a str> {
+    if *i + 1 >= args.len() {
+        return Err(Error::invalid_input(format!("{flag} requires a value")));
+    }
+    let val = args[*i + 1].as_str();
+    *i += 2;
+    Ok(val)
+}
+
 fn resolve_comms_ctl(layout: &Layout, plugin_name: &str, args: Vec<String>) -> Result<CtlDispatch> {
     let plugin = find_plugin(layout, PluginKind::Comms, plugin_name)?;
     let ctl = plugin.entrypoint("ctl").ok_or_else(|| {
@@ -191,11 +215,7 @@ fn resolve_comms_ctl(layout: &Layout, plugin_name: &str, args: Vec<String>) -> R
 }
 
 fn is_valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && !matches!(name, "engines" | "comms" | "lib")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    is_safe_identifier(name) && !matches!(name, "engines" | "comms" | "lib")
 }
 
 fn exec_plugin_ctl(layout: &Layout, ctl: &Path, args: &[String]) -> Result<()> {
@@ -235,18 +255,21 @@ fn find_non_executable_tool_ctl(layout: &Layout, name: &str) -> Option<PathBuf> 
     None
 }
 
-fn suggest_tool_plugin_for_subcommand(layout: &Layout, subcmd: &str) -> Option<String> {
-    for plugin in discover_tool_plugins(layout) {
+fn suggest_tool_plugin_for_subcommand<'a>(
+    tools: &'a [PluginInfo],
+    subcmd: &str,
+) -> Option<&'a str> {
+    for plugin in tools {
         if let Some(cmds) = plugin.manifest.get("commands").and_then(Value::as_array) {
             if cmds.iter().any(|c| c.as_str() == Some(subcmd)) {
-                return Some(plugin.name);
+                return Some(plugin.name.as_str());
             }
         }
     }
     None
 }
 
-fn ctl_usage(layout: &Layout) -> String {
+fn ctl_usage(tools: &[PluginInfo]) -> String {
     let mut out = String::from(
         "Usage: krill ctl <command>\n\
          Commands:\n  \
@@ -272,7 +295,6 @@ fn ctl_usage(layout: &Layout) -> String {
            reload                                            Trigger graceful kernel reload\n  \
            promote <bin> [--addr A] [--note N] [--no-reload] Verify, stage binary and reload under Layer 0",
     );
-    let tools = discover_tool_plugins(layout);
     if !tools.is_empty() {
         out.push_str("\nTool plugins (`krill ctl <tool> <cmd>`):");
         for plugin in tools {
@@ -288,9 +310,9 @@ fn ctl_usage(layout: &Layout) -> String {
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or("tool plugin");
-                out.push_str(&format!("\n  {:<16} {desc}", plugin.name));
+                let _ = write!(out, "\n  {:<16} {desc}", plugin.name);
             } else {
-                out.push_str(&format!("\n  {:<16} {}", plugin.name, cmds.join(" | ")));
+                let _ = write!(out, "\n  {:<16} {}", plugin.name, cmds.join(" | "));
             }
         }
     }

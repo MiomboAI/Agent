@@ -1,6 +1,6 @@
 //! Integration tests for the file-spool kernel, 3-tier Bitter-Lesson memory, timers, and plugins.
 
-use krill::engine::{Engine, MockEngine, PluginEngine, TurnResult};
+use krill::engine::{Engine, InterruptMask, MockEngine, PluginEngine, TurnRequest, TurnResult};
 use krill::kernel::{run_kernel, KernelExit};
 use krill::store::{
     create_private_dirs, next_id, now_ms, Address, Event, EventKind, InboxSpool, Layout, Outbound,
@@ -1009,6 +1009,7 @@ fn self_compaction_survives_turn_end_torn_log_recovers_seq_and_skills_reload_liv
             usage: None,
             revision: 0,
             engine: Some("claude".into()),
+            prompt_hash: None,
         })
         .expect("save cli thread");
     let err = dispatch_ctl(
@@ -1307,6 +1308,136 @@ fn kernel_suppresses_ambient_quota_dedups_repeated_failures_and_normalizes_silen
     assert!(final_replies[1].text.contains("401 unauthorized"));
     assert_eq!(final_replies[2].text, "Back online and fixed.");
     assert_eq!(final_replies[3].text, "Quota exceeded after recovery.");
+
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+/// Regression test: an owner `EventKind::Message` arriving while a background `EventKind::Signal`
+/// turn (returning `NO_UPDATE`) is in-flight must NEVER be steered/swallowed into the signal turn.
+#[test]
+fn signal_turn_returning_no_update_never_swallows_queued_owner_message() {
+    struct SteerCapableSignalEngine {
+        signal_started: Arc<AtomicBool>,
+        owner_queued: Arc<AtomicBool>,
+        prompts_seen: Arc<Mutex<Vec<String>>>,
+        steers_during_signal: Arc<AtomicUsize>,
+    }
+
+    impl Engine for SteerCapableSignalEngine {
+        fn supports_steer(&self) -> bool {
+            true
+        }
+
+        fn run_turn(&self, req: &TurnRequest<'_>) -> krill::error::Result<TurnResult> {
+            self.prompts_seen
+                .lock()
+                .expect("prompts")
+                .push(req.prompt.to_string());
+            if req.prompt.contains("[signal from") {
+                self.signal_started.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !self.owner_queued.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Even if the engine aggressively asks for CancelOrSteer during a Signal turn,
+                // the kernel MUST enforce CancelOnly and keep the owner's Message queued!
+                if let Some(poll) = req.poll_interrupt {
+                    if poll(InterruptMask::CancelOrSteer).is_some() {
+                        self.steers_during_signal.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                Ok(TurnResult {
+                    response: "NO_UPDATE".into(),
+                    session_id: Some("sess-sig".into()),
+                    served_model: Some("mock".into()),
+                    usage: None,
+                })
+            } else {
+                Ok(TurnResult {
+                    response: "OWNER_MESSAGE_ANSWERED".into(),
+                    session_id: Some("sess-sig".into()),
+                    served_model: Some("mock".into()),
+                    usage: None,
+                })
+            }
+        }
+    }
+
+    let layout = temp_layout("signal-no-swallow");
+    let signal_started = Arc::new(AtomicBool::new(false));
+    let owner_queued = Arc::new(AtomicBool::new(false));
+    let prompts_seen = Arc::new(Mutex::new(Vec::new()));
+    let steers_during_signal = Arc::new(AtomicUsize::new(0));
+    let engine = Arc::new(SteerCapableSignalEngine {
+        signal_started: Arc::clone(&signal_started),
+        owner_queued: Arc::clone(&owner_queued),
+        prompts_seen: Arc::clone(&prompts_seen),
+        steers_during_signal: Arc::clone(&steers_during_signal),
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    let spool = InboxSpool::new(layout.inbox_dir());
+    let addr = Address::try_new("cli:sigtest").expect("addr");
+    spool
+        .push(&Event {
+            id: "sig-1".into(),
+            addr: addr.clone(),
+            kind: EventKind::Signal,
+            sender: "timer".into(),
+            trust: Some(TrustTier::Owner),
+            text: "scheduled check".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push signal");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !signal_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        signal_started.load(Ordering::SeqCst),
+        "signal turn never started"
+    );
+
+    // Push real owner Message while Signal turn is actively running!
+    spool
+        .push(&Event {
+            id: "msg-owner-1".into(),
+            addr: addr.clone(),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
+            text: "Are we clear to close books?".into(),
+            ts_ms: now_ms() + 1,
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push owner message");
+    owner_queued.store(true, Ordering::SeqCst);
+
+    let replies = wait_outbox(&layout, "cli", 1, Duration::from_secs(5));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    assert_eq!(
+        steers_during_signal.load(Ordering::SeqCst),
+        0,
+        "kernel must never steer an owner Message into a background Signal turn"
+    );
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].text, "OWNER_MESSAGE_ANSWERED");
+    assert_eq!(prompts_seen.lock().expect("prompts").len(), 2);
 
     let _ = fs::remove_dir_all(layout.root());
 }

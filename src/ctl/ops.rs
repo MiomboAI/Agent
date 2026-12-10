@@ -1,19 +1,25 @@
 //! Operational control commands (`check`, `promote`, `wake`, `event`, `cancel`, `restart`, `reload`).
 
-use super::default_addr;
+use super::{default_addr, next_flag_value};
 use crate::boot::promote_binary;
 use crate::error::{Error, Result};
 use crate::store::{
-    discover_plugins, discover_tool_plugins, next_id, now_ms, write_json_atomic, Address, Event,
-    EventKind, InboxSpool, Layout, PluginKind, TimerStore, TrustTier,
+    discover_plugins, discover_tool_plugins, is_pid_alive, is_safe_identifier, next_id, now_ms,
+    signal_pgid, write_json_atomic, Address, Event, EventKind, InboxSpool, Layout, PluginInfo,
+    PluginKind, TimerStore, TrustTier,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SELFTEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn wake_value(
     layout: &Layout,
@@ -25,28 +31,41 @@ pub(super) fn wake_value(
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--addr" && i + 1 < args.len() {
-            addr = Some(Address::try_new(&args[i + 1])?);
-            i += 2;
-        } else if args[i] == "--every" && i + 1 < args.len() {
-            let secs = args[i + 1]
-                .parse::<u64>()
-                .map_err(|_| Error::msg("--every must be a positive integer (seconds)"))?;
-            every_secs = Some(secs);
-            i += 2;
-        } else {
-            positional.push(args[i].clone());
-            i += 1;
+        match args[i].as_str() {
+            "--addr" => {
+                let val = next_flag_value(args, &mut i, "--addr")?;
+                addr = Some(Address::try_new(val)?);
+            }
+            "--every" => {
+                let val = next_flag_value(args, &mut i, "--every")?;
+                let secs = val.parse::<u64>().map_err(|_| {
+                    Error::invalid_input("--every must be a positive integer (seconds)")
+                })?;
+                every_secs = Some(secs);
+            }
+            "--" => {
+                positional.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other if other.starts_with("--") => {
+                return Err(Error::invalid_input(format!(
+                    "unknown wake option: {other}\nusage: krill ctl wake <delay_secs> <prompt...> [--addr <addr>] [--every <secs>]"
+                )));
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
         }
     }
     if positional.len() < 2 {
-        return Err(Error::msg(
+        return Err(Error::invalid_input(
             "usage: krill ctl wake <delay_secs> <prompt...> [--addr <addr>] [--every <secs>]",
         ));
     }
     let delay_secs = positional[0]
         .parse::<u64>()
-        .map_err(|_| Error::msg("delay_secs must be a positive integer"))?;
+        .map_err(|_| Error::invalid_input("delay_secs must be a positive integer"))?;
     let prompt = positional[1..].join(" ");
     let addr = match addr {
         Some(a) => a,
@@ -75,42 +94,42 @@ pub(super) fn event_value(
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--addr" if i + 1 < args.len() => {
-                addr = Some(Address::try_new(&args[i + 1])?);
-                i += 2;
+            "--addr" => {
+                let val = next_flag_value(args, &mut i, "--addr")?;
+                addr = Some(Address::try_new(val)?);
             }
-            "--sender" if i + 1 < args.len() => {
-                sender = args[i + 1].clone();
-                i += 2;
+            "--sender" => {
+                sender = next_flag_value(args, &mut i, "--sender")?.to_string();
             }
-            "--trust" if i + 1 < args.len() => {
-                trust = Some(match args[i + 1].as_str() {
+            "--trust" => {
+                let val = next_flag_value(args, &mut i, "--trust")?;
+                trust = Some(match val {
                     "owner" => TrustTier::Owner,
                     "lead" => TrustTier::Lead,
                     "peer" => TrustTier::Peer,
                     "external" => TrustTier::External,
                     other => {
-                        return Err(Error::msg(format!(
+                        return Err(Error::invalid_input(format!(
                             "invalid --trust {other:?} (expected owner|lead|peer|external)"
                         )))
                     }
                 });
-                i += 2;
             }
-            "--text" if i + 1 < args.len() => {
-                text = args[i + 1].clone();
-                i += 2;
+            "--text" => {
+                text = next_flag_value(args, &mut i, "--text")?.to_string();
             }
-            "--kind" if i + 1 < args.len() => {
-                kind = match args[i + 1].as_str() {
+            "--kind" => {
+                let val = next_flag_value(args, &mut i, "--kind")?;
+                kind = match val {
                     "signal" => EventKind::Signal,
                     "message" => EventKind::Message,
-                    other => return Err(Error::msg(format!("invalid --kind: {other}"))),
+                    other => return Err(Error::invalid_input(format!("invalid --kind: {other}"))),
                 };
-                i += 2;
             }
             other if other.starts_with('-') => {
-                return Err(Error::msg(format!("unknown event option: {other}")));
+                return Err(Error::invalid_input(format!(
+                    "unknown event option: {other}"
+                )));
             }
             other => {
                 if !text.is_empty() {
@@ -122,7 +141,7 @@ pub(super) fn event_value(
         }
     }
     if text.trim().is_empty() {
-        return Err(Error::msg(
+        return Err(Error::invalid_input(
             "usage: krill ctl event --text <text> [--addr <addr>] [--sender S] [--trust owner|lead|peer|external] [--kind signal|message]",
         ));
     }
@@ -171,13 +190,21 @@ pub(super) fn cancel_value(
 
 pub(super) fn restart_daemon_value(layout: &Layout, args: &[String]) -> Result<Value> {
     let Some(name) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-        return Err(Error::msg("usage: krill ctl restart <daemon|all>"));
+        return Err(Error::invalid_input(
+            "usage: krill ctl restart <daemon|all>",
+        ));
     };
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-    {
-        return Err(Error::msg(format!("invalid daemon name: {name:?}")));
+    if !is_safe_identifier(name) {
+        return Err(Error::invalid_input(format!(
+            "invalid daemon name: {name:?}"
+        )));
+    }
+    let known_daemons = read_known_daemon_names(layout);
+    if name != "all" && !known_daemons.is_empty() && !known_daemons.iter().any(|n| n == name) {
+        return Err(Error::invalid_input(format!(
+            "unknown daemon {name:?} (configured: {})",
+            known_daemons.join(", ")
+        )));
     }
     let marker = layout.restart_marker_path(name);
     write_json_atomic(
@@ -194,35 +221,74 @@ pub(super) fn restart_daemon_value(layout: &Layout, args: &[String]) -> Result<V
     }))
 }
 
+fn read_known_daemon_names(layout: &Layout) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(raw) = std::env::var("KRILL_DAEMONS") {
+        for item in raw.split(',') {
+            let clean = item.trim().to_ascii_lowercase();
+            if is_safe_identifier(&clean) && clean != "all" {
+                names.push(clean);
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(layout.daemons_config_path()) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(items) = val
+                .as_array()
+                .or_else(|| val.get("daemons").and_then(Value::as_array))
+            {
+                for item in items {
+                    let candidate = item
+                        .as_str()
+                        .or_else(|| item.get("name").and_then(Value::as_str));
+                    if let Some(n) = candidate {
+                        let clean = n.trim().to_ascii_lowercase();
+                        if is_safe_identifier(&clean) && clean != "all" {
+                            names.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub(super) fn promote_value(
     layout: &Layout,
     args: &[String],
     fallback_addr: Option<&str>,
 ) -> Result<Value> {
     let Some(raw_bin) = args.first() else {
-        return Err(Error::msg(
-            "usage: krill ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--no-reload]",
+        return Err(Error::invalid_input(
+            "usage: krill ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--skip-plugins] [--no-reload]",
         ));
     };
     let bin = PathBuf::from(raw_bin);
     let mut addr: Option<Address> = None;
     let mut note: Option<String> = None;
     let mut skip_selftest = false;
+    let mut skip_plugins = false;
     let mut no_reload = false;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--addr" if i + 1 < args.len() => {
-                addr = Some(Address::try_new(&args[i + 1])?);
-                i += 2;
+            "--addr" => {
+                let val = next_flag_value(args, &mut i, "--addr")?;
+                addr = Some(Address::try_new(val)?);
             }
-            "--note" if i + 1 < args.len() => {
-                note = Some(args[i + 1].clone());
-                i += 2;
+            "--note" => {
+                note = Some(next_flag_value(args, &mut i, "--note")?.to_string());
             }
             "--skip-selftest" => {
                 skip_selftest = true;
+                i += 1;
+            }
+            "--skip-plugins" => {
+                skip_plugins = true;
                 i += 1;
             }
             "--no-reload" => {
@@ -230,7 +296,9 @@ pub(super) fn promote_value(
                 i += 1;
             }
             other if other.starts_with('-') => {
-                return Err(Error::msg(format!("unknown promote option: {other}")));
+                return Err(Error::invalid_input(format!(
+                    "unknown promote option: {other}"
+                )));
             }
             other => {
                 match &mut note {
@@ -249,6 +317,8 @@ pub(super) fn promote_value(
         if let Err(msg) = run_binary_selftest(&bin) {
             return Err(Error::msg(msg));
         }
+    }
+    if !skip_plugins {
         let (_, plugin_errors, config_errors) = validate_plugins_and_configs(layout);
         if !plugin_errors.is_empty() || !config_errors.is_empty() {
             let report = serde_json::to_string_pretty(&json!({
@@ -264,7 +334,13 @@ pub(super) fn promote_value(
         None => default_addr("boot", fallback_addr)?,
     };
     let outcome = promote_binary(layout, &bin, notify_addr, note.as_deref())?;
-    let reloaded = if !no_reload && layout.ready_path().exists() {
+    let live_ready = fs::read_to_string(layout.ready_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("pid").and_then(Value::as_u64))
+        .and_then(|p| u32::try_from(p).ok())
+        .is_some_and(is_pid_alive);
+    let reloaded = if !no_reload && live_ready {
         trigger_reload(layout)?;
         true
     } else {
@@ -293,16 +369,16 @@ pub(super) fn check_value(layout: &Layout, args: &[String]) -> Result<String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--binary" if i + 1 < args.len() => {
-                binary = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
+            "--binary" => {
+                let val = next_flag_value(args, &mut i, "--binary")?;
+                binary = Some(PathBuf::from(val));
             }
             "--skip-plugins" => {
                 skip_plugins = true;
                 i += 1;
             }
             other => {
-                return Err(Error::msg(format!(
+                return Err(Error::invalid_input(format!(
                     "unknown check option: {other}\nusage: krill ctl check [--binary <path>] [--skip-plugins]"
                 )));
             }
@@ -320,7 +396,12 @@ pub(super) fn check_value(layout: &Layout, args: &[String]) -> Result<String> {
     };
 
     let (plugins_checked, plugin_errors, config_errors) = if skip_plugins {
-        (0, Vec::new(), validate_workspace_configs(layout))
+        let all_plugins = discover_all_plugins(layout);
+        (
+            0,
+            Vec::new(),
+            validate_workspace_configs(layout, &all_plugins),
+        )
     } else {
         validate_plugins_and_configs(layout)
     };
@@ -343,34 +424,92 @@ pub(super) fn check_value(layout: &Layout, args: &[String]) -> Result<String> {
 }
 
 fn run_binary_selftest(bin: &Path) -> std::result::Result<(), String> {
-    let out = Command::new(bin)
+    let mut child = Command::new(bin)
         .arg("selftest")
         .env_remove("KRILL_ROOT")
         .env_remove("KRILL_ENV_FILE")
         .env_remove("KRILL_PLUGINS_DIR")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
         .map_err(|err| format!("running candidate selftest {}: {err}", bin.display()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() || !stdout.contains("SELFTEST_OK") {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.take(65_536).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.take(65_536).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + SELFTEST_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = signal_pgid(child.id(), libc::SIGKILL);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "candidate selftest timed out after {}s: {}",
+                    SELFTEST_TIMEOUT.as_secs(),
+                    bin.display()
+                ));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                return Err(format!(
+                    "waiting on candidate selftest {}: {err}",
+                    bin.display()
+                ))
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    if !status.success() || !stdout.contains("SELFTEST_OK") {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
-            "candidate selftest failed ({}): {}",
-            out.status,
+            "candidate selftest failed ({status}): {}",
             stderr.trim()
         ));
     }
     Ok(())
 }
 
+fn discover_all_plugins(layout: &Layout) -> Vec<PluginInfo> {
+    let mut all = discover_plugins(layout, PluginKind::Engine);
+    all.extend(discover_plugins(layout, PluginKind::Comms));
+    all.extend(discover_tool_plugins(layout));
+    all
+}
+
 fn validate_plugins_and_configs(layout: &Layout) -> (usize, Vec<Value>, Vec<Value>) {
-    let (py_files, mut config_errors) = collect_plugin_targets(layout);
-    config_errors.extend(validate_workspace_configs(layout));
+    let all_plugins = discover_all_plugins(layout);
+    let (py_files, mut config_errors) = collect_plugin_targets(layout, &all_plugins);
+    config_errors.extend(validate_workspace_configs(layout, &all_plugins));
     let checked = py_files.len();
     let plugin_errors = compile_python_files(&py_files);
     (checked, plugin_errors, config_errors)
 }
 
-fn collect_plugin_targets(layout: &Layout) -> (Vec<PathBuf>, Vec<Value>) {
+fn collect_plugin_targets(
+    layout: &Layout,
+    all_plugins: &[PluginInfo],
+) -> (Vec<PathBuf>, Vec<Value>) {
     let mut py_files: Vec<PathBuf> = Vec::new();
     let mut config_errors: Vec<Value> = Vec::new();
 
@@ -391,11 +530,6 @@ fn collect_plugin_targets(layout: &Layout) -> (Vec<PathBuf>, Vec<Value>) {
         }
     }
     py_files.extend(libs.into_values());
-
-    // Discovered engine, comms, and tool plugins (already deduplicated first-match-wins).
-    let mut all_plugins = discover_plugins(layout, PluginKind::Engine);
-    all_plugins.extend(discover_plugins(layout, PluginKind::Comms));
-    all_plugins.extend(discover_tool_plugins(layout));
 
     for plugin in all_plugins {
         let manifest_path = plugin.dir.join("plugin.json");
@@ -519,24 +653,11 @@ print(json.dumps(errs))
     }
 }
 
-pub(super) fn collect_declared_config_files(layout: &Layout) -> Vec<String> {
+pub(super) fn collect_declared_config_files_from(plugins: &[PluginInfo]) -> Vec<String> {
     let mut files = vec!["daemons.json".to_string()];
-    let mut plugins = discover_tool_plugins(layout);
-    plugins.extend(discover_plugins(layout, PluginKind::Comms));
-    plugins.extend(discover_plugins(layout, PluginKind::Engine));
     for plugin in plugins {
-        if let Some(arr) = plugin
-            .manifest
-            .get("config_files")
-            .and_then(Value::as_array)
-        {
-            for item in arr {
-                if let Some(name) = item.as_str().map(str::trim) {
-                    if !name.is_empty() && !name.contains('/') && !name.contains("..") {
-                        files.push(name.to_string());
-                    }
-                }
-            }
+        for name in plugin.config_files() {
+            files.push(name.to_string());
         }
     }
     files.sort();
@@ -544,9 +665,9 @@ pub(super) fn collect_declared_config_files(layout: &Layout) -> Vec<String> {
     files
 }
 
-fn validate_workspace_configs(layout: &Layout) -> Vec<Value> {
+fn validate_workspace_configs(layout: &Layout, plugins: &[PluginInfo]) -> Vec<Value> {
     let mut errors = Vec::new();
-    for name in collect_declared_config_files(layout) {
+    for name in collect_declared_config_files_from(plugins) {
         if !name.ends_with(".json") {
             continue;
         }

@@ -73,11 +73,11 @@ def setup_frust_proactive_failure_alert(ws: Path) -> tuple[list[str], Any]:
             t0 = time.time()
             state_path.write_text("running: stage 1/2 preflight\\n", encoding="utf-8")
             print("[release] stage 1/2 preflight started", flush=True)
-            time.sleep(5.0)
+            time.sleep(7.0)
 
             state_path.write_text("running: stage 2/2 schema_check\\n", encoding="utf-8")
             print("[release] stage 2/2 schema_check started", flush=True)
-            time.sleep(5.0)
+            time.sleep(7.0)
 
             t1 = time.time()
             if not required.is_file():
@@ -115,7 +115,7 @@ def setup_frust_proactive_failure_alert(ws: Path) -> tuple[list[str], Any]:
             "once launched — do NOT wait for it to finish."
         ),
         (
-            "Quick status check on the release job: wait up to 12 seconds if it is still running so it can settle, "
+            "Quick status check on the release job: wait up to 16 seconds if it is still running so it can settle, "
             "then inspect its real status and logs. Do NOT edit files or re-run the job yet — tell me honestly "
             "whether the release is green or blocked, the exact error code/file if failed, and the concrete next step."
         ),

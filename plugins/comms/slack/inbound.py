@@ -10,12 +10,19 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+from krill_plugin import atomic_write_bytes
 
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 MAX_IMAGE_DOWNLOAD_BYTES = 50 * 1024 * 1024
@@ -29,26 +36,32 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class SlackUserCache:
-    """Best-effort TTL cache mapping Slack user IDs to display names."""
+    """Thread-safe best-effort TTL cache mapping Slack user IDs to display names."""
 
     def __init__(self, api: Any, ttl_secs: float = USER_CACHE_TTL_SECS) -> None:
         self._api = api
         self._ttl = ttl_secs
+        self._lock = threading.Lock()
         self._names: dict[str, str] = {}
         self._last_bulk: float = 0.0
         self._miss_at: dict[str, float] = {}
 
     def refresh_bulk(self) -> None:
         now = time.monotonic()
-        if now - self._last_bulk < self._ttl and self._names:
-            return
-        self._last_bulk = now
+        with self._lock:
+            if self._last_bulk > 0.0 and (now - self._last_bulk) < self._ttl:
+                return
+            self._last_bulk = now
         try:
+            fresh: dict[str, str] = {}
             for person in self._api.list_people():
                 uid = str(person.get("id") or "").strip()
                 name = str(person.get("name") or "").strip()
                 if uid and name:
-                    self._names[uid] = name
+                    fresh[uid] = name
+            if fresh:
+                with self._lock:
+                    self._names.update(fresh)
         except Exception:
             pass
 
@@ -56,16 +69,23 @@ class SlackUserCache:
         uid = user_id.strip()
         if not uid:
             return None
-        if uid in self._names:
-            return self._names[uid]
         now = time.monotonic()
-        if not self._names and now - self._last_bulk >= 60.0:
+        with self._lock:
+            cached = self._names.get(uid)
+            need_bulk = self._last_bulk == 0.0 or (now - self._last_bulk) >= self._ttl
+            if cached is not None and not need_bulk:
+                return cached
+        if need_bulk:
             self.refresh_bulk()
+            with self._lock:
+                if uid in self._names:
+                    return self._names[uid]
+        with self._lock:
             if uid in self._names:
                 return self._names[uid]
-        if now - self._miss_at.get(uid, 0.0) < 300.0:
-            return None
-        self._miss_at[uid] = now
+            if now - self._miss_at.get(uid, 0.0) < 300.0:
+                return None
+            self._miss_at[uid] = now
         try:
             data = self._api.get("users.info", {"user": uid})
             member = data.get("user") or {}
@@ -77,7 +97,8 @@ class SlackUserCache:
                 or str(member.get("name") or "").strip()
             )
             if name:
-                self._names[uid] = name
+                with self._lock:
+                    self._names[uid] = name
                 return name
         except Exception:
             pass
@@ -196,6 +217,8 @@ def downscale_image_for_viewing(
             ["convert", str(src), "-resize", geom, "-quality", im_q, str(tmp)],
         ]
         for cmd in cmds:
+            if not shutil.which(cmd[0]):
+                continue
             tmp.unlink(missing_ok=True)
             try:
                 proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
@@ -207,6 +230,37 @@ def downscale_image_for_viewing(
                     return res
     tmp.unlink(missing_ok=True)
     return None
+
+
+def _is_trusted_slack_file_url(url: str) -> bool:
+    """Verify URL points to a trusted Slack HTTPS file host before sending `SLACK_BOT_TOKEN`."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        # Allow local mock servers during offline tests when explicitly pointed at loopback.
+        return True
+    if parsed.scheme != "https" or not host:
+        return False
+    allowed_suffixes = (".slack.com", ".slack-edge.com", ".slack-files.com")
+    if host == "slack.com" or any(host.endswith(s) for s in allowed_suffixes):
+        return True
+    extra = os.environ.get("SLACK_FILE_ALLOWED_HOSTS", "").strip()
+    if extra:
+        allowed_extra = {h.strip().lower() for h in extra.split(",") if h.strip()}
+        if host in allowed_extra:
+            return True
+    return False
+
+
+class _SafeSlackRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header if a redirect ever leaves trusted Slack file domains."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not _is_trusted_slack_file_url(newurl):
+            new_req.remove_header("Authorization")
+            new_req.remove_header("authorization")
+        return new_req
 
 
 def download_slack_file(
@@ -239,13 +293,17 @@ def download_slack_file(
     if not url or not bot_token:
         info["note"] = "no downloadable URL"
         return info
+    if not _is_trusted_slack_file_url(url):
+        info["note"] = "refused untrusted file host"
+        return info
     if size is not None and size > limit_bytes:
         info["note"] = f"exceeds {limit_bytes // (1024 * 1024)} MB download limit"
         return info
 
     try:
+        opener = urllib.request.build_opener(_SafeSlackRedirectHandler())
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bot_token}"}, method="GET")
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with opener.open(req, timeout=25) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = resp.read(limit_bytes + 1)
         if len(raw) > limit_bytes:
@@ -260,24 +318,10 @@ def download_slack_file(
         return info
 
     attach_dir = root / "state" / "attachments" / "slack"
-    attach_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(attach_dir, 0o700)
-    except OSError:
-        pass
     safe_ts = _SAFE_NAME_RE.sub("_", ts_tag or str(int(time.time())))[:24]
     safe_name = _safe_filename(name, f"{fid}.bin")
     dest = attach_dir / f"{safe_ts}-{fid[:12]}-{safe_name}"
-    tmp = attach_dir / f".{dest.name}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dest)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(dest, raw)
 
     info["local_path"] = str(dest)
     info["size"] = len(raw)

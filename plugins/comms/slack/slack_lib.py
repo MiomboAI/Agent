@@ -347,6 +347,36 @@ def plan_post(raw: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_PERMANENT_SLACK_ERRORS = frozenset({
+    "channel_not_found",
+    "not_in_channel",
+    "is_archived",
+    "msg_too_long",
+    "no_text",
+    "invalid_blocks",
+    "invalid_blocks_format",
+    "invalid_arguments",
+    "cant_update_message",
+    "message_not_found",
+    "thread_not_found",
+    "account_inactive",
+    "token_revoked",
+    "invalid_auth",
+    "missing_scope",
+    "not_allowed_token_type",
+    "restricted_action",
+})
+
+
+class SlackApiError(RuntimeError):
+    """Structured Slack Web API failure distinguishing permanent vs transient errors."""
+
+    def __init__(self, message: str, *, code: str = "unknown_error", permanent: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.permanent = permanent
+
+
 class SlackApi:
     def __init__(self, bot_token: str, base_url: str = DEFAULT_API_BASE) -> None:
         self.bot_token = bot_token
@@ -364,25 +394,47 @@ class SlackApi:
         for attempt in range(2):
             req = req_fn()
             retry_after = None
+            http_status = 200
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
+                    http_status = getattr(resp, "status", 200) or 200
                     retry_after = resp.headers.get("Retry-After")
                     raw = resp.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as err:
-                retry_after = err.headers.get("Retry-After") if err.headers else None
-                raw = err.read().decode("utf-8", errors="replace")
+                try:
+                    http_status = err.code
+                    retry_after = err.headers.get("Retry-After") if err.headers else None
+                    raw = err.read().decode("utf-8", errors="replace")
+                finally:
+                    err.close()
             except urllib.error.URLError as err:
-                raise RuntimeError(f"{method}: transport error: {err}") from err
-            data = json.loads(raw)
+                raise SlackApiError(f"{method}: transport error: {err}", code="transport_error", permanent=False) from err
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                if http_status >= 500 and attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                raise SlackApiError(
+                    f"{method}: non-JSON HTTP {http_status} response: {raw[:160].strip()}",
+                    code=f"http_{http_status}",
+                    permanent=False,
+                ) from None
+            if not isinstance(data, dict):
+                raise SlackApiError(f"{method}: unexpected JSON payload", code="invalid_response", permanent=False)
             if data.get("ok") is True:
                 return data
-            err_code = data.get("error") or "unknown_error"
+            err_code = str(data.get("error") or "unknown_error")
             if err_code == "ratelimited" and attempt == 0:
                 wait = min(10, int(retry_after)) if retry_after and retry_after.isdigit() else 1
                 time.sleep(wait)
                 continue
-            raise RuntimeError(f"{method} failed: {err_code}")
-        raise RuntimeError(f"{method} failed: ratelimited")
+            raise SlackApiError(
+                f"{method} failed: {err_code}",
+                code=err_code,
+                permanent=err_code in _PERMANENT_SLACK_ERRORS,
+            )
+        raise SlackApiError(f"{method} failed: ratelimited", code="ratelimited", permanent=False)
 
     def post(self, method: str, body: dict[str, Any], token: str | None = None) -> dict[str, Any]:
         tok = token or self.bot_token
@@ -549,13 +601,18 @@ class SlackApi:
             raise ValueError("choices requires between 2 and 25 options")
         elements: list[dict[str, Any]] = []
         for idx, opt in enumerate(clean_opts):
-            val_obj: dict[str, Any] = {"index": idx, "label": opt, "question": clean_q[:300]}
+            val_obj: dict[str, Any] = {"index": idx, "label": opt[:400], "question": clean_q[:300]}
             if addr:
                 val_obj["addr"] = addr
             val_str = json.dumps(val_obj, separators=(",", ":"), ensure_ascii=False)
             if len(val_str) > 1950:
                 val_obj["question"] = clean_q[:120]
-                val_str = json.dumps(val_obj, separators=(",", ":"), ensure_ascii=False)[:1950]
+                val_obj["label"] = opt[:160]
+                val_str = json.dumps(val_obj, separators=(",", ":"), ensure_ascii=False)
+            if len(val_str) > 1950:
+                val_obj.pop("question", None)
+                val_obj["label"] = opt[:80]
+                val_str = json.dumps(val_obj, separators=(",", ":"), ensure_ascii=False)
             btn: dict[str, Any] = {
                 "type": "button",
                 "action_id": f"{action_prefix}_{idx}",
@@ -832,8 +889,8 @@ class SlackApi:
             seen.add(cursor)
         raise RuntimeError("users.list: exceeded 100 pages")
 
-    def scheduled_message_ids(self, channel: str) -> list[str]:
-        ids: list[str] = []
+    def scheduled_messages(self, channel: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
         cursor = ""
         seen: set[str] = set()
         for _ in range(100):
@@ -842,16 +899,22 @@ class SlackApi:
                 body["cursor"] = cursor
             data = self.post("chat.scheduledMessages.list", body)
             for msg in data.get("scheduled_messages") or []:
-                mid = msg.get("id")
-                if isinstance(mid, (str, int)) and str(mid).strip():
-                    ids.append(str(mid))
+                if isinstance(msg, dict) and msg.get("id") is not None:
+                    items.append(msg)
             cursor = str((data.get("response_metadata") or {}).get("next_cursor") or "").strip()
             if not cursor:
-                return ids
+                return items
             if cursor in seen:
                 raise RuntimeError("chat.scheduledMessages.list: repeated cursor")
             seen.add(cursor)
         raise RuntimeError("chat.scheduledMessages.list: exceeded 100 pages")
+
+    def scheduled_message_ids(self, channel: str) -> list[str]:
+        return [
+            str(msg["id"]).strip()
+            for msg in self.scheduled_messages(channel)
+            if str(msg.get("id") or "").strip()
+        ]
 
 
 class Lease:
@@ -877,11 +940,23 @@ class Lease:
         minutes = int(raw_min) if raw_min else LEASE_DEFAULT_MINUTES
         return cls(api, ch, minutes, agent_name)
 
+    def _lease_prefix(self) -> str:
+        return f"⚠ {self.agent_name} has been silent since "
+
     def renew(self, now_secs: int) -> None:
+        prefix = self._lease_prefix()
         if self.pending_ids is None:
-            self.pending_ids = self.api.scheduled_message_ids(self.channel)
+            if hasattr(self.api, "scheduled_messages"):
+                self.pending_ids = [
+                    str(m["id"]).strip()
+                    for m in self.api.scheduled_messages(self.channel)
+                    if str(m.get("id") or "").strip()
+                    and (not m.get("text") or str(m.get("text")).startswith(prefix))
+                ]
+            else:
+                self.pending_ids = self.api.scheduled_message_ids(self.channel)
         iso = _dt.datetime.fromtimestamp(now_secs, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        text = f"⚠ {self.agent_name} has been silent since {iso}"
+        text = f"{prefix}{iso}"
         data = self.api.post(
             "chat.scheduleMessage",
             {"channel": self.channel, "text": text, "post_at": now_secs + self.duration_secs},

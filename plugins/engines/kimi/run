@@ -33,11 +33,6 @@ def _latest_kimi_session_error(workdir: Path, since_ms: int, session_id: str | N
         for wd in base.iterdir():
             if not wd.is_dir() or not wd.name.startswith("wd_"):
                 continue
-            try:
-                if wd.stat().st_mtime < since_sec:
-                    continue
-            except OSError:
-                continue
             for sess in wd.iterdir():
                 if not sess.is_dir() or not sess.name.startswith("session_"):
                     continue

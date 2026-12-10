@@ -122,6 +122,7 @@ def main() -> int:
             abort_hooks.append(watcher.wakeup)
             while not stop_ev.is_set():
                 handled = False
+                had_error = False
                 for path, out in poll_outbox(root, "board"):
                     handled = True
                     addr = str(out.get("addr") or "")
@@ -165,9 +166,15 @@ def main() -> int:
                                     {"channel": channel, "thread_id": thread_id, "sender": cfg["name"], "text": text, "hop": hop},
                                 )
                             path.unlink(missing_ok=True)
+                    except ValueError as exc:
+                        print(f"board: dropping invalid outbox ({path.name}): {exc}", file=sys.stderr, flush=True)
+                        path.unlink(missing_ok=True)
                     except Exception as exc:
                         print(f"board: outbox delivery failed ({path.name}): {exc}", file=sys.stderr, flush=True)
-                if not handled:
+                        had_error = True
+                if had_error:
+                    stop_ev.wait(1.0)
+                elif not handled:
                     watcher.wait(timeout=2.0)
 
     hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
@@ -194,17 +201,19 @@ def main() -> int:
             if ev_type != "message":
                 continue
             mid = int(msg.get("id") or 0)
+            event = route_inbound(cfg, msg)
+            if event is not None:
+                hop = int(event.pop("_board_hop", 0))
+                tier = str(event.pop("_board_tier", "peer"))
+                with hop_lock:
+                    addr_next_hop[event["addr"]] = 0 if tier == "owner" else (hop + 1)
+                    if len(addr_next_hop) > 1024:
+                        addr_next_hop.pop(next(iter(addr_next_hop)))
+                push_inbox(root, event)
+            # Persist cursor AFTER inbox push so a crash never drops an inbound message.
             if mid > last_id:
                 last_id = mid
                 atomic_write_json(cursor_path, {"last_id": last_id})
-            event = route_inbound(cfg, msg)
-            if event is None:
-                continue
-            hop = int(event.pop("_board_hop", 0))
-            tier = str(event.pop("_board_tier", "peer"))
-            with hop_lock:
-                addr_next_hop[event["addr"]] = 0 if tier == "owner" else (hop + 1)
-            push_inbox(root, event)
     finally:
         stop_ev.set()
         for hook in list(abort_hooks):

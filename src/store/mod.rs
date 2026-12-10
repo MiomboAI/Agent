@@ -1,17 +1,22 @@
-//! File-spool domain types, private atomic persistence, and plugin discovery.
+//! File-spool domain types, private atomic persistence, OS primitives, and plugin discovery.
 //!
 //! Everything in `state/` uses one atomic `0600` JSON file per item (`inbox/`,
 //! `outbox/<comms>/`, `threads/`, `timers/`) so separate processes (kernel, comms
 //! plugins, `krill ctl`, Layer 0) collaborate cleanly without sockets or locks.
 
 mod fs;
+mod os;
 mod plugins;
 mod spools;
 
+pub(crate) use self::fs::next_seq;
 pub use self::fs::{
-    create_private_dirs, fnv1a_hex, iso_utc, load_env_file, next_id, now_ms,
-    replace_symlink_atomic, write_json_atomic, write_private_atomic,
+    build_path_with_shim, create_private_dirs, fnv1a_hex, fnv1a_u64, is_executable_file,
+    is_safe_identifier, iso_utc, next_id, now_ms, parse_env_file, replace_symlink_atomic,
+    sanitize_session_id, write_json_atomic, write_json_atomic_ephemeral, write_json_compact_atomic,
+    write_private_atomic, write_private_atomic_ephemeral,
 };
+pub use self::os::{is_pid_alive, signal_pgid, signal_pid, DirWatcher};
 pub use self::plugins::{
     discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin, PluginInfo, PluginKind,
 };
@@ -42,26 +47,25 @@ impl Address {
     /// # Errors
     ///
     /// Returns an error if the plugin prefix or scope is empty or contains invalid characters.
-    pub fn try_new(raw: impl Into<String>) -> Result<Self> {
-        let raw = raw.into();
-        let trimmed = raw.trim();
+    pub fn try_new(raw: impl AsRef<str>) -> Result<Self> {
+        let trimmed = raw.as_ref().trim();
         let Some((plugin, scope)) = trimmed.split_once(':') else {
-            return Err(Error::msg(format!(
+            return Err(Error::invalid_input(format!(
                 "address must be <plugin>:<scope>, got {trimmed:?}"
             )));
         };
-        if plugin.is_empty()
-            || !plugin
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-        {
-            return Err(Error::msg(format!(
+        if !is_safe_identifier(plugin) {
+            return Err(Error::invalid_input(format!(
                 "invalid plugin prefix in address: {trimmed:?}"
             )));
         }
-        if scope.is_empty() {
-            return Err(Error::msg(format!(
-                "address scope must not be empty: {trimmed:?}"
+        if scope.is_empty()
+            || scope
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+        {
+            return Err(Error::invalid_input(format!(
+                "invalid address scope: {trimmed:?}"
             )));
         }
         Ok(Self(trimmed.to_string()))
@@ -70,10 +74,14 @@ impl Address {
     /// Construct an internal system address (`system:<scope>`).
     #[must_use]
     pub fn system(scope: &str) -> Self {
-        let clean = scope.trim();
+        let clean: String = scope
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '"' | '\\'))
+            .collect();
         Self(format!(
             "system:{}",
-            if clean.is_empty() { "default" } else { clean }
+            if clean.is_empty() { "default" } else { &clean }
         ))
     }
 
@@ -195,6 +203,31 @@ pub struct Event {
     pub addressed_to_other: bool,
 }
 
+impl Event {
+    /// Construct a non-ambient internal signal event with standard defaults.
+    #[must_use]
+    pub fn signal(
+        id: impl Into<String>,
+        addr: Address,
+        sender: impl Into<String>,
+        text: impl Into<String>,
+        ts_ms: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            addr,
+            kind: EventKind::Signal,
+            sender: sender.into(),
+            trust: None,
+            text: text.into(),
+            ts_ms,
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        }
+    }
+}
+
 /// One outbound reply dropped by the kernel into `state/outbox/<plugin>/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outbound {
@@ -217,7 +250,8 @@ pub struct Outbound {
     pub partial: bool,
 }
 
-/// Metadata recorded by `krill ctl promote` so Layer 0 knows where to send rollback reports.
+/// Metadata recorded by `krill ctl promote` so Layer 0 knows where to send rollback reports
+/// and whether the current release is still awaiting its post-promotion health gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromoteMeta {
     /// Target address for rollback notifications.
@@ -226,6 +260,9 @@ pub struct PromoteMeta {
     pub release_path: String,
     /// Promotion timestamp in Unix milliseconds.
     pub promoted_ms: u64,
+    /// `true` while this promotion has not yet survived `min_uptime`; cleared once verified healthy.
+    #[serde(default)]
+    pub pending_verify: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +460,20 @@ impl Layout {
         self.root.join("state").join("sessions")
     }
 
+    /// Canonical path to a native API session transcript file (`state/sessions/<safe>.json`).
+    #[must_use]
+    pub fn session_path(&self, session_id: &str) -> PathBuf {
+        self.sessions_dir()
+            .join(format!("{}.json", sanitize_session_id(session_id)))
+    }
+
+    /// Canonical path to a native API session archive file (`state/sessions/<safe>.archive.jsonl`).
+    #[must_use]
+    pub fn archive_path(&self, session_id: &str) -> PathBuf {
+        self.sessions_dir()
+            .join(format!("{}.archive.jsonl", sanitize_session_id(session_id)))
+    }
+
     /// One-file-per-timer spool (`state/timers/`).
     #[must_use]
     pub fn timers_dir(&self) -> PathBuf {
@@ -435,19 +486,24 @@ impl Layout {
         self.root.join("state").join("last-promote.json")
     }
 
-    /// Ordered search directories for plugins (override → instance-local → bundled).
+    /// Ordered, deduplicated search directories for plugins (override → instance-local → bundled).
     #[must_use]
     pub fn plugin_search_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
+        let mut dirs = Vec::with_capacity(4);
+        let mut push_unique = |p: PathBuf| {
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        };
         if let Some(ref custom) = self.plugins_override {
-            dirs.push(custom.clone());
+            push_unique(custom.clone());
         }
-        dirs.push(self.root.join("plugins"));
+        push_unique(self.root.join("plugins"));
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
-                dirs.push(exe_dir.join("plugins"));
+                push_unique(exe_dir.join("plugins"));
                 if let Some(repo_root) = exe_dir.parent().and_then(Path::parent) {
-                    dirs.push(repo_root.join("plugins"));
+                    push_unique(repo_root.join("plugins"));
                 }
             }
         }
@@ -462,10 +518,13 @@ impl Layout {
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [
             self.run_dir(),
+            self.run_bin_dir(),
+            self.logs_dir(),
             self.releases_dir(),
             self.inbox_dir(),
             self.outbox_root(),
             self.threads_dir(),
+            self.sessions_dir(),
             self.timers_dir(),
             self.memory_dir(),
         ] {
@@ -482,7 +541,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "agent-v3-store-{tag}-{}-{}",
+            "krill-store-{tag}-{}-{}",
             std::process::id(),
             self::fs::next_temp_seq()
         ));
@@ -497,9 +556,38 @@ mod tests {
         assert_eq!(dm.scope(), "dm:D123");
         assert!(!dm.is_system());
         assert!(Address::system("boot").is_system());
-        for bad in ["", "slack", "slack:", ":x", "Slack:x", "a b:x"] {
+        for bad in [
+            "",
+            "slack",
+            "slack:",
+            ":x",
+            "Slack:x",
+            "a b:x",
+            "slack:a\nb",
+            "slack:a\"b",
+            "slack:a b",
+        ] {
             assert!(Address::try_new(bad).is_err(), "expected invalid: {bad:?}");
         }
+    }
+
+    #[test]
+    fn find_tool_plugin_rejects_traversal_and_reserved_dirs() {
+        let dir = temp_dir("plugin-sec");
+        let evil = dir.join("evil");
+        create_private_dirs(&evil).expect("evil dir");
+        let script = evil.join("listen");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let layout = Layout::new(dir.join("inst"));
+        layout.ensure_dirs().expect("dirs");
+        assert!(find_tool_plugin(&layout, evil.to_str().unwrap(), "listen").is_none());
+        assert!(find_tool_plugin(&layout, "../evil", "listen").is_none());
+        assert!(find_tool_plugin(&layout, "engines", "run").is_none());
+        assert!(find_tool_plugin(&layout, "comms", "listen").is_none());
+        assert!(find_tool_plugin(&layout, "lib", "ctl").is_none());
+        assert!(find_tool_plugin(&layout, "memory", "../evil/listen").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -518,6 +606,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_env_file_handles_export_and_quotes() {
+        let dir = temp_dir("dotenv");
+        let p = dir.join(".env");
+        std::fs::write(
+            &p,
+            "# comment\nFOO=bar\nexport BAZ=\"hello world\"\nQUX='single'\nempty=\n",
+        )
+        .expect("write");
+        let map = parse_env_file(&p);
+        assert_eq!(map.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(map.get("BAZ").map(String::as_str), Some("hello world"));
+        assert_eq!(map.get("QUX").map(String::as_str), Some("single"));
+        assert_eq!(map.get("empty"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn lock_free_timers_schedule_pop_and_cancel() {
         let dir = temp_dir("timers");
         let store = TimerStore::new(dir.join("timers"));
@@ -527,6 +632,7 @@ mod tests {
         let t2 = store
             .schedule_with_interval(addr.clone(), 10, Some(30), "recurring", 1_000)
             .expect("t2");
+        assert_eq!(store.count(), 2);
         assert_eq!(store.pop_due(6_000).expect("pop"), vec![t1]);
         assert_eq!(store.list().expect("rest"), vec![t2.clone()]);
         // Popping recurring timer emits it and atomically schedules next occurrence +30s out.
@@ -539,6 +645,25 @@ mod tests {
         assert_eq!(after[0].interval_secs, Some(30));
         assert!(store.cancel(&t2.id).expect("cancel"));
         assert!(store.list().expect("empty").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_watcher_wakes_promptly_on_file_creation() {
+        let dir = temp_dir("watch");
+        let mut watcher = DirWatcher::new();
+        assert!(watcher.is_active());
+        assert!(watcher.watch(&dir));
+        let target = dir.join("hello.json");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(target, b"{}").expect("write");
+        });
+        let started = std::time::Instant::now();
+        let woke = watcher.wait(std::time::Duration::from_secs(2));
+        writer.join().expect("join");
+        assert!(woke);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

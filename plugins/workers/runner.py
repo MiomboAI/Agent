@@ -8,7 +8,7 @@ import json
 import os
 import pty
 import re
-import select
+import selectors
 import signal
 import struct
 import subprocess
@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from krill_plugin import atomic_write_json, ensure_private_dir, now_ms, push_signal
+from krill_plugin import DirWatcher, atomic_write_json, ensure_private_dir, now_ms, push_signal
 
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -68,6 +68,7 @@ def execute_engine(
     timeout_secs: int | None,
     log_path: Path | None = None,
     on_activity: Callable[[str], None] | None = None,
+    on_child_start: Callable[[int], None] | None = None,
 ) -> tuple[int, dict[str, Any], str]:
     """Run a headless engine plugin, native command, or non-interactive `shell`, streaming progress live."""
     is_shell = entrypoint is None
@@ -87,6 +88,11 @@ def execute_engine(
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    if on_child_start is not None:
+        try:
+            on_child_start(proc.pid)
+        except Exception:
+            pass
 
     killed_by_signal = False
 
@@ -177,6 +183,20 @@ def execute_engine(
     return rc, parsed, stderr_text
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write all bytes to a PTY master fd, looping cleanly past partial writes."""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except BlockingIOError:
+            time.sleep(0.005)
+            continue
+        if written <= 0:
+            break
+        view = view[written:]
+
+
 def execute_pty(
     command: str,
     cwd: str,
@@ -190,6 +210,8 @@ def execute_pty(
     root: Path,
     name: str,
     on_activity: Callable[[str], None],
+    on_child_start: Callable[[int], None] | None = None,
+    update_meta: Callable[[Callable[[dict[str, Any]], None]], None] | None = None,
 ) -> tuple[int, dict[str, Any], str]:
     """Run an interactive command inside a controlling PTY with atomic stdin queue & idle detection."""
     in_dir = wdir / "in"
@@ -220,6 +242,11 @@ def execute_pty(
         close_fds=True,
     )
     os.close(slave_fd)
+    if on_child_start is not None:
+        try:
+            on_child_start(proc.pid)
+        except Exception:
+            pass
 
     killed_by_signal = False
 
@@ -239,22 +266,40 @@ def execute_pty(
     t_start = last_io_mono = time.monotonic()
     idle_alerted = timed_out = False
 
+    def _tail_clean(max_bytes: int = 8192) -> str:
+        tail_bytes = bytes(out_buf[-max_bytes:]) if len(out_buf) > max_bytes else bytes(out_buf)
+        return strip_ansi(tail_bytes.decode("utf-8", errors="replace"))
+
     def _set_blocked(is_blocked: bool) -> None:
-        try:
-            cur = json.loads(meta_path.read_text(encoding="utf-8"))
+        def _mut(cur: dict[str, Any]) -> None:
             if cur.get("status") not in ("running", "blocked"):
                 return
             cur["status"] = "blocked" if is_blocked else "running"
             cur["blocked_reason"] = "idle_pty" if is_blocked else None
             if is_blocked:
-                non_empty = [
-                    l.strip() for l in strip_ansi(out_buf.decode("utf-8", errors="replace")).splitlines() if l.strip()
-                ]
+                non_empty = [l.strip() for l in _tail_clean().splitlines() if l.strip()]
                 if non_empty:
                     cur["last_activity"] = non_empty[-1][:220]
-            atomic_write_json(meta_path, cur)
+
+        try:
+            if update_meta is not None:
+                update_meta(_mut)
+            else:
+                cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                _mut(cur)
+                atomic_write_json(meta_path, cur)
         except Exception:
             pass
+
+    sel = selectors.DefaultSelector()
+    sel.register(master_fd, selectors.EVENT_READ, "pty")
+    in_watcher = DirWatcher([in_dir])
+    watch_fd = getattr(in_watcher, "_inotify_fd", None)
+    if watch_fd is not None:
+        try:
+            sel.register(watch_fd, selectors.EVENT_READ, "in")
+        except Exception:
+            watch_fd = None
 
     try:
         while True:
@@ -262,7 +307,7 @@ def execute_pty(
                 try:
                     data = str(json.loads(inp.read_text(encoding="utf-8")).get("data") or "").encode("utf-8")
                     if data:
-                        os.write(master_fd, data)
+                        _write_all(master_fd, data)
                         last_io_mono = time.monotonic()
                         if idle_alerted:
                             idle_alerted = False
@@ -272,8 +317,16 @@ def execute_pty(
                 finally:
                     inp.unlink(missing_ok=True)
 
-            ready, _, _ = select.select([master_fd], [], [], 0.05)
-            if ready:
+            wait_s = 0.2 if watch_fd is not None else 0.05
+            events = sel.select(timeout=wait_s)
+            pty_ready = False
+            for key, _ in events:
+                if key.data == "in" and watch_fd is not None:
+                    in_watcher._drain_fd(watch_fd)
+                elif key.data == "pty":
+                    pty_ready = True
+
+            if pty_ready:
                 try:
                     chunk = os.read(master_fd, 4096)
                 except OSError as exc:
@@ -294,17 +347,22 @@ def execute_pty(
                     if line.strip():
                         on_activity(line.strip())
 
-            if proc.poll() is not None and not ready:
-                while select.select([master_fd], [], [], 0.02)[0]:
-                    try:
-                        chunk = os.read(master_fd, 4096)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    _append_capped(out_buf, chunk)
-                    log_file.write(chunk)
-                    log_file.flush()
+            if proc.poll() is not None and not pty_ready:
+                drain_sel = selectors.DefaultSelector()
+                drain_sel.register(master_fd, selectors.EVENT_READ)
+                try:
+                    while drain_sel.select(timeout=0.02):
+                        try:
+                            chunk = os.read(master_fd, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        _append_capped(out_buf, chunk)
+                        log_file.write(chunk)
+                        log_file.flush()
+                finally:
+                    drain_sel.close()
                 break
 
             now_mono = time.monotonic()
@@ -320,7 +378,7 @@ def execute_pty(
                 idle_alerted = True
                 _set_blocked(True)
                 if notify_addr:
-                    tail = "\n".join(strip_ansi(out_buf.decode("utf-8", errors="replace")).splitlines()[-25:]).strip()
+                    tail = "\n".join(_tail_clean().splitlines()[-25:]).strip()
                     try:
                         push_signal(
                             root,
@@ -337,6 +395,8 @@ def execute_pty(
                     except Exception:
                         pass
     finally:
+        sel.close()
+        in_watcher.close()
         try:
             os.close(master_fd)
         except OSError:

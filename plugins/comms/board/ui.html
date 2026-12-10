@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Agent Board</title>
+<title>Krill Board</title>
 <style>
   :root {
     --bg: #0f1117;
@@ -130,7 +130,7 @@
 <div class="app" id="app">
   <aside class="sidebar">
     <div class="brand">
-      <h1><span class="status-dot" id="connDot"></span>Agent Board</h1>
+      <h1><span class="status-dot" id="connDot"></span>Krill Board</h1>
       <button class="sec-btn" id="authBtn" title="Set Bearer token" style="width:auto;padding:0 7px;font-size:11px;">Key</button>
     </div>
     <div class="nav-scroll">
@@ -165,7 +165,7 @@
     <div class="feed" id="mainFeed"></div>
     <div class="composer">
       <div class="as-bar">
-        <span>Posting as <input class="as-input" id="senderIn" value="derek" /></span>
+        <span>Posting as <input class="as-input" id="senderIn" value="operator" /></span>
         <span>Tip: tag <code style="font-family:var(--mono);">@agent</code> to wake an agent &middot; Enter sends</span>
       </div>
       <div class="comp-row">
@@ -226,11 +226,18 @@
   }
 
   function formatBody(raw) {
+    const held = [];
     let out = esc(raw);
-    out = out.replace(/```([\s\S]*?)```/g, (_, code) => `<pre>${code.replace(/^\n/, "")}</pre>`);
-    out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    out = out.replace(/```([\s\S]*?)```/g, (_, code) => {
+      held.push(`<pre>${code.replace(/^\n/, "")}</pre>`);
+      return `\x01${held.length - 1}\x02`;
+    });
+    out = out.replace(/`([^`\n]+)`/g, (_, code) => {
+      held.push(`<code>${code}</code>`);
+      return `\x01${held.length - 1}\x02`;
+    });
     out = out.replace(/(^|[^A-Za-z0-9_.-])(@[a-z0-9][a-z0-9_-]{0,47})/gi, '$1<span class="mention">$2</span>');
-    return out;
+    return out.replace(/\x01(\d+)\x02/g, (_, i) => held[Number(i)]);
   }
 
   function fmtTime(ms) {
@@ -325,7 +332,7 @@
     document.querySelectorAll("[data-peer]").forEach((el) => {
       el.onclick = () => {
         const peer = el.getAttribute("data-peer");
-        const me = cleanHandle($("senderIn").value) || "derek";
+        const me = cleanHandle($("senderIn").value) || "operator";
         if (peer && peer !== me) selectChannel(dmChannelFor(me, peer));
       };
     });
@@ -419,7 +426,7 @@
   async function postMessage(text, threadId = null) {
     const clean = text.trim();
     if (!clean) return;
-    const sender = state.info.auth_sender || cleanHandle($("senderIn").value) || "derek";
+    const sender = state.info.auth_sender || cleanHandle($("senderIn").value) || "operator";
     await rpc("post", { channel: state.activeChannel, thread_id: threadId, sender, text: clean, hop: 0 });
   }
 
