@@ -1,10 +1,20 @@
-# Krill
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/krill-stacked-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/krill-stacked-light.svg">
+    <img alt="Krill" src="assets/krill-stacked-light.svg" width="240">
+  </picture>
+</p>
 
-> Ultra-minimal, self-modifiable personal agent harness.
-> **4 Rust crates (sync HTTP/TLS, zero Tokio), zero sockets, Bitter-Lesson 3-tier memory, native Rust direct-API coordinator (`openai` / `anthropic`), and zero-dependency Python 3 plugins.**
+<p align="center">
+  <strong>Ultra-minimal, self-modifiable personal agent harness.</strong><br>
+  4 Rust crates (sync HTTP/TLS, zero Tokio) &middot; zero sockets &middot; Bitter-Lesson 3-tier memory &middot; native Rust direct-API coordinator (<code>openai</code> / <code>anthropic</code>) &middot; zero-dependency Python 3 plugins
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org)
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
+  <a href="https://www.rust-lang.org"><img alt="Rust" src="https://img.shields.io/badge/rust-2021-orange.svg"></a>
+</p>
 
 ## Install (Copy-Paste to Your Coding Agent)
 

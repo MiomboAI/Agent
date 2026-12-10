@@ -1,0 +1,213 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    
+    <filter id="plate_mk" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="-2" dy="3" stdDeviation="3.2" flood-color="#4A1A26" flood-opacity="0.22"/>
+    </filter>
+
+    <!-- Miombo Champagne Sand-Gold (#E6D1AD) -> Sunlit Warm Coral -> Rich Berry-Rose -->
+    <linearGradient id="head_mk" x1="90%" y1="14%" x2="10%" y2="86%">
+      <stop offset="0%" stop-color="#FAF0DC"/>
+      <stop offset="30%" stop-color="#E6C792"/>
+      <stop offset="68%" stop-color="#F27A58"/>
+      <stop offset="100%" stop-color="#DF4C5D"/>
+    </linearGradient>
+    <linearGradient id="headFacet_mk" x1="92%" y1="10%" x2="18%" y2="88%">
+      <stop offset="0%" stop-color="#FFF9EC" stop-opacity="0.82"/>
+      <stop offset="48%" stop-color="#E6D1AD" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#F27A58" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="seg1_mk" x1="58%" y1="0%" x2="42%" y2="100%">
+      <stop offset="0%" stop-color="#F48268"/>
+      <stop offset="54%" stop-color="#DD4B5F"/>
+      <stop offset="100%" stop-color="#B43254"/>
+    </linearGradient>
+    <linearGradient id="seg2_mk" x1="58%" y1="0%" x2="42%" y2="100%">
+      <stop offset="0%" stop-color="#E86564"/>
+      <stop offset="54%" stop-color="#CA3C5A"/>
+      <stop offset="100%" stop-color="#9E2A50"/>
+    </linearGradient>
+    <linearGradient id="seg3_mk" x1="58%" y1="0%" x2="42%" y2="100%">
+      <stop offset="0%" stop-color="#D84F60"/>
+      <stop offset="54%" stop-color="#B23054"/>
+      <stop offset="100%" stop-color="#8A244E"/>
+    </linearGradient>
+    <linearGradient id="seg4_mk" x1="60%" y1="0%" x2="40%" y2="100%">
+      <stop offset="0%" stop-color="#BA3659"/>
+      <stop offset="100%" stop-color="#7B224B"/>
+    </linearGradient>
+
+    <!-- Richer bronze-gold antenna tips so they read crisply on BOTH warm light paper and dark mode -->
+    <linearGradient id="ant1_mk" x1="96%" y1="30%" x2="4%" y2="62%">
+      <stop offset="0%" stop-color="#EE724C"/>
+      <stop offset="44%" stop-color="#E0A05E"/>
+      <stop offset="82%" stop-color="#CCA870"/>
+      <stop offset="100%" stop-color="#B39260"/>
+    </linearGradient>
+    <linearGradient id="ant2_mk" x1="96%" y1="30%" x2="4%" y2="62%">
+      <stop offset="0%" stop-color="#E2574C"/>
+      <stop offset="50%" stop-color="#DF8652"/>
+      <stop offset="100%" stop-color="#BA9662"/>
+    </linearGradient>
+
+    <!-- Miombo Deep Forest Teal (#233E3F) -> Luminous Lagoon Turquoise wave (crisp on dark AND light!) -->
+    <linearGradient id="waveLight_mk" x1="95%" y1="14%" x2="5%" y2="86%">
+      <stop offset="0%" stop-color="#3AF0D2"/>
+      <stop offset="44%" stop-color="#1AB4AA"/>
+      <stop offset="82%" stop-color="#1E6B6B"/>
+      <stop offset="100%" stop-color="#234F51"/>
+    </linearGradient>
+    <linearGradient id="waveDark_mk" x1="95%" y1="14%" x2="5%" y2="86%">
+      <stop offset="0%" stop-color="#1B8A86"/>
+      <stop offset="55%" stop-color="#1F5658"/>
+      <stop offset="100%" stop-color="#233E3F"/>
+    </linearGradient>
+    <linearGradient id="waveSheen_mk" x1="92%" y1="10%" x2="8%" y2="90%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="32%" stop-color="#FFFFFF" stop-opacity="0.46"/>
+      <stop offset="68%" stop-color="#CCFBF1" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Luminous twin tail flukes with elevated dark-mode readability -->
+    <linearGradient id="tailA_mk" x1="86%" y1="14%" x2="8%" y2="86%">
+      <stop offset="0%" stop-color="#1B6E70"/>
+      <stop offset="48%" stop-color="#22B4A8"/>
+      <stop offset="100%" stop-color="#5CF2D6"/>
+    </linearGradient>
+    <linearGradient id="tailB_mk" x1="86%" y1="8%" x2="14%" y2="96%">
+      <stop offset="0%" stop-color="#214A4D"/>
+      <stop offset="52%" stop-color="#2C6C72"/>
+      <stop offset="100%" stop-color="#48A4AC"/>
+    </linearGradient>
+    <linearGradient id="tailRim_mk" x1="80%" y1="10%" x2="15%" y2="92%">
+      <stop offset="0%" stop-color="#99F6E4" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+    
+  </defs>
+  <g transform="translate(256,256) scale(1.06) translate(-255,-262)">
+    
+      <!-- Twin silky S-curved antennae seated cleanly behind the rostrum notch -->
+      <path d="M 412 188
+               C 434 152, 424 112, 382 104
+               C 320 92, 238 164, 146 172
+               C 132 173, 120 172, 110 170
+               C 128 179, 150 181, 174 177
+               C 258 163, 324 110, 376 118
+               C 404 122, 410 152, 392 188 Z"
+            fill="url(#ant1_mk)"/>
+      <path d="M 404 190
+               C 418 162, 408 130, 376 126
+               C 324 120, 256 186, 182 194
+               C 168 196, 156 195, 148 193
+               C 164 201, 182 203, 204 199
+               C 272 186, 328 136, 372 140
+               C 394 142, 398 164, 384 192 Z"
+            fill="url(#ant2_mk)"/>
+
+      <!-- Tail Flukes (twin overlapping sculptural blades) -->
+      <path d="M 152 332
+               C 126 358, 110 390, 112 424
+               C 144 404, 162 370, 166 336 Z"
+            fill="url(#tailB_mk)"/>
+      <!-- Subtle dark-mode edge sheen on lower fluke -->
+      <path d="M 152 336 C 134 360, 120 388, 116 416 C 134 398, 150 370, 158 340 Z"
+            fill="url(#tailRim_mk)"/>
+      <path d="M 144 322
+               C 108 326, 76 346, 60 374
+               C 96 378, 128 362, 154 334 Z"
+            fill="url(#tailA_mk)"/>
+      <path d="M 140 328 C 110 338, 84 354, 70 370 C 96 364, 120 352, 146 334 Z"
+            fill="#FFFFFF" opacity="0.30"/>
+
+      <!-- THE FLUID OCEAN WAVE RIBBON (Miombo Deep Teal -> Luminous Lagoon) -->
+      <path d="M 382 224
+               C 356 274, 316 312, 268 312
+               C 230 312, 202 300, 174 308
+               C 156 314, 142 326, 134 338
+               C 154 330, 174 322, 198 322
+               C 228 322, 256 334, 290 326
+               C 334 316, 368 274, 386 226 Z"
+            fill="url(#waveDark_mk)"/>
+      <path d="M 384 224
+               C 352 266, 316 294, 276 296
+               C 238 298, 208 286, 176 296
+               C 154 304, 136 320, 124 338
+               C 148 322, 172 314, 200 316
+               C 234 318, 264 328, 300 316
+               C 340 302, 370 266, 386 226 Z"
+            fill="url(#waveLight_mk)"/>
+      <!-- Feathered liquid-glass highlight crest hugging wave curvature -->
+      <path d="M 374 242
+               C 344 282, 306 306, 260 308
+               C 234 309, 210 302, 186 306
+               C 214 312, 242 318, 274 314
+               C 318 308, 352 280, 374 242 Z"
+            fill="url(#waveSheen_mk)"/>
+
+      <!-- 4 Sculpted Overlapping Segmented Krill Plates (ventral edges flow cleanly along the wave!) -->
+      <!-- Segment 4 (rear tail peduncle) -->
+      <path d="M 186 280
+               C 162 292, 142 310, 130 334
+               C 142 340, 156 336, 168 324
+               C 178 314, 192 304, 206 298
+               C 200 290, 194 284, 186 280 Z"
+            fill="url(#seg4_mk)"/>
+
+      <!-- Segment 3 (mid-rear abdomen — smoothly seated above the wave, zero bottom poke!) -->
+      <path d="M 220 256
+               C 196 264, 178 276, 166 292
+               C 176 298, 186 304, 192 308
+               C 210 302, 228 296, 246 292
+               C 236 278, 228 266, 220 256 Z"
+            fill="url(#seg3_mk)" filter="url(#plate_mk)"/>
+
+      <!-- Segment 2 (mid abdomen) -->
+      <path d="M 256 238
+               C 232 242, 210 250, 196 264
+               C 208 276, 216 290, 218 300
+               C 238 294, 260 288, 282 284
+               C 272 268, 264 252, 256 238 Z"
+            fill="url(#seg2_mk)" filter="url(#plate_mk)"/>
+
+      <!-- Segment 1 (front abdomen tucking under cephalothorax) -->
+      <path d="M 294 224
+               C 268 226, 246 232, 232 244
+               C 242 260, 248 278, 248 292
+               C 272 288, 298 284, 322 272
+               C 312 256, 302 238, 294 224 Z"
+            fill="url(#seg1_mk)" filter="url(#plate_mk)"/>
+
+      <!-- Cephalothorax Head Carapace with crisp pointed rostrum prow -->
+      <path d="M 450 160
+               C 432 168, 412 178, 395 184
+               C 394 175, 398 167, 405 161
+               C 374 167, 336 184, 302 204
+               C 288 212, 278 226, 278 242
+               C 278 264, 296 278, 322 274
+               C 358 268, 394 234, 422 200
+               C 434 186, 444 172, 450 160 Z"
+            fill="url(#head_mk)" filter="url(#plate_mk)"/>
+
+      <!-- Layered internal luminous sheen facet on head -->
+      <path d="M 404 163
+               C 374 169, 340 184, 310 202
+               C 332 204, 356 218, 370 236
+               C 394 216, 418 190, 442 166
+               C 424 174, 408 180, 395 184
+               C 394 175, 398 167, 404 163 Z"
+            fill="url(#headFacet_mk)"/>
+
+      <!-- Crisp specular top highlight edge on carapace -->
+      <path d="M 388 168 C 356 176, 324 190, 298 208 C 326 196, 358 182, 390 174 Z"
+            fill="#FFFFFF" opacity="0.54"/>
+
+      <!-- Glossy dark pine-obsidian krill eye -->
+      <circle cx="379" cy="196" r="14" fill="#17282A"/>
+      <circle cx="383.5" cy="191" r="4.6" fill="#FFFFFF" opacity="0.96"/>
+      <circle cx="374.5" cy="202" r="2.1" fill="#E6D1AD" opacity="0.82"/>
+    
+  </g>
+</svg>
