@@ -170,7 +170,7 @@ struct ToolSpec {
 const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "bash",
-        description: "Run a bash -c command in the workspace (also runs `agent ctl`). Chain inspect/edit/verify steps into one command; emit parallel calls for independent commands; detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
+        description: "Run a bash -c command in the workspace (also runs `agent ctl`). Detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
         parameters: || {
             json!({
                 "type": "object",
@@ -184,7 +184,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "view_image",
-        description: "Visually inspect a local image file (PNG, JPEG, WebP, or GIF; max 4 MiB).",
+        description: "Inspect a local image file (PNG, JPEG, WebP, GIF; auto-downscales >4 MiB up to 50 MiB).",
         parameters: || {
             json!({
                 "type": "object",

@@ -7,6 +7,6 @@
     "ctl": "ctl",
     "listen": "listen"
   },
-  "config_files": ["HEARTBEAT.md"],
+  "config_files": ["HEARTBEAT.md", "daemons.json"],
   "prompt_hint": "Heartbeat (`agent ctl heartbeat status|check|pause|resume`): watchdog & `HEARTBEAT.md` probes."
 }

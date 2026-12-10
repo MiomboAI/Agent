@@ -6,6 +6,5 @@
   "entrypoints": {
     "ctl": "ctl"
   },
-  "commands": ["search", "read", "sessions", "sql", "describe", "rebuild"],
-  "prompt_hint": "Memory (`agent ctl memory search|read|sessions|sql|describe`): FTS5/SQL over verbatim L2 `events.jsonl`."
+  "commands": ["search", "read", "sessions", "sql", "describe", "rebuild"]
 }

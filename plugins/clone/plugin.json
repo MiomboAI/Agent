@@ -6,6 +6,5 @@
   "entrypoints": {
     "ctl": "ctl"
   },
-  "commands": ["create", "inspect"],
-  "prompt_hint": "Self-clone (`agent ctl clone create|inspect`): spawn/fork agents locally or over SSH (`--help` for flags; never copies secrets across hosts)."
+  "commands": ["create", "inspect"]
 }
