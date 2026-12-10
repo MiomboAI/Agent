@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from agent_plugin import atomic_write_json, ensure_private_dir, now_ms, push_signal
+from krill_plugin import atomic_write_json, ensure_private_dir, now_ms, push_signal
 
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -172,7 +172,7 @@ def execute_engine(
     parsed = (
         {"response": strip_ansi(stdout_text).strip(), "session_id": None, "served_model": "sh"}
         if is_shell
-        else parse_engine_stdout(stdout_text, env.get("AGENT_SESSION_ID"))
+        else parse_engine_stdout(stdout_text, env.get("KRILL_SESSION_ID"))
     )
     return rc, parsed, stderr_text
 
@@ -329,8 +329,8 @@ def execute_pty(
                             f"worker:{name}",
                             (
                                 f"Worker `{name}` (pty) has been idle for {idle_alert_secs}s and may be blocked waiting for input.\n"
-                                f"Send input: `agent ctl workers send {name} \"<text>\"` (or `--key ctrl-c`)\n"
-                                f"Read more: `agent ctl workers peek {name}`\n\n"
+                                f"Send input: `krill ctl workers send {name} \"<text>\"` (or `--key ctrl-c`)\n"
+                                f"Read more: `krill ctl workers peek {name}`\n\n"
                                 f"```\n{(tail or '(no output yet)')[-1200:]}\n```"
                             ),
                         )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct Slack control CLI (`agent ctl send|read|who` & `agent ctl comms slack <subcmd>`)."""
+"""Direct Slack control CLI (`krill ctl send|read|who` & `krill ctl comms slack <subcmd>`)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agent_plugin import agent_root, load_env
+from krill_plugin import krill_root, load_env
 from slack_lib import SlackApi, parse_slack_addr
 
 
@@ -59,7 +59,7 @@ def _usage() -> str:
 
 
 def main() -> None:
-    root = agent_root()
+    root = krill_root()
     load_env(root)
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
         print(_usage(), end="")
@@ -110,7 +110,7 @@ def main() -> None:
                 raise ValueError("usage: choices <slack:addr> <question> <opt1> <opt2> [...] [--id prefix]")
             addr_raw = rest[0]
             target = parse_slack_addr(addr_raw, bridge)
-            prefix = "agent_choice"
+            prefix = "krill_choice"
             positional: list[str] = []
             i = 1
             while i < len(rest):

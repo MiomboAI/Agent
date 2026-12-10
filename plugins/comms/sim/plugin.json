@@ -17,7 +17,7 @@
       "LIVENESS_CHANNEL_ID",
       "LIVENESS_LEASE_MINUTES",
       "SIM_LEASE_INTERVAL_SECS",
-      "AGENT_NAME"
+      "KRILL_NAME"
     ]
   }
 }

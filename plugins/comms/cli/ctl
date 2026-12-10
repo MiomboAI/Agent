@@ -8,11 +8,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import agent_root, atomic_write_json, now_ms
+from krill_plugin import krill_root, atomic_write_json, now_ms
 
 
 def main() -> None:
-    root = agent_root()
+    root = krill_root()
     if len(sys.argv) < 2:
         sys.stderr.write("usage: ctl <send|read|who> ...\n")
         sys.exit(1)

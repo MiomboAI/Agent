@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import classify_trust, extract_mentions, load_env, now_ms
+from krill_plugin import classify_trust, extract_mentions, load_env, now_ms
 
 CHAN_RE = re.compile(r"^[a-z0-9][a-z0-9_./-]{0,63}$")
 MSG_ID_RE = re.compile(r"^#?[A-Za-z0-9_-]{1,80}$")
@@ -28,7 +28,7 @@ def _split_csv(raw: str) -> list[str]:
 
 
 def load_vb_config(root: Path) -> dict[str, Any]:
-    """Load `$AGENT_ROOT/vercel-board.json` merged with `VERCEL_BOARD_*` env overrides."""
+    """Load `$KRILL_ROOT/vercel-board.json` merged with `VERCEL_BOARD_*` env overrides."""
     load_env(root)
     file_cfg: dict[str, Any] = {}
     cfg_path = root / "vercel-board.json"
@@ -41,7 +41,7 @@ def load_vb_config(root: Path) -> dict[str, Any]:
     raw_profile = (
         os.environ.get("VERCEL_BOARD_PROFILE")
         or os.environ.get("BOARD_PROFILE")
-        or os.environ.get("AGENT_NAME")
+        or os.environ.get("KRILL_NAME")
         or str(file_cfg.get("profile") or root.name or "agent")
     )
     profile = re.sub(r"[^a-z0-9_-]+", "-", raw_profile.strip().lower()).strip("-") or "agent"
@@ -262,7 +262,7 @@ def parse_tail_event(line: str, default_channel: str = "") -> tuple[str | None, 
     cursor = str(ev.get("cursor")).strip() if ev.get("cursor") is not None else None
     ev_type = str(ev.get("type") or "").strip()
     if ev_type and ev_type != "message.posted":
-        # Advance cursor on edits/deletes/receipts without re-triggering an agent turn.
+        # Advance cursor on edits/deletes/receipts without re-triggering an krill turn.
         return cursor, None
     msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else ev
     if not isinstance(msg_obj, dict):

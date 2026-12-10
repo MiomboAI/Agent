@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import (
+from krill_plugin import (
     CliStreamError,
     emit_progress,
     emit_turn,
@@ -109,7 +109,7 @@ def main() -> None:
     if session_id:
         argv.extend(["-S", session_id])
 
-    workdir = Path(os.environ.get("AGENT_WORKDIR") or os.getcwd())
+    workdir = Path(os.environ.get("KRILL_WORKDIR") or os.getcwd())
     since_ms = int(time.time() * 1000)
 
     sid = session_id

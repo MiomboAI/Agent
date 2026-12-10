@@ -538,7 +538,7 @@ class SlackApi:
         options: list[str],
         *,
         addr: str | None = None,
-        action_prefix: str = "agent_choice",
+        action_prefix: str = "krill_choice",
     ) -> dict[str, Any]:
         """Post an interactive Block Kit button prompt whose clicks route back via `block_actions`."""
         clean_q = question.strip()

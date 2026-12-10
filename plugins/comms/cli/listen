@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive local terminal chat comms plugin (`agent plugin cli`)."""
+"""Interactive local terminal chat comms plugin (`krill plugin cli`)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import agent_root, load_env, now_ms, poll_outbox, push_inbox
+from krill_plugin import krill_root, load_env, now_ms, poll_outbox, push_inbox
 
 
 def main() -> None:
-    root = agent_root()
+    root = krill_root()
     load_env(root)
     scope = "local"
     args = sys.argv[1:]

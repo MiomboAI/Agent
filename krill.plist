@@ -1,29 +1,28 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  macOS LaunchAgent template for Agent v2 (`agent boot`).
-  Replace AGENT_DIR with your agent instance directory and run a second LaunchAgent
-  for `agent adapter slack` if connecting to Slack.
+  macOS LaunchAgent template for Krill (`krill boot`).
+  Replace KRILL_DIR with your instance directory.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.miombo.agent</string>
+  <string>com.miombo.krill</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>export AGENT_ROOT=AGENT_DIR; exec AGENT_DIR/bin/agent boot</string>
+    <string>export KRILL_ROOT=KRILL_DIR; exec KRILL_DIR/bin/current boot</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>AGENT_DIR</string>
+  <string>KRILL_DIR</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>AGENT_DIR/agent.out.log</string>
+  <string>KRILL_DIR/krill.out.log</string>
   <key>StandardErrorPath</key>
-  <string>AGENT_DIR/agent.err.log</string>
+  <string>KRILL_DIR/krill.err.log</string>
 </dict>
 </plist>

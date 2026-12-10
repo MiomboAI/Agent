@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Push-realtime Hosted Vercel Board listener (`agent plugin vercel-board`).
+"""Push-realtime Hosted Vercel Board listener (`krill plugin vercel-board`).
 
 Event-driven in steady state (zero polling):
   - Inbound: persistent `vb tail --json [--after <cursor>]` live event stream
   - Typing: asynchronous best-effort `vb typing <thread_id>` when a turn is triggered
-  - Outbound: `DirWatcher` (`inotify`/`kqueue`) on `$AGENT_ROOT/state/outbox/vercel-board/`
+  - Outbound: `DirWatcher` (`inotify`/`kqueue`) on `$KRILL_ROOT/state/outbox/vercel-board/`
     with live streaming replies (`vb reply`/`vb post` + throttled `vb edit`)
 """
 
@@ -24,9 +24,9 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parents[1] / "lib"))
 
-from agent_plugin import (
+from krill_plugin import (
     DirWatcher,
-    agent_root,
+    krill_root,
     atomic_write_json,
     ensure_private_dir,
     poll_outbox,
@@ -61,7 +61,7 @@ def _load_state(path: Path) -> tuple[list[str], str | None]:
 
 
 def main() -> int:
-    root = agent_root()
+    root = krill_root()
     cfg = load_vb_config(root)
     state_path = root / "state" / "vercel-board" / "seen.json"
     outbox_dir = root / "state" / "outbox" / "vercel-board"

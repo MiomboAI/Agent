@@ -41,7 +41,7 @@ pub(super) fn wake_value(
     }
     if positional.len() < 2 {
         return Err(Error::msg(
-            "usage: agent ctl wake <delay_secs> <prompt...> [--addr <addr>] [--every <secs>]",
+            "usage: krill ctl wake <delay_secs> <prompt...> [--addr <addr>] [--every <secs>]",
         ));
     }
     let delay_secs = positional[0]
@@ -123,7 +123,7 @@ pub(super) fn event_value(
     }
     if text.trim().is_empty() {
         return Err(Error::msg(
-            "usage: agent ctl event --text <text> [--addr <addr>] [--sender S] [--trust owner|lead|peer|external] [--kind signal|message]",
+            "usage: krill ctl event --text <text> [--addr <addr>] [--sender S] [--trust owner|lead|peer|external] [--kind signal|message]",
         ));
     }
     let addr = match addr {
@@ -171,7 +171,7 @@ pub(super) fn cancel_value(
 
 pub(super) fn restart_daemon_value(layout: &Layout, args: &[String]) -> Result<Value> {
     let Some(name) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-        return Err(Error::msg("usage: agent ctl restart <daemon|all>"));
+        return Err(Error::msg("usage: krill ctl restart <daemon|all>"));
     };
     if !name
         .chars()
@@ -201,7 +201,7 @@ pub(super) fn promote_value(
 ) -> Result<Value> {
     let Some(raw_bin) = args.first() else {
         return Err(Error::msg(
-            "usage: agent ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--no-reload]",
+            "usage: krill ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--no-reload]",
         ));
     };
     let bin = PathBuf::from(raw_bin);
@@ -303,7 +303,7 @@ pub(super) fn check_value(layout: &Layout, args: &[String]) -> Result<String> {
             }
             other => {
                 return Err(Error::msg(format!(
-                    "unknown check option: {other}\nusage: agent ctl check [--binary <path>] [--skip-plugins]"
+                    "unknown check option: {other}\nusage: krill ctl check [--binary <path>] [--skip-plugins]"
                 )));
             }
         }
@@ -345,9 +345,9 @@ pub(super) fn check_value(layout: &Layout, args: &[String]) -> Result<String> {
 fn run_binary_selftest(bin: &Path) -> std::result::Result<(), String> {
     let out = Command::new(bin)
         .arg("selftest")
-        .env_remove("AGENT_ROOT")
-        .env_remove("AGENT_ENV_FILE")
-        .env_remove("AGENT_PLUGINS_DIR")
+        .env_remove("KRILL_ROOT")
+        .env_remove("KRILL_ENV_FILE")
+        .env_remove("KRILL_PLUGINS_DIR")
         .output()
         .map_err(|err| format!("running candidate selftest {}: {err}", bin.display()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);

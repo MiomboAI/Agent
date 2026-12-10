@@ -2,8 +2,8 @@
 """Isolated end-to-end evaluation harness for Agent (`eval/run.py`).
 
 Runs deterministic standard, coding, memory, capability, worker, streaming, and discretion
-tasks in clean isolated temporary `AGENT_ROOT` workspaces through the real `agent kernel`
-+ `agent plugin sim` stack. Reports per-task pass/fail, latency, TTFT, LLM tool steps,
+tasks in clean isolated temporary `KRILL_ROOT` workspaces through the real `krill kernel`
++ `krill plugin sim` stack. Reports per-task pass/fail, latency, TTFT, LLM tool steps,
 kernel peak RSS (full process tree), and optional diff against a saved baseline JSON.
 
 Examples:
@@ -127,7 +127,7 @@ def count_session_tool_steps(root: Path) -> int | None:
 
 
 class IsolatedTaskHarness:
-    """Controls one isolated `agent kernel` + `agent plugin sim` pair for a single eval task."""
+    """Controls one isolated `krill kernel` + `krill plugin sim` pair for a single eval task."""
 
     def __init__(
         self,
@@ -229,15 +229,15 @@ def run_one_task(
     try:
         ctx = task.setup(root)
         env = dict(base_env)
-        env["AGENT_ROOT"] = str(root)
-        # Only set AGENT_PLUGINS_DIR when binary lives outside the repo; otherwise let
-        # `$AGENT_ROOT/plugins` take priority ahead of bundled `<repo>/plugins` naturally!
+        env["KRILL_ROOT"] = str(root)
+        # Only set KRILL_PLUGINS_DIR when binary lives outside the repo; otherwise let
+        # `$KRILL_ROOT/plugins` take priority ahead of bundled `<repo>/plugins` naturally!
         try:
             binary.resolve().relative_to(REPO_ROOT.resolve())
-            env.pop("AGENT_PLUGINS_DIR", None)
+            env.pop("KRILL_PLUGINS_DIR", None)
         except ValueError:
-            env["AGENT_PLUGINS_DIR"] = str(REPO_ROOT / "plugins")
-        env["AGENT_BIN"] = str(binary)
+            env["KRILL_PLUGINS_DIR"] = str(REPO_ROOT / "plugins")
+        env["KRILL_BIN"] = str(binary)
         for k, v in task.extra_env:
             env[k] = v
 
@@ -338,11 +338,11 @@ def print_summary(report: dict[str, Any], baseline: dict[str, Any] | None = None
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run isolated end-to-end Agent evaluations.")
-    ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "agent"))
+    ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "krill"))
     ap.add_argument("--engine", default="openai", help="Engine name (openai, anthropic, pi, codex, agy, mock, ...)")
-    ap.add_argument("--model", default="", help="Optional AGENT_MODEL override")
-    ap.add_argument("--effort", default="", help="Optional AGENT_EFFORT override")
-    ap.add_argument("--api-url", default="", help="Optional AGENT_API_URL override")
+    ap.add_argument("--model", default="", help="Optional KRILL_MODEL override")
+    ap.add_argument("--effort", default="", help="Optional KRILL_EFFORT override")
+    ap.add_argument("--api-url", default="", help="Optional KRILL_API_URL override")
     ap.add_argument("--api-key-env", default="", help="Env var holding API key (e.g. CEREBRAS_API_KEY)")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs (default: all)")
     ap.add_argument("--parallel", type=int, default=1, help="Number of isolated tasks to run in parallel (default: 1)")
@@ -360,7 +360,7 @@ def main() -> int:
 
     binary = Path(args.binary)
     if not binary.is_file():
-        binary = REPO_ROOT / "target" / "debug" / "agent"
+        binary = REPO_ROOT / "target" / "debug" / "krill"
     if not binary.is_file():
         print(f"eval: agent binary not found at {args.binary}; run `cargo build --release`", file=sys.stderr)
         return 2
@@ -378,19 +378,19 @@ def main() -> int:
     env = os.environ.copy()
     use_mock = args.engine == "mock"
     if not use_mock:
-        env["AGENT_ENGINE"] = args.engine
+        env["KRILL_ENGINE"] = args.engine
     if args.model:
-        env["AGENT_MODEL"] = args.model
+        env["KRILL_MODEL"] = args.model
     if args.effort:
-        env["AGENT_EFFORT"] = args.effort
+        env["KRILL_EFFORT"] = args.effort
     if args.api_url:
-        env["AGENT_API_URL"] = args.api_url
+        env["KRILL_API_URL"] = args.api_url
     if args.api_key_env:
         val = os.environ.get(args.api_key_env, "").strip()
         if not val:
             print(f"eval: env var {args.api_key_env} is empty", file=sys.stderr)
             return 2
-        env["AGENT_API_KEY"] = val
+        env["KRILL_API_KEY"] = val
 
     keep_failed = Path(args.keep_failed_dir) if args.keep_failed_dir else None
     workers = max(1, int(args.parallel))
@@ -439,7 +439,7 @@ def main() -> int:
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_head": subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True).strip(),
         "engine": args.engine,
-        "model": args.model or env.get("AGENT_MODEL", ""),
+        "model": args.model or env.get("KRILL_MODEL", ""),
         "tasks": task_results,
         "summary": {
             "passed": passed,

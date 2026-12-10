@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from agent_plugin import agent_root, ensure_private_dir
+from krill_plugin import krill_root, ensure_private_dir
 
 SCHEMA_VERSION = "2"
 SCHEMA_SQL = """
@@ -315,7 +315,7 @@ def cmd_search(db_path: Path, args: list[str]) -> dict[str, Any]:
     query = " ".join(terms).strip()
     if not query:
         raise ValueError(
-            "usage: agent ctl memory search <query> [--addr A] [--sender S] [--since ISO] [--until ISO] [--limit N] [--context K]"
+            "usage: krill ctl memory search <query> [--addr A] [--sender S] [--since ISO] [--until ISO] [--limit N] [--context K]"
         )
 
     filters = {"addr": addr, "sender": sender, "since": since, "until": until, "limit": limit}
@@ -330,8 +330,8 @@ def cmd_search(db_path: Path, args: list[str]) -> dict[str, Any]:
             q_tokens = [_quote_fts_token(t) for t in query.split() if t]
             rows = _run_fts(con, " ".join(q_tokens), **filters) if q_tokens else []
 
-        # Detect if Stage 1/2 ONLY matched the currently-being-answered inbound question on AGENT_ADDR.
-        cur_addr = os.environ.get("AGENT_ADDR", "").strip()
+        # Detect if Stage 1/2 ONLY matched the currently-being-answered inbound question on KRILL_ADDR.
+        cur_addr = os.environ.get("KRILL_ADDR", "").strip()
         cur_in_seq: int | None = None
         if cur_addr:
             latest_in = con.execute(
@@ -494,7 +494,7 @@ def cmd_sessions(db_path: Path, args: list[str]) -> dict[str, Any]:
 def cmd_sql(db_path: Path, args: list[str]) -> dict[str, Any]:
     query = " ".join(args).strip()
     if not query:
-        raise ValueError('usage: agent ctl memory sql "<SELECT ...>"')
+        raise ValueError('usage: krill ctl memory sql "<SELECT ...>"')
     con = open_readonly(db_path)
     try:
         cur = con.execute(query)
@@ -537,7 +537,7 @@ def cmd_describe(root: Path, db_path: Path) -> dict[str, Any]:
 def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
         print(
-            "Usage: agent ctl memory <search|read|sessions|sql|describe|rebuild> [args...]\n"
+            "Usage: krill ctl memory <search|read|sessions|sql|describe|rebuild> [args...]\n"
             "  search <query> [--addr A] [--sender S] [--since ISO] [--until ISO] [--limit N] [--context K]\n"
             "  read [--from S --to E | <seq> [to] | --around S [--window W] | --tail N] [--addr A]\n"
             "  sessions [--limit N] [--since ISO]\n"
@@ -546,7 +546,7 @@ def main() -> None:
             "  rebuild"
         )
         return
-    root = agent_root()
+    root = krill_root()
     cmd, rest = sys.argv[1], sys.argv[2:]
     try:
         if cmd == "rebuild":

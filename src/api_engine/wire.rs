@@ -170,7 +170,7 @@ struct ToolSpec {
 const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "bash",
-        description: "Run a bash -c command in the workspace (also runs `agent ctl`). Detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
+        description: "Run a bash -c command in the workspace (also runs `krill ctl`). Detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
         parameters: || {
             json!({
                 "type": "object",

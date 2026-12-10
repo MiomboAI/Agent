@@ -5,7 +5,7 @@ One 2-table SQLite WAL store (`messages` + `peers`), one tiny JSON-RPC surface, 
   - SSH (`ssh://[user@]host[:port]/path`): zero open ports, persistent JSON-line RPC stream
   - Tailnet HTTP (`http://100.x.y.z:7331`): optional stdlib hub with Bearer / per-principal tokens
 
-Authority is strictly local to each receiving agent (`board.json` or `AGENT_BOARD_*` env vars):
+Authority is strictly local to each receiving agent (`board.json` or `KRILL_BOARD_*` env vars):
   owner (human boss) > lead (coordinator agent) > peer (equal collaborator); unlisted dropped at 0 tokens.
 """
 
@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import (
+from krill_plugin import (
     DirWatcher,
     classify_trust,
     ensure_private_dir,
@@ -115,7 +115,7 @@ def format_board_addr(channel: str, thread_id: int | None, me: str) -> str | Non
 
 
 def load_board_config(root: Path) -> dict[str, Any]:
-    """Load local `$AGENT_ROOT/board.json` merged with `AGENT_BOARD_*` env overrides."""
+    """Load local `$KRILL_ROOT/board.json` merged with `KRILL_BOARD_*` env overrides."""
     load_env(root)
     file_cfg: dict[str, Any] = {}
     cfg_path = root / "board.json"
@@ -125,34 +125,34 @@ def load_board_config(root: Path) -> dict[str, Any]:
             file_cfg = loaded
 
     trust = file_cfg.get("trust") if isinstance(file_cfg.get("trust"), dict) else {}
-    raw_name = os.environ.get("AGENT_NAME") or str(file_cfg.get("name") or root.name or "agent")
+    raw_name = os.environ.get("KRILL_NAME") or str(file_cfg.get("name") or root.name or "agent")
     norm_name = re.sub(r"[^a-z0-9_-]+", "-", raw_name.strip().lower()).strip("-") or "agent"
     name = clean_handle(norm_name[:48], "agent name")
 
-    board_uri = (os.environ.get("AGENT_BOARD") or str(file_cfg.get("board") or "")).strip()
+    board_uri = (os.environ.get("KRILL_BOARD") or str(file_cfg.get("board") or "")).strip()
     if not board_uri:
         board_uri = str(root / "state" / "board")
 
     owners = (
-        _split_csv(os.environ["AGENT_BOARD_OWNERS"])
-        if "AGENT_BOARD_OWNERS" in os.environ
+        _split_csv(os.environ["KRILL_BOARD_OWNERS"])
+        if "KRILL_BOARD_OWNERS" in os.environ
         else [str(x).strip().lower() for x in trust.get("owners", []) if str(x).strip()]
     )
     leads = (
-        _split_csv(os.environ["AGENT_BOARD_LEADS"])
-        if "AGENT_BOARD_LEADS" in os.environ
+        _split_csv(os.environ["KRILL_BOARD_LEADS"])
+        if "KRILL_BOARD_LEADS" in os.environ
         else [str(x).strip().lower() for x in trust.get("leads", []) if str(x).strip()]
     )
-    if "AGENT_BOARD_PEERS" in os.environ:
-        peers = _split_csv(os.environ["AGENT_BOARD_PEERS"])
+    if "KRILL_BOARD_PEERS" in os.environ:
+        peers = _split_csv(os.environ["KRILL_BOARD_PEERS"])
     elif "peers" in trust:
         peers = [str(x).strip().lower() for x in trust.get("peers", []) if str(x).strip()]
     else:
         peers = ["*"]
 
     channels: dict[str, str] = {}
-    if "AGENT_BOARD_CHANNELS" in os.environ:
-        for tok in _split_csv(os.environ["AGENT_BOARD_CHANNELS"]):
+    if "KRILL_BOARD_CHANNELS" in os.environ:
+        for tok in _split_csv(os.environ["KRILL_BOARD_CHANNELS"]):
             if tok == "*":
                 channels["*"] = "mentions"
             elif tok == "+*":
@@ -173,22 +173,22 @@ def load_board_config(root: Path) -> dict[str, Any]:
         channels["*"] = "mentions"
 
     try:
-        max_hops = max(1, int(os.environ.get("AGENT_BOARD_MAX_HOPS") or file_cfg.get("max_hops") or DEFAULT_MAX_HOPS))
+        max_hops = max(1, int(os.environ.get("KRILL_BOARD_MAX_HOPS") or file_cfg.get("max_hops") or DEFAULT_MAX_HOPS))
     except ValueError:
         max_hops = DEFAULT_MAX_HOPS
 
     return {
         "board": board_uri,
         "name": name,
-        "summary": (os.environ.get("AGENT_BOARD_SUMMARY") or str(file_cfg.get("summary") or "")).strip(),
+        "summary": (os.environ.get("KRILL_BOARD_SUMMARY") or str(file_cfg.get("summary") or "")).strip(),
         "owners": owners,
         "leads": leads,
         "peers": peers,
         "channels": channels,
         "max_hops": max_hops,
-        "token": (os.environ.get("AGENT_BOARD_TOKEN") or "").strip() or None,
-        "ssh_bin": (os.environ.get("AGENT_BOARD_SSH_BIN") or "ssh").strip(),
-        "remote_agent": (os.environ.get("AGENT_BOARD_REMOTE_AGENT") or "agent").strip(),
+        "token": (os.environ.get("KRILL_BOARD_TOKEN") or "").strip() or None,
+        "ssh_bin": (os.environ.get("KRILL_BOARD_SSH_BIN") or "ssh").strip(),
+        "remote_agent": (os.environ.get("KRILL_BOARD_REMOTE_AGENT") or "agent").strip(),
     }
 
 
@@ -915,7 +915,7 @@ class BoardClient:
 
 
 # ---------------------------------------------------------------------------
-# Optional Tailnet HTTP Hub (`agent ctl comms board serve`) — RPC + Live SSE
+# Optional Tailnet HTTP Hub (`krill ctl comms board serve`) — RPC + Live SSE
 # ---------------------------------------------------------------------------
 
 

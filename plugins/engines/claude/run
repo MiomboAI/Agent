@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import StreamEmitter, emit_turn, engine_config, read_prompt, run_messages_stream
+from krill_plugin import StreamEmitter, emit_turn, engine_config, read_prompt, run_messages_stream
 
 ROOT_ALLOWED_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Skill,Agent"
 
@@ -13,7 +13,7 @@ prompt = read_prompt()
 model = cfg["model"]
 effort = cfg["effort"]
 session_id = cfg["session_id"]
-perm_mode = os.environ.get("AGENT_CLAUDE_PERMISSION_MODE", "").strip()
+perm_mode = os.environ.get("KRILL_CLAUDE_PERMISSION_MODE", "").strip()
 
 # `stream-json` + `--include-partial-messages` streams text deltas live; `--verbose` is required by
 # the CLI for stream-json in print mode. The final `result` event carries reply, session, and usage.

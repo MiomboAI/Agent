@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-replication & fork plugin (`agent ctl clone`).
+"""Self-replication & fork plugin (`krill ctl clone`).
 
 Creates, configures, verifies, and optionally boots a sibling or modified-source
 agent instance at a local path or over SSH/Tailscale (`ssh://[user@]host/path`).
@@ -21,14 +21,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from agent_plugin import agent_root, atomic_write_json, atomic_write_text, ensure_private_dir, load_env, now_ms
+from krill_plugin import krill_root, atomic_write_json, atomic_write_text, ensure_private_dir, load_env, now_ms
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
 def usage() -> str:
     return (
-        "Usage: agent ctl clone <command> [args]\n"
+        "Usage: krill ctl clone <command> [args]\n"
         "Commands:\n"
         "  create <dest|ssh://host/path> --name <name> [options]\n"
         "      --binary <path>          Binary to install (default: current agent binary)\n"
@@ -39,13 +39,13 @@ def usage() -> str:
         "      --leads <csv>            board.json trust.leads (default: empty)\n"
         "      --peers <csv>            board.json trust.peers (default: '*')\n"
         "      --daemons <csv>          Write daemons.json for Layer 0 supervision (e.g. board,heartbeat)\n"
-        "      --engine <name>          Set AGENT_ENGINE in target .env (non-secret)\n"
-        "      --model <name>           Set AGENT_MODEL in target .env (non-secret)\n"
+        "      --engine <name>          Set KRILL_ENGINE in target .env (non-secret)\n"
+        "      --model <name>           Set KRILL_MODEL in target .env (non-secret)\n"
         "      --copy-plugins           Copy bundled + instance plugins into target/plugins\n"
         "      --start                  Boot target under Layer 0 (`bin/current boot`) and wait for READY\n"
         "      --mock                   Pass `--mock` when booting with `--start`\n"
         "  inspect <dest|ssh://host/path>\n"
-        "      Query `agent ctl status` for a local or SSH/Tailscale clone\n"
+        "      Query `krill ctl status` for a local or SSH/Tailscale clone\n"
     )
 
 
@@ -64,22 +64,22 @@ def _resolve_source_binary(root: Path, explicit: str | None) -> Path:
     candidates = []
     if explicit:
         candidates.append(Path(explicit).expanduser())
-    if os.environ.get("AGENT_BIN"):
-        candidates.append(Path(os.environ["AGENT_BIN"]))
+    if os.environ.get("KRILL_BIN"):
+        candidates.append(Path(os.environ["KRILL_BIN"]))
     cur = root / "bin" / "current"
     if cur.exists():
         candidates.append(cur.resolve())
-    which = shutil.which("agent")
+    which = shutil.which("krill")
     if which:
         candidates.append(Path(which))
     for p in candidates:
         if p.is_file() and os.access(p, os.X_OK):
             return p.resolve()
-    raise ValueError("could not locate an executable agent binary; pass --binary <path>")
+    raise ValueError("could not locate an executable krill binary; pass --binary <path>")
 
 
 def _verify_binary(binary: Path) -> None:
-    clean_env = {k: v for k, v in os.environ.items() if k not in ("AGENT_ROOT", "AGENT_ENV_FILE", "AGENT_PLUGINS_DIR")}
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("KRILL_ROOT", "KRILL_ENV_FILE", "KRILL_PLUGINS_DIR")}
     proc = subprocess.run([str(binary), "selftest"], env=clean_env, capture_output=True, text=True, timeout=20)
     if proc.returncode != 0 or "SELFTEST_OK" not in proc.stdout:
         raise RuntimeError(f"source binary failed selftest ({binary}): {proc.stderr.strip()}")
@@ -133,11 +133,11 @@ def _build_config_files(opts: dict[str, Any]) -> dict[str, str]:
     daemons = _split_csv(opts["daemons"])
     if daemons:
         files["daemons.json"] = json.dumps({"daemons": daemons}, indent=2) + "\n"
-    env_lines = [f"AGENT_NAME={opts['name']}"]
+    env_lines = [f"KRILL_NAME={opts['name']}"]
     if opts["engine"]:
-        env_lines.append(f"AGENT_ENGINE={opts['engine']}")
+        env_lines.append(f"KRILL_ENGINE={opts['engine']}")
     if opts["model"]:
-        env_lines.append(f"AGENT_MODEL={opts['model']}")
+        env_lines.append(f"KRILL_MODEL={opts['model']}")
     files[".env"] = "\n".join(env_lines) + "\n"
     return files
 
@@ -147,7 +147,7 @@ def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any],
     for sub in ("bin/releases", "run/logs", "state/inbox", "state/outbox", "state/threads", "state/sessions", "state/timers", "state/memory"):
         ensure_private_dir(dest / sub)
 
-    rel_name = f"agent-clone-{now_ms()}-{os.getpid()}"
+    rel_name = f"krill-clone-{now_ms()}-{os.getpid()}"
     rel_bin = dest / "bin" / "releases" / rel_name
     shutil.copy2(binary, rel_bin)
     rel_bin.chmod(0o700)
@@ -165,10 +165,10 @@ def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any],
         atomic_write_text(dest / name, content)
 
     check_env = os.environ.copy()
-    check_env["AGENT_ROOT"] = str(dest)
-    check_env.pop("AGENT_ENV_FILE", None)
+    check_env["KRILL_ROOT"] = str(dest)
+    check_env.pop("KRILL_ENV_FILE", None)
     if opts["copy_plugins"]:
-        check_env["AGENT_PLUGINS_DIR"] = str(dest / "plugins")
+        check_env["KRILL_PLUGINS_DIR"] = str(dest / "plugins")
     chk = subprocess.run([str(cur_link), "ctl", "check"], env=check_env, capture_output=True, text=True, timeout=30)
     if chk.returncode != 0:
         raise RuntimeError(f"cloned instance failed `ctl check`: {chk.stderr.strip()}")
@@ -225,7 +225,7 @@ def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any],
 
 
 def _ssh_run(host: str, script: str, *, stdin_bytes: bytes | None = None, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
-    ssh_bin = os.environ.get("AGENT_CLONE_SSH_BIN", "ssh").strip() or "ssh"
+    ssh_bin = os.environ.get("KRILL_CLONE_SSH_BIN", "ssh").strip() or "ssh"
     return subprocess.run(
         [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, script],
         input=stdin_bytes,
@@ -237,7 +237,7 @@ def _ssh_run(host: str, script: str, *, stdin_bytes: bytes | None = None, timeou
 
 def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dict[str, Any], cfg_files: dict[str, str]) -> dict[str, Any]:
     q = shlex.quote
-    rel_name = f"agent-clone-{now_ms()}-{os.getpid()}"
+    rel_name = f"krill-clone-{now_ms()}-{os.getpid()}"
     rel_bin = f"{remote_path.rstrip('/')}/bin/releases/{rel_name}"
     cur_bin = f"{remote_path.rstrip('/')}/bin/current"
 
@@ -292,7 +292,7 @@ def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dic
         if res.returncode != 0:
             raise RuntimeError(f"ssh write {name} failed: {res.stderr.decode('utf-8', 'replace').strip()}")
 
-    chk_cmd = f"AGENT_ROOT={q(remote_path)} {q(cur_bin)} ctl check"
+    chk_cmd = f"KRILL_ROOT={q(remote_path)} {q(cur_bin)} ctl check"
     res = _ssh_run(host, chk_cmd)
     if res.returncode != 0:
         raise RuntimeError(f"remote `ctl check` failed: {res.stderr.decode('utf-8', 'replace').strip()}")
@@ -301,7 +301,7 @@ def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dic
     if opts["start"]:
         mock_flag = " --mock" if opts["mock"] else ""
         boot_log = f"{remote_path.rstrip('/')}/run/logs/boot.log"
-        start_cmd = f"nohup env AGENT_ROOT={q(remote_path)} {q(cur_bin)} boot{mock_flag} >> {q(boot_log)} 2>&1 </dev/null &"
+        start_cmd = f"nohup env KRILL_ROOT={q(remote_path)} {q(cur_bin)} boot{mock_flag} >> {q(boot_log)} 2>&1 </dev/null &"
         res = _ssh_run(host, start_cmd)
         if res.returncode != 0:
             raise RuntimeError(f"remote boot start failed: {res.stderr.decode('utf-8', 'replace').strip()}")
@@ -324,7 +324,7 @@ def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dic
 
 def cmd_create(root: Path, args: list[str]) -> None:
     if not args:
-        raise ValueError("usage: agent ctl clone create <dest|ssh://host/path> --name <name> [options]")
+        raise ValueError("usage: krill ctl clone create <dest|ssh://host/path> --name <name> [options]")
     dest_raw = args[0]
     opts: dict[str, Any] = {
         "name": None,
@@ -383,13 +383,13 @@ def cmd_create(root: Path, args: list[str]) -> None:
 
 def cmd_inspect(args: list[str]) -> None:
     if not args:
-        raise ValueError("usage: agent ctl clone inspect <dest|ssh://host/path>")
+        raise ValueError("usage: krill ctl clone inspect <dest|ssh://host/path>")
     kind, host, path = _parse_dest(args[0])
     if kind == "ssh":
         assert host is not None
         q = shlex.quote
         cur_bin = f"{path.rstrip('/')}/bin/current"
-        res = _ssh_run(host, f"AGENT_ROOT={q(path)} {q(cur_bin)} ctl status")
+        res = _ssh_run(host, f"KRILL_ROOT={q(path)} {q(cur_bin)} ctl status")
         if res.returncode != 0:
             raise RuntimeError(f"remote inspect failed: {res.stderr.decode('utf-8', 'replace').strip()}")
         sys.stdout.write(res.stdout.decode("utf-8", "replace"))
@@ -399,8 +399,8 @@ def cmd_inspect(args: list[str]) -> None:
         if not cur_bin.exists():
             raise ValueError(f"no cloned agent binary at {cur_bin}")
         env = os.environ.copy()
-        env["AGENT_ROOT"] = str(dest)
-        env.pop("AGENT_ENV_FILE", None)
+        env["KRILL_ROOT"] = str(dest)
+        env.pop("KRILL_ENV_FILE", None)
         proc = subprocess.run([str(cur_bin), "ctl", "status"], env=env, capture_output=True, text=True, timeout=15)
         if proc.returncode != 0:
             raise RuntimeError(f"inspect failed: {proc.stderr.strip()}")
@@ -408,7 +408,7 @@ def cmd_inspect(args: list[str]) -> None:
 
 
 def main() -> int:
-    root = agent_root()
+    root = krill_root()
     load_env(root)
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):

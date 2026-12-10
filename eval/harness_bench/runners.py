@@ -1,4 +1,4 @@
-"""Symmetric isolated runners for Agent v3, Microsoft Freehand, and OpenClaw."""
+"""Symmetric isolated runners for Krill, Microsoft Freehand, and OpenClaw."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_AGENT_BIN = Path(
-    os.environ.get("BENCH_AGENT_BIN", str(REPO_ROOT / "target" / "release" / "agent"))
+DEFAULT_KRILL_BIN = Path(
+    os.environ.get("BENCH_KRILL_BIN", str(REPO_ROOT / "target" / "release" / "krill"))
 )
 DEFAULT_FREEHAND_SRC = Path(
     os.environ.get(
@@ -24,21 +24,21 @@ DEFAULT_FREEHAND_SRC = Path(
 )
 
 
-def run_agent_v3(
+def run_krill(
     proxy_url: str,
     model: str,
     ws: Path,
     prompts: list[str],
     *,
-    agent_bin: Path = DEFAULT_AGENT_BIN,
+    krill_bin: Path = DEFAULT_KRILL_BIN,
     timeout_s: float = 120.0,
     max_steps: int = 40,
     extra_env: dict[str, str] | None = None,
     harness_cfg: dict[str, object] | None = None,
     interrupt_spec: dict[str, object] | None = None,
 ) -> tuple[list[str], float, str | None]:
-    """Run a multi-turn task against Agent v3 (`agent kernel`) inside workspace `ws`."""
-    root = Path(tempfile.mkdtemp(prefix="hb_av3_"))
+    """Run a multi-turn task against Krill (`krill kernel`) inside workspace `ws`."""
+    root = Path(tempfile.mkdtemp(prefix="hb_krill_"))
     for sub in ("state/inbox", "state/outbox/cli", "state/threads", "state/sessions", "state/memory", "run"):
         (root / sub).mkdir(parents=True, exist_ok=True)
 
@@ -56,13 +56,13 @@ def run_agent_v3(
             )
 
     env_lines = [
-        "AGENT_ENGINE=openai",
-        f"AGENT_API_URL={proxy_url}",
-        "AGENT_API_KEY=proxy-key",
-        f"AGENT_MODEL={model}",
-        "AGENT_MAX_TOKENS=16384",
-        f"AGENT_MAX_TOOL_STEPS={max_steps}",
-        f"AGENT_TURN_TIMEOUT_SECS={int(timeout_s)}",
+        "KRILL_ENGINE=openai",
+        f"KRILL_API_URL={proxy_url}",
+        "KRILL_API_KEY=proxy-key",
+        f"KRILL_MODEL={model}",
+        "KRILL_MAX_TOKENS=16384",
+        f"KRILL_MAX_TOOL_STEPS={max_steps}",
+        f"KRILL_TURN_TIMEOUT_SECS={int(timeout_s)}",
     ]
     if extra_env:
         for k, v in extra_env.items():
@@ -71,12 +71,12 @@ def run_agent_v3(
 
     env = {
         **os.environ,
-        "AGENT_ROOT": str(root),
-        "AGENT_WORKDIR": str(ws),
-        "AGENT_WORKERS_NATIVE_ONLY": "1",
+        "KRILL_ROOT": str(root),
+        "KRILL_WORKDIR": str(ws),
+        "KRILL_WORKERS_NATIVE_ONLY": "1",
     }
     proc = subprocess.Popen(
-        [str(agent_bin), "kernel"],
+        [str(krill_bin), "kernel"],
         cwd=str(ws),
         env=env,
         stdout=subprocess.DEVNULL,
@@ -148,7 +148,7 @@ def run_agent_v3(
                     if flag_seen_at is not None and (time.perf_counter() - flag_seen_at) >= delay_s:
                         cancel_sent_at = time.perf_counter()
                         subprocess.run(
-                            [str(agent_bin), "ctl", "cancel", "cli:bench"],
+                            [str(krill_bin), "ctl", "cancel", "cli:bench"],
                             env=env,
                             capture_output=True,
                             timeout=10,

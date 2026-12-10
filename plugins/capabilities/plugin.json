@@ -16,5 +16,5 @@
     "mcp-call",
     "doctor"
   ],
-  "prompt_hint": "Skills & MCP (`agent ctl capabilities`): `skills|skill|mcps|mcp-tools|mcp-call|doctor`."
+  "prompt_hint": "Skills & MCP (`krill ctl capabilities`): `skills|skill|mcps|mcp-tools|mcp-call|doctor`."
 }

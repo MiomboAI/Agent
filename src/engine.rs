@@ -2,7 +2,7 @@
 //!
 //! Under the plugin model, the Rust kernel knows zero CLI flags or model catalogs.
 //! Every engine (`agy`, `claude`, `codex`, `pi`, `kimi`, `grok`, `muse`, or custom)
-//! is an executable plugin at `plugins/engines/<name>/run` (or `AGENT_COMMAND`).
+//! is an executable plugin at `plugins/engines/<name>/run` (or `KRILL_COMMAND`).
 
 use crate::api_engine::{ApiEngine, ApiProtocol};
 use crate::error::{Error, Result};
@@ -28,7 +28,7 @@ pub type StreamCallback<'a> = &'a (dyn Fn(&str) + Send + Sync);
 /// Asynchronous mid-turn control signal polled between tool-loop steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnInterrupt {
-    /// Abort the in-flight turn cleanly (`agent ctl cancel <addr>`).
+    /// Abort the in-flight turn cleanly (`krill ctl cancel <addr>`).
     Cancel,
     /// Inject a newly arrived urgent message directly into the active turn.
     Steer(String),
@@ -47,7 +47,7 @@ pub struct TurnRequest<'a> {
     pub session_id: Option<&'a str>,
     /// Working directory for the turn subprocess.
     pub workdir: &'a Path,
-    /// Extra environment variables (`AGENT_ROOT`, `AGENT_ADDR`, `AGENT_BIN`, etc.).
+    /// Extra environment variables (`KRILL_ROOT`, `KRILL_ADDR`, `KRILL_BIN`, etc.).
     pub env: &'a [(String, String)],
     /// Optional progressive streaming callback for cumulative visible text deltas.
     pub on_delta: Option<StreamCallback<'a>>,
@@ -90,7 +90,7 @@ pub trait Engine: Send + Sync {
     /// Returns an error if spawning, timeout, or non-zero exit occurs.
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult>;
 
-    /// Secret-safe runtime metadata for self-introspection (`run/ready` & `agent ctl status`).
+    /// Secret-safe runtime metadata for self-introspection (`run/ready` & `krill ctl status`).
     fn info(&self) -> Value {
         json!({ "kind": "unknown" })
     }
@@ -103,7 +103,7 @@ pub trait Engine: Send + Sync {
     }
 
     /// Whether this engine stores native JSON session transcripts compatible with
-    /// `agent ctl session compact|fork`.
+    /// `krill ctl session compact|fork`.
     fn supports_session_surgery(&self) -> bool {
         false
     }
@@ -116,7 +116,7 @@ pub trait Engine: Send + Sync {
     }
 }
 
-/// Runs any executable plugin (`plugins/engines/<name>/run` or `AGENT_COMMAND`).
+/// Runs any executable plugin (`plugins/engines/<name>/run` or `KRILL_COMMAND`).
 #[derive(Debug, Clone)]
 pub struct PluginEngine {
     program: PathBuf,
@@ -142,33 +142,33 @@ impl PluginEngine {
         }
     }
 
-    /// Resolve `AGENT_ENGINE` (or `AGENT_ENGINE=command` + `AGENT_COMMAND`) from environment.
+    /// Resolve `KRILL_ENGINE` (or `KRILL_ENGINE=command` + `KRILL_COMMAND`) from environment.
     ///
     /// # Errors
     ///
-    /// Returns an error if `AGENT_ENGINE` is missing or the plugin executable cannot be found.
+    /// Returns an error if `KRILL_ENGINE` is missing or the plugin executable cannot be found.
     pub fn from_env(layout: &Layout) -> Result<Self> {
-        let timeout_ms = std::env::var("AGENT_TIMEOUT_MS")
+        let timeout_ms = std::env::var("KRILL_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_TIMEOUT_MS);
         let timeout = Duration::from_millis(timeout_ms);
 
-        let engine_name = std::env::var("AGENT_ENGINE")
+        let engine_name = std::env::var("KRILL_ENGINE")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 Error::msg(
-                    "AGENT_ENGINE must be set (plugin name under plugins/engines/ or \"command\")",
+                    "KRILL_ENGINE must be set (plugin name under plugins/engines/ or \"command\")",
                 )
             })?;
 
         if engine_name == "command" {
-            let cmd = std::env::var("AGENT_COMMAND")
+            let cmd = std::env::var("KRILL_COMMAND")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| Error::msg("AGENT_ENGINE=command requires AGENT_COMMAND"))?;
+                .ok_or_else(|| Error::msg("KRILL_ENGINE=command requires KRILL_COMMAND"))?;
             let mut eng = Self::new("sh", vec!["-c".into(), cmd.clone()], timeout);
             eng.info = json!({
                 "kind": "command",
@@ -194,7 +194,7 @@ impl PluginEngine {
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
             };
-            env_nonempty(&format!("AGENT_{shared}"))
+            env_nonempty(&format!("KRILL_{shared}"))
                 .or_else(|| env_nonempty(&format!("{prefix}_{shared}")))
                 .or_else(|| {
                     plugin
@@ -228,13 +228,13 @@ impl PluginEngine {
 impl Engine for PluginEngine {
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult> {
         let mut env = req.env.to_vec();
-        env.push(("AGENT_WORKDIR".into(), req.workdir.display().to_string()));
+        env.push(("KRILL_WORKDIR".into(), req.workdir.display().to_string()));
         if let Some(sid) = req.session_id {
-            env.push(("AGENT_SESSION_ID".into(), sid.to_string()));
+            env.push(("KRILL_SESSION_ID".into(), sid.to_string()));
         }
         if req.on_delta.is_some() {
             // Ask the plugin to emit `{"partial": "<cumulative text>"}` stdout lines while it works.
-            env.push(("AGENT_STREAM".into(), "1".into()));
+            env.push(("KRILL_STREAM".into(), "1".into()));
         }
         let full_prompt;
         let stdin_bytes = match req.system {
@@ -316,7 +316,7 @@ impl Engine for MockEngine {
 /// Engine selection mode for [`resolve_engine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
-    /// Production mode: resolves `AGENT_ENGINE` plugin or command.
+    /// Production mode: resolves `KRILL_ENGINE` plugin or command.
     Production,
     /// Offline smoke mode: uses a deterministic [`MockEngine`].
     Mock,
@@ -326,7 +326,7 @@ pub enum EngineMode {
 ///
 /// # Errors
 ///
-/// Returns an error if `AGENT_ENGINE` is missing or invalid in [`EngineMode::Production`].
+/// Returns an error if `KRILL_ENGINE` is missing or invalid in [`EngineMode::Production`].
 pub fn resolve_engine(layout: &Layout, mode: EngineMode) -> Result<Arc<dyn Engine>> {
     if mode == EngineMode::Mock {
         return Ok(Arc::new(MockEngine::from_fn(|req| {
@@ -350,7 +350,7 @@ pub fn resolve_engine(layout: &Layout, mode: EngineMode) -> Result<Arc<dyn Engin
             })
         })));
     }
-    if let Ok(raw) = std::env::var("AGENT_ENGINE") {
+    if let Ok(raw) = std::env::var("KRILL_ENGINE") {
         match raw.trim().to_ascii_lowercase().as_str() {
             "openai" => return Ok(Arc::new(ApiEngine::from_env(layout, ApiProtocol::OpenAi)?)),
             "anthropic" => {

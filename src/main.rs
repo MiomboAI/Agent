@@ -1,12 +1,12 @@
 //! Multicall CLI: `boot`, `kernel`, `turn`, `ctl`, `plugin`, `plugins`, `selftest`.
 
-use agent::api_engine::{ApiEngine, ApiProtocol};
-use agent::boot::{run_bootloader, BootConfig};
-use agent::ctl::run_ctl;
-use agent::engine::{resolve_engine, Engine, EngineMode, MockEngine, TurnInterrupt, TurnRequest};
-use agent::error::{Error, Result};
-use agent::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
-use agent::store::{
+use krill::api_engine::{ApiEngine, ApiProtocol};
+use krill::boot::{run_bootloader, BootConfig};
+use krill::ctl::run_ctl;
+use krill::engine::{resolve_engine, Engine, EngineMode, MockEngine, TurnInterrupt, TurnRequest};
+use krill::error::{Error, Result};
+use krill::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
+use krill::store::{
     discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin, load_env_file, next_id,
     now_ms, Address, Event, EventKind, InboxSpool, Layout, Outbound, PluginKind,
 };
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
     match dispatch(&layout, &args) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("agent: {err}");
+            eprintln!("krill: {err}");
             ExitCode::from(1)
         }
     }
@@ -52,7 +52,7 @@ fn dispatch(layout: &Layout, args: &[String]) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         "-V" | "--version" => {
-            println!("agent {}", env!("CARGO_PKG_VERSION"));
+            println!("krill {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
         "boot" => {
@@ -120,7 +120,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
-        .or_else(|| std::env::var("AGENT_ENGINE").ok())
+        .or_else(|| std::env::var("KRILL_ENGINE").ok())
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
@@ -129,7 +129,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         "anthropic" => ApiProtocol::Anthropic,
         other => {
             return Err(Error::msg(format!(
-                "usage: agent turn <openai|anthropic> (got {other:?})"
+                "usage: krill turn <openai|anthropic> (got {other:?})"
             )));
         }
     };
@@ -140,18 +140,18 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         .map_err(|err| Error::io("reading prompt from stdin", err))?;
     if prompt.trim().is_empty() {
         return Err(Error::msg(
-            "agent turn requires a non-empty prompt on stdin",
+            "krill turn requires a non-empty prompt on stdin",
         ));
     }
 
     let engine = ApiEngine::from_env(layout, protocol)?;
-    let workdir = std::env::var("AGENT_WORKDIR")
+    let workdir = std::env::var("KRILL_WORKDIR")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| layout.root().to_path_buf()));
-    let session_id = std::env::var("AGENT_SESSION_ID")
+    let session_id = std::env::var("KRILL_SESSION_ID")
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
@@ -159,14 +159,14 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         .as_deref()
         .is_none_or(|sid| engine.session_needs_system(sid));
     let system_prompt = needs_system.then(|| {
-        std::env::var("AGENT_SYSTEM_PROMPT")
+        std::env::var("KRILL_SYSTEM_PROMPT")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| WORKER_SYSTEM_PROMPT.to_string())
     });
 
     let current_exe = std::env::current_exe()
-        .unwrap_or_else(|_| PathBuf::from("agent"))
+        .unwrap_or_else(|_| PathBuf::from("krill"))
         .display()
         .to_string();
     let run_bin = layout.run_bin_dir();
@@ -183,9 +183,9 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         Err(_) => run_bin.display().to_string(),
     };
     let env = vec![
-        ("AGENT_ROOT".into(), layout.root().display().to_string()),
-        ("AGENT_WORKDIR".into(), workdir.display().to_string()),
-        ("AGENT_BIN".into(), current_exe),
+        ("KRILL_ROOT".into(), layout.root().display().to_string()),
+        ("KRILL_WORKDIR".into(), workdir.display().to_string()),
+        ("KRILL_BIN".into(), current_exe),
         ("PATH".into(), path_env),
     ];
 
@@ -201,7 +201,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         workdir: &workdir,
         env: &env,
         on_delta: None,
-        poll_interrupt: Some(&interrupt_cb as agent::engine::InterruptCallback<'_>),
+        poll_interrupt: Some(&interrupt_cb as krill::engine::InterruptCallback<'_>),
     };
 
     let result = engine.run_turn(&req)?;
@@ -219,7 +219,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
 
 fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
     let Some((name, rest)) = args.split_first() else {
-        return Err(Error::msg("usage: agent plugin <name> [args...]"));
+        return Err(Error::msg("usage: krill plugin <name> [args...]"));
     };
     layout.ensure_dirs()?;
     let listen = if let Ok(plugin) = find_plugin(layout, PluginKind::Comms, name) {
@@ -237,7 +237,7 @@ fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
     };
     let err = Command::new(&listen)
         .args(rest)
-        .env("AGENT_ROOT", layout.root())
+        .env("KRILL_ROOT", layout.root())
         .exec();
     Err(Error::msg(format!("executing {}: {err}", listen.display())))
 }
@@ -253,7 +253,7 @@ fn register_signals() -> Result<Arc<AtomicBool>> {
 
 /// Offline self-test verifying inbox → kernel → outbox round trip in an isolated temp dir.
 fn run_selftest() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("agent-selftest-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("krill-selftest-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let layout = Layout::new(tmp.clone());
     let stop = Arc::new(AtomicBool::new(false));
@@ -323,7 +323,7 @@ fn run_selftest() -> Result<()> {
 }
 
 fn usage() -> &'static str {
-    "Usage: agent <command> [args]\n\
+    "Usage: krill <command> [args]\n\
      Commands:\n  \
        boot [--mock]                  Run Layer 0 watchdog supervising bin/current kernel\n  \
        kernel [--mock]                Run the file-spool microkernel\n  \

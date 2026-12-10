@@ -2,7 +2,7 @@
 //!
 //! Everything in `state/` uses one atomic `0600` JSON file per item (`inbox/`,
 //! `outbox/<comms>/`, `threads/`, `timers/`) so separate processes (kernel, comms
-//! plugins, `agent ctl`, Layer 0) collaborate cleanly without sockets or locks.
+//! plugins, `krill ctl`, Layer 0) collaborate cleanly without sockets or locks.
 
 mod fs;
 mod plugins;
@@ -217,7 +217,7 @@ pub struct Outbound {
     pub partial: bool,
 }
 
-/// Metadata recorded by `agent ctl promote` so Layer 0 knows where to send rollback reports.
+/// Metadata recorded by `krill ctl promote` so Layer 0 knows where to send rollback reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromoteMeta {
     /// Target address for rollback notifications.
@@ -251,7 +251,7 @@ impl Layout {
         }
     }
 
-    /// Resolve `AGENT_ROOT`, `AGENT_ENV_FILE`, and `AGENT_PLUGINS_DIR` from environment.
+    /// Resolve `KRILL_ROOT`, `KRILL_ENV_FILE`, and `KRILL_PLUGINS_DIR` from environment.
     #[must_use]
     pub fn from_env() -> Self {
         let env_path = |key: &str| {
@@ -259,12 +259,12 @@ impl Layout {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
-        let root = env_path("AGENT_ROOT")
+        let root = env_path("KRILL_ROOT")
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         Self {
             root,
-            env_override: env_path("AGENT_ENV_FILE"),
-            plugins_override: env_path("AGENT_PLUGINS_DIR"),
+            env_override: env_path("KRILL_ENV_FILE"),
+            plugins_override: env_path("KRILL_PLUGINS_DIR"),
         }
     }
 
@@ -318,7 +318,7 @@ impl Layout {
         self.root.join("run")
     }
 
-    /// Private shim directory (`run/bin/`) prepended to `PATH` so bare `agent` always
+    /// Private shim directory (`run/bin/`) prepended to `PATH` so bare `krill` always
     /// resolves to this microkernel binary (never shadowed by unrelated CLIs on `PATH`).
     #[must_use]
     pub fn run_bin_dir(&self) -> PathBuf {

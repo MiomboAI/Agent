@@ -26,7 +26,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "slack"))
 
-from agent_plugin import atomic_write_json, ensure_private_dir, now_ms
+from krill_plugin import atomic_write_json, ensure_private_dir, now_ms
 from slack_lib import (
     SlackTarget,
     _MENTION_RE,
@@ -127,7 +127,7 @@ def explain_drop(
 
 
 class SimWorkspace:
-    """Local inspectable Slack workspace persisted under `<AGENT_ROOT>/state/sim/`."""
+    """Local inspectable Slack workspace persisted under `<KRILL_ROOT>/state/sim/`."""
 
     def __init__(self, root: Path, bot_user_id: str | None = None) -> None:
         self.root = root

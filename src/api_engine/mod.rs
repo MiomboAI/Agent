@@ -35,7 +35,7 @@ pub(super) const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_TOOL_STEPS: usize = 40;
 /// Default stored session history character budget (~100k tokens at ~4 chars/token).
 const DEFAULT_MAX_HISTORY_CHARS: usize = 400_000;
-/// Minimum allowed `AGENT_MAX_HISTORY_CHARS` floor so multi-turn context stays coherent.
+/// Minimum allowed `KRILL_MAX_HISTORY_CHARS` floor so multi-turn context stays coherent.
 const MIN_MAX_HISTORY_CHARS: usize = 4_000;
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 300;
@@ -75,7 +75,7 @@ pub struct ApiConfig {
     pub http_timeout: Duration,
     /// Wall-clock deadline for one complete user turn (also bounds `bash` `timeout_secs`).
     pub turn_timeout: Duration,
-    /// Instance layout (used for `state/sessions/` and the in-process `agent ctl` fast-path).
+    /// Instance layout (used for `state/sessions/` and the in-process `krill ctl` fast-path).
     pub layout: Layout,
 }
 
@@ -132,30 +132,30 @@ impl ApiConfig {
     pub fn from_env(layout: &Layout, protocol: ApiProtocol) -> Result<Self> {
         let (base_url, api_key, model) = match protocol {
             ApiProtocol::OpenAi => {
-                let base = env_first(&["AGENT_API_URL", "OPENAI_BASE_URL"])
+                let base = env_first(&["KRILL_API_URL", "OPENAI_BASE_URL"])
                     .unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_string());
-                let key = env_first(&["AGENT_API_KEY", "OPENAI_API_KEY"]).ok_or_else(|| {
-                    Error::msg("AGENT_ENGINE=openai requires AGENT_API_KEY or OPENAI_API_KEY")
+                let key = env_first(&["KRILL_API_KEY", "OPENAI_API_KEY"]).ok_or_else(|| {
+                    Error::msg("KRILL_ENGINE=openai requires KRILL_API_KEY or OPENAI_API_KEY")
                 })?;
-                let model = env_first(&["AGENT_MODEL", "OPENAI_MODEL"]).ok_or_else(|| {
-                    Error::msg("AGENT_ENGINE=openai requires AGENT_MODEL or OPENAI_MODEL")
+                let model = env_first(&["KRILL_MODEL", "OPENAI_MODEL"]).ok_or_else(|| {
+                    Error::msg("KRILL_ENGINE=openai requires KRILL_MODEL or OPENAI_MODEL")
                 })?;
                 (base, key, model)
             }
             ApiProtocol::Anthropic => {
-                let base = env_first(&["AGENT_API_URL", "ANTHROPIC_BASE_URL"])
+                let base = env_first(&["KRILL_API_URL", "ANTHROPIC_BASE_URL"])
                     .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE.to_string());
-                let key = env_first(&["AGENT_API_KEY", "ANTHROPIC_API_KEY"]).ok_or_else(|| {
-                    Error::msg("AGENT_ENGINE=anthropic requires AGENT_API_KEY or ANTHROPIC_API_KEY")
+                let key = env_first(&["KRILL_API_KEY", "ANTHROPIC_API_KEY"]).ok_or_else(|| {
+                    Error::msg("KRILL_ENGINE=anthropic requires KRILL_API_KEY or ANTHROPIC_API_KEY")
                 })?;
-                let model = env_first(&["AGENT_MODEL", "ANTHROPIC_MODEL"])
+                let model = env_first(&["KRILL_MODEL", "ANTHROPIC_MODEL"])
                     .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.to_string());
                 (base, key, model)
             }
         };
 
-        let effort = env_first(&["AGENT_EFFORT", "AGENT_REASONING_EFFORT"]);
-        let max_tokens = match env_first(&["AGENT_MAX_TOKENS"]).as_deref() {
+        let effort = env_first(&["KRILL_EFFORT", "KRILL_REASONING_EFFORT"]);
+        let max_tokens = match env_first(&["KRILL_MAX_TOKENS"]).as_deref() {
             Some(v)
                 if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("none") || v == "0" =>
             {
@@ -173,23 +173,23 @@ impl ApiConfig {
                 ApiProtocol::Anthropic => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
             },
         };
-        let max_tool_steps = env_first(&["AGENT_MAX_TOOL_STEPS"])
+        let max_tool_steps = env_first(&["KRILL_MAX_TOOL_STEPS"])
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_TOOL_STEPS);
-        let max_history_chars = env_first(&["AGENT_MAX_HISTORY_CHARS"])
+        let max_history_chars = env_first(&["KRILL_MAX_HISTORY_CHARS"])
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= MIN_MAX_HISTORY_CHARS)
             .unwrap_or(DEFAULT_MAX_HISTORY_CHARS);
-        let http_timeout_ms = env_first(&["AGENT_HTTP_TIMEOUT_MS"])
+        let http_timeout_ms = env_first(&["KRILL_HTTP_TIMEOUT_MS"])
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_HTTP_TIMEOUT_MS);
-        let turn_timeout_secs = env_first(&["AGENT_TURN_TIMEOUT_SECS"])
+        let turn_timeout_secs = env_first(&["KRILL_TURN_TIMEOUT_SECS"])
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v > 0)
             .or_else(|| {
-                env_first(&["AGENT_TIMEOUT_MS"])
+                env_first(&["KRILL_TIMEOUT_MS"])
                     .and_then(|v| v.parse::<u64>().ok())
                     .filter(|&ms| ms >= 1_000)
                     .map(|ms| ms / 1_000)
@@ -404,11 +404,11 @@ mod tests {
     #[test]
     fn pure_ctl_command_parser_accepts_clean_invocations_and_rejects_shell_ops() {
         assert_eq!(
-            try_parse_pure_ctl_command("agent ctl status"),
+            try_parse_pure_ctl_command("krill ctl status"),
             Some(vec!["status".into()])
         );
         assert_eq!(
-            try_parse_pure_ctl_command(r#"agent ctl wake 5 "hello world" --addr sim:dm:D1"#),
+            try_parse_pure_ctl_command(r#"krill ctl wake 5 "hello world" --addr sim:dm:D1"#),
             Some(vec![
                 "wake".into(),
                 "5".into(),
@@ -418,7 +418,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            try_parse_pure_ctl_command("agent ctl capabilities mcp-call srv tool '{\"qty\":7}'"),
+            try_parse_pure_ctl_command("krill ctl capabilities mcp-call srv tool '{\"qty\":7}'"),
             Some(vec![
                 "capabilities".into(),
                 "mcp-call".into(),
@@ -428,10 +428,10 @@ mod tests {
             ])
         );
         for unsafe_cmd in [
-            "agent ctl status | jq .pid",
-            "agent ctl status && echo ok",
-            "agent ctl wake 5 $FOO",
-            "agent ctl status; ls",
+            "krill ctl status | jq .pid",
+            "krill ctl status && echo ok",
+            "krill ctl wake 5 $FOO",
+            "krill ctl status; ls",
             "uname -s",
             "agent status",
         ] {
