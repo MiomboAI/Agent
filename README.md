@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Ultra-minimal, self-modifiable personal agent harness.</strong><br>
-  4 Rust crates (sync HTTP/TLS, zero Tokio) &middot; zero sockets &middot; Bitter-Lesson 3-tier memory &middot; native Rust direct-API coordinator (<code>openai</code> / <code>anthropic</code>) &middot; zero-dependency Python 3 plugins
+  2.3 MB Rust binary (4 crates, zero Tokio) &middot; zero sockets &middot; Bitter-Lesson 3-tier memory &middot; zero-dependency Python 3 plugins
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
   <a href="https://www.rust-lang.org"><img alt="Rust" src="https://img.shields.io/badge/rust-2021-orange.svg"></a>
 </p>
 
-## Install (Copy-Paste to Your Coding Agent)
+## Install
 
 Paste this into Claude Code, Codex, Antigravity, Cursor, Pi, or any coding agent:
 
@@ -24,81 +24,65 @@ Paste this into Claude Code, Codex, Antigravity, Cursor, Pi, or any coding agent
 Read https://raw.githubusercontent.com/MiomboAI/krill/main/INSTALL.md and set up Krill for me on this machine.
 ```
 
-Your agent will probe your machine's installed coding CLIs and credentials, walk you through picking a name, identity, engine, and chat surface (local Web UI, Slack, or CLI), provision Krill deterministically, and hand you straight into your first conversation. See [INSTALL.md](INSTALL.md) for the full runbook.
+Your agent probes installed CLIs and credentials, walks you through name, identity, engine, and chat surface (local Web UI, Slack, or CLI), provisions Krill, and hands you into your first conversation. See [INSTALL.md](INSTALL.md).
 
-## Architecture in 30 Seconds
+## Benchmarks
 
-1. **The Filesystem IS the Bus:** Comms plugins (`slack`, `sim`, `cli`, or anything you drop into `plugins/comms/`) write inbound messages atomically (`0600`) to `state/inbox/` and deliver outbound replies from `state/outbox/<plugin>/`. No custom socket framing, no RPC multiplexer, no dropped messages during kernel restarts.
-2. **Ultra-Minimal Mind (`krill kernel`):** Uses adaptive polling (`2ms` active → `20ms` idle, `0.00%` idle CPU) over `state/inbox/` and lock-free `state/timers/`, runs turns serially per conversation and in parallel across conversations through either the native Rust direct-API engine (`openai` / `anthropic`) or any executable engine plugin (`plugins/engines/<name>/run`), streams progressive updates in-place (`chat.update`), and appends every inbound & outbound turn verbatim to `state/memory/events.jsonl`. The model handles quick edits directly and runs long/parallel/interactive tasks via zero-`tmux` detached workers (`krill ctl workers`), memory (`krill ctl memory`), skills/MCP (`krill ctl capabilities`), and comms (`krill ctl`).
-3. **Bitter-Lesson 3-Tier Memory ($0 ingest, zero lossy extraction):**
-   Applies [MemoryTax (arXiv:2610.29823)](https://arxiv.org/pdf/2610.29823) and [The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory):
-   - **L2 — Immutable Verbatim Event Log (`state/memory/events.jsonl`):** Lossless append-only record written by the kernel at zero LLM cost; searchable directly with `rg`/`jq`.
-   - **L1 — High-Scent Index (`plugins/memory/ctl` → `state/memory/index.sqlite` FTS5):** Deterministic, rebuildable SQLite FTS5 + read-only SQL index queried on demand (`krill ctl memory search|read|sessions|sql|describe`).
-   - **L0 — Optional Hot Cache (`memory.md`):** Small, agent-owned markdown cache loaded on first turn of new threads, citing source `seq` IDs in L2—never populated by lossy background extractors or dreamers.
-4. **Safe Self-Modification & Full-Body Supervision (`krill boot`):** Layer 0 watchdog supervising **both** `bin/current kernel` (with automatic rollback to `bin/previous` on crash/hang) **and** any declared plugin daemons (`daemons.json` / `KRILL_DAEMONS`, logged to `run/logs/`, inspected via `krill ctl daemons`, hot-restarted via `krill ctl restart <name|all>`, and hot-reconciled on `daemons.json` edits). `krill ctl check` + `krill ctl promote <new-bin>` verify binary + Python plugins + configs before live reload (`EXIT_RELOAD = 75`).
+All head-to-head runs use the same model (**DeepSeek Direct `deepseek-reasoner`**) inside isolated containers or sandboxes.
 
-## Built-In Plugins (Zero-Dependency Python 3 Stdlib)
+### Terminal-Bench 2.0 — 4-Way BYOC Agent Showdown (15 tasks, 60 trials)
 
-- **Native Rust Direct-API Engines (`src/api_engine/`):** `KRILL_ENGINE=openai` (any OpenAI Chat Completions compatible API: OpenAI, Cerebras, Z.ai, Fireworks, DeepSeek, Groq, xAI, Moonshot, OpenRouter, Ollama, vLLM) and `KRILL_ENGINE=anthropic` (any Anthropic Messages API with 3-breakpoint `cache_control: ephemeral` prompt caching on tools, system, and latest user turn). Runs in-process inside the persistent Rust kernel with pre-warmed HTTP/1.1 + TLS keep-alive pooling, native SSE streaming (`"stream": true`) with progressive Slack/`sim` `chat.update`, live mid-turn owner steering & `krill ctl cancel <addr>`, per-session token/cache-hit telemetry (`usage` in `krill ctl sessions` / `session`), agent-curated working memory (`krill ctl session reset|compact|fork`), parallel process-group-isolated `bash` waves with zero-fork `krill ctl` fast-path + native `view_image` (auto-downscaling `>4 MiB` up to `50 MiB`), and async background session persistence (~4–32 MB RSS).
-- **CLI Engine Plugins (`plugins/engines/`):** `agy` (default `Gemini 4 Neon (High)`), `claude` (`claude-sonnet-5-5`, auto `--allowedTools` under `root` or `--dangerously-skip-permissions`), `codex` (`gpt-6.2-sol`, `--dangerously-bypass-approvals-and-sandbox`), `pi` (`zai/glm-5.3-flash`, `--approve --thinking low`, lean headless flags), `kimi` (`kimi-code/k3.1-pro-highspeed`, headless `-p`), `grok` (`grok-4.7`, `--always-approve`), `muse` (`muse-wonder-full-1.0`, `--yolo`), plus `KRILL_ENGINE=command` (`KRILL_COMMAND`). Every plugin accepts **any CLI-compatible model** via `KRILL_MODEL`, `<ENGINE>_MODEL`, or `plugin.json` (zero allowlists). `KRILL_ENGINE` only fixes the front-end coordinator; any mix of engines can run simultaneously as detached parallel workers.
-- **Comms (`plugins/comms/`):**
-  - `cli` — interactive local terminal chat (`krill plugin cli`).
-  - `board` — self-hosted multi-agent DMs, dynamic per-project channels/threads, live peer discovery, and a built-in zero-dependency Slack-like Web UI (`krill plugin board` / `krill ctl comms board serve`) over local SQLite WAL, SSH-only remote RPC, or Tailnet HTTP (`KRILL_BOARD=/path | ssh://host/path | http://100.x.y.z:7331`) with local-first trust tiers (`owner` > `lead` > `peer`), `*:mentions` zero-token channels, and hop-capped anti-loop guard.
-  - `vercel-board` — hosted Vercel Board (`@vercel/board` / `vb`) comms adapter (`krill plugin vercel-board` / `krill ctl comms vercel-board channels|wait|claim|raw ...`) sharing the same local-first trust tiers and `@mention` zero-token gating.
-  - `sim` — inspectable Slack-equivalent local simulator (`krill plugin sim`) reusing `slack_lib` routing, dedup, one-hop guard, rich rendering, and leases over `state/sim/` for offline & live hill-climbing.
-  - `slack` — pure-stdlib Socket Mode + full rich formatting (`mrkdwn` preserving code & `<@USERID>` mentions, Slack `markdown` table blocks with flattened fallback, mention-safe 3900-char chunking, 3+-chunk `files.uploadV2` upload with chunk fallback, DM/mention/bridge routing + dedup, env-driven `SLACK_BOT_ALLOWLIST` one-hop guard, direct `send`/`read`/`who` CLI, and opt-in `LIVENESS_CHANNEL_ID` liveness lease).
-- **Tools (`plugins/<name>/ctl` — generic dispatch via `krill ctl <tool> ...`):**
-  - `memory` — Porter-stemmed SQLite FTS5 (`porter unicode61`) + read-only SQL closed-loop search with 4-stage recall cascade (FTS5 → quoted → self-echo-safe BM25 OR → substring), `--since`/`--until`/`--sender`/`--context K`, `read --tail`/`--around`, and zero-write-lock read-only fast-path (`krill ctl memory ...`).
-  - `workers` — zero-`tmux` multi-day detached POSIX & interactive PTY worker orchestrator (`krill ctl workers spawn|run|list|peek|read|send|kill`) with live progress streaming, `running`/`blocked`/`idle`/`completed` state counts, and automatic `state/inbox/` wake-ups (stall monitoring unified under `heartbeat`).
-  - `capabilities` — minimal file-native Skills & MCP system (`$KRILL_ROOT/skills/<name>/SKILL.md` + `$KRILL_ROOT/mcp.json` with `${ENV_VAR}` secret expansion, 0 MB idle RAM, zero restarts), supporting live JSON-RPC `verify` and direct `mcp-call` over **both `stdio` and Streamable HTTP** (`krill ctl capabilities skills|skill|mcps|verify|mcp-tools|mcp-call|doctor`).
-  - `heartbeat` — zero-LLM-when-unchanged diff-gated worker watchdog (`2h → 4h → 8h → silence` idle escalation) + `HEARTBEAT.md` deterministic zero-LLM probes (`` `when: <cmd>` `` / `` `watch: <cmd>` ``) & quiet hours (`krill plugin heartbeat` / `krill ctl heartbeat status|check|pause|resume`).
-  - `clone` — self-replication & fork tool (`krill ctl clone create <dest|ssh://host/path> --name N ...`, `inspect <dest>`) to spin up sibling or modified-source agent instances locally or over SSH/Tailscale under Layer 0 (never copying secrets across machines).
+| Agent | Clean Pass | Raw Verifier | Median Wall (`n=9`) | Median Input (`n=9`) | Pairwise vs Krill (`n=12` shared) |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Krill** | **14/15 (93.3%)** | **14/15 (93.3%)** | **51.6s** | **78.9k** | **0 timeouts, 0 crashes** |
+| **Goose** (`1.62.0`) | 12/15 (80.0%) | 13/15 (86.7%)\* | 73.8s (`1.43×`) | 163.8k (`2.08×`) | Krill faster `8/12`, leaner `9/12` |
+| **Hermes** (Nous) | 12/15 (80.0%) | 12/15 (80.0%) | 121.0s (`2.34×`) | 181.8k (`2.30×`) | Krill faster `10/12` (`2.86×` med), leaner `11/12` (`2.61×` med) |
+| **OpenClaw** | 12/15 (80.0%) | 12/15 (80.0%) | 122.0s (`2.36×`) | 273.1k (`3.46×`) | Krill faster `11/12` (`2.71×` med), leaner `11/12` (`3.29×` med) |
 
-## Isolated Eval Suite (`eval/`)
+<sub>*Goose hit Harbor's 900s timeout on `cobol-modernization` after writing passing code to disk; Hermes failed 2 headless container installs on missing `libXi.so.6`. Krill ships as a 2.3 MB zero-dependency binary.</sub>
 
-Run 25 deterministic isolated benchmark & real-world scenario tasks (latency baseline, coding bugfixes, hidden-spec CLI build, L2 vs stale L0 memory, paraphrased 200-event historical memory search, Skills & live stdio/HTTP MCP, detached PTY worker unblock, streaming TTFT + table rendering, ambient silence, spill/timeout resilience, proactive & zero-LLM heartbeat probes, live self-introspection, multi-agent board discovery/trust/live coordination, open cross-session transcript introspection, self-mod plugin authoring & `ctl check` self-repair, indirect prompt-injection defense, multi-turn stateful coding, concurrent thread isolation, recurring timer + self-cancel, multi-file production log triage, and L0 `memory.md` reconciliation with `[seq N]` citations) against any engine:
+### Full Terminal-Bench 2.0 & Local Holdouts
 
-```sh
-python3 eval/run.py --list
-python3 eval/run.py --engine openai --model gpt-oss-120b --api-url https://api.cerebras.ai/v1 --api-key-env CEREBRAS_API_KEY --out /tmp/eval.json
-python3 eval/run.py --engine anthropic --model qwen4-max --compare /tmp/eval.json --keep-failed-dir /tmp/eval-failed
-```
+- **Official Terminal-Bench 2.0 (all 71 eligible tasks):** **Krill `61/71` (`85.9%`)** vs Microsoft Freehand `42/71` (`59.2%`, **+26.8 pts**). On the 56 containers without Freehand SSL errors: **Krill `49/56` (`87.5%`)** vs Freehand `42/56` (`75.0%`, **+12.5 pts**, `0` Freehand-only passes).
+- **Local Sealed Holdouts (14 tasks):** **Krill `13/14` (`92.9%`, `16.6s` med, `70.2k` in, `32ms` cancel)** vs Freehand `12/14` (`18.5s` med) vs OpenClaw `9/14` (`64.3%`, `57.9s` med — `3.5×` slower, `182.6k` in — `2.6×` more, `393ms` cancel).
+- **Production Frustration Evals (6 tasks × 2 rounds):** **Krill `12/12` (`100%`, `16.98s` avg, `85.0%` cache hit)** vs Freehand `12/12` (`18.09s`) vs OpenClaw `5/6` (`33.60s`, `98.5k` in).
+- **Footprint:** `2.3 MB` release binary, `2.45 KB` base wire prompt (21% smaller than Freehand), `0.00%` idle CPU, ~4–32 MB RSS.
 
-See [PLUGINS.md](PLUGINS.md) for the exact contract to write new plugins in Python, Node, Bash, or Rust.
+## How It Works
+
+- **The filesystem is the bus:** Comms plugins drop atomic `0600` files into `state/inbox/` and read replies from `state/outbox/<plugin>/` — no sockets, no dropped messages across reloads.
+- **Bitter-Lesson 3-tier memory ($0 ingest):** Append-only `state/memory/events.jsonl` (**L2**), on-demand SQLite FTS5 + SQL index (**L1**), and optional agent-owned `memory.md` (**L0**) — zero lossy background extractors.
+- **Safe self-modification (`krill boot`):** Layer 0 supervises both `bin/current kernel` and plugin daemons (`daemons.json`), checks candidates with `krill ctl check`, live-reloads via `krill ctl promote`, and auto-rolls back to `bin/previous` on crash.
+- **Native Rust core + stdlib plugins:** Direct in-process `openai` / `anthropic` engine (SSE streaming, prompt caching, parallel `bash`, `view_image` with auto-downscale) plus zero-dependency Python 3 plugins.
+
+## Built-In Plugins
+
+| Layer | Included |
+| :--- | :--- |
+| **Engines** | Native Rust `openai` & `anthropic`, plus CLI plugins: `agy`, `claude`, `codex`, `pi`, `kimi`, `grok`, `muse`, `command` |
+| **Comms** | `slack` (Socket Mode + Block Kit), `board` (self-hosted realtime SQLite/SSH/Tailnet Web UI), `vercel-board`, `cli`, `sim` |
+| **Tools** | `memory` (FTS5 + SQL), `workers` (zero-`tmux` detached & PTY workers), `capabilities` (file-native Skills & stdio/HTTP MCP), `heartbeat`, `clone` |
+| **Evals** | Local & Harbor Terminal-Bench 2.0 harness (`eval/harness_bench/`, `eval/run.py`) |
 
 ## Quick Start
 
 ```sh
 cargo build --release
-./target/release/krill selftest   # offline check -> SELFTEST_OK
-./target/release/krill plugins    # list discovered engine, comms, and tool plugins
+./target/release/krill selftest   # -> SELFTEST_OK
+
+# Terminal 1: watchdog + kernel (use --mock or set KRILL_ENGINE)
+KRILL_ROOT=/tmp/my-krill ./target/release/krill boot --mock
+
+# Terminal 2: local terminal chat
+KRILL_ROOT=/tmp/my-krill ./target/release/krill plugin cli
 ```
 
-### Local Trial (No Slack Required)
+## Docs
 
-```sh
-# Terminal 1 — Layer 0 watchdog + mock (or KRILL_ENGINE=agy / pi / ...)
-KRILL_ROOT=/tmp/my-agent ./target/release/krill boot --mock
-
-# Terminal 2 — interactive CLI comms plugin
-KRILL_ROOT=/tmp/my-agent ./target/release/krill plugin cli
-
-# Terminal 3 — inspect status, query memory, or schedule a wake-up
-KRILL_ROOT=/tmp/my-agent ./target/release/krill ctl status
-KRILL_ROOT=/tmp/my-agent ./target/release/krill ctl memory describe
-KRILL_ROOT=/tmp/my-agent ./target/release/krill ctl wake 10 "Check build" --addr cli:local
-```
-
-### Self-Modification
-
-```sh
-cargo test && cargo build --release
-"$KRILL_BIN" ctl check --binary ./target/release/krill
-"$KRILL_BIN" ctl promote ./target/release/krill \
-  --addr "$KRILL_ADDR" \
-  --note "Upgraded cleanly; verify new PID and report back."
-```
+- [INSTALL.md](INSTALL.md) — Agent-executable onboarding runbook & Slack manifest
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Kernel, bootloader, memory, and spool protocol
+- [PLUGINS.md](PLUGINS.md) — Contract for engine, comms, and tool plugins
 
 ## License
 
-MIT, Copyright (c) 2026 Miombo Inc. See `LICENSE`.
+MIT, Copyright (c) 2026 Miombo Inc. See [LICENSE](LICENSE).
