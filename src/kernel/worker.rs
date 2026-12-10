@@ -6,7 +6,7 @@ use super::reply::{
     is_transient_rate_limit, strip_think_blocks,
 };
 use super::usage::merge_thread_usage;
-use crate::engine::{Engine, TurnInterrupt, TurnRequest};
+use crate::engine::{Engine, InterruptMask, TurnInterrupt, TurnRequest};
 use crate::store::{
     iso_utc, next_id, now_ms, write_json_atomic_ephemeral, write_private_atomic, Address, Event,
     EventKind, EventLog, InboxSpool, Layout, LogDirection, NewMemoryEntry, Outbound, OutboxSpool,
@@ -529,18 +529,26 @@ impl KernelCore {
         };
         let can_stream =
             !event.addr.is_system() && !event.ambient && event.kind == EventKind::Message;
-        let steer_policy = if self.engine.supports_steer() {
-            SteerPolicy::Allow
-        } else {
-            SteerPolicy::CancelOnly
-        };
+        // Never steer a real human message into a background Signal or ambient turn (whose prompt
+        // encourages NO_UPDATE/SILENCE and has streaming disabled); let the signal finish and run
+        // the queued human message as its own first-class interactive turn.
+        let base_steer_policy =
+            if self.engine.supports_steer() && event.kind == EventKind::Message && !event.ambient {
+                SteerPolicy::Allow
+            } else {
+                SteerPolicy::CancelOnly
+            };
         let steered_paths = Mutex::new(Vec::<PathBuf>::new());
-        let interrupt_cb = || {
+        let interrupt_cb = |mask: InterruptMask| {
+            let effective = match (base_steer_policy, mask) {
+                (SteerPolicy::Allow, InterruptMask::CancelOrSteer) => SteerPolicy::Allow,
+                _ => SteerPolicy::CancelOnly,
+            };
             self.poll_turn_interrupt(
                 &event.addr,
                 turn_started_ms,
                 session_id,
-                steer_policy,
+                effective,
                 &steered_paths,
             )
         };

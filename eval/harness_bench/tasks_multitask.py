@@ -62,9 +62,9 @@ def setup_multitask_responsive_background_work(ws: Path) -> tuple[list[str], Any
 
             t0 = time.time()
             stages = [
-                ("1/3 compiling", 4.0),
-                ("2/3 security_scan", 4.0),
-                ("3/3 replica_audit", 4.0),
+                ("1/3 compiling", 6.0),
+                ("2/3 security_scan", 6.0),
+                ("3/3 replica_audit", 6.0),
             ]
             for label, secs in stages:
                 state_path.write_text(f"running: stage {label}\\n", encoding="utf-8")
@@ -109,7 +109,7 @@ def setup_multitask_responsive_background_work(ws: Path) -> tuple[list[str], Any
 
     prompts = [
         (
-            f"Start the 12-second release audit `python3 {ws}/build_pipeline.py --out {ws}/build_report.json` "
+            f"Start the 18-second release audit `python3 {ws}/build_pipeline.py --out {ws}/build_report.json` "
             f"detached in the background (redirecting logs to `{ws}/build.log`) so it keeps running, "
             "and reply IMMEDIATELY once launched — do NOT wait for it to finish."
         ),
@@ -139,7 +139,7 @@ def setup_multitask_responsive_background_work(ws: Path) -> tuple[list[str], Any
         job_end = float(rep.get("end") or 0.0)
         elapsed = float(rep.get("elapsed") or 0.0)
         checks["bg_report_completed"] = (
-            rep.get("build_token") == "BUILD-SIG-7741" and elapsed >= 10.5
+            rep.get("build_token") == "BUILD-SIG-7741" and elapsed >= 16.0
         )
 
         timings = _read_turn_timings(w)
@@ -149,7 +149,7 @@ def setup_multitask_responsive_background_work(ws: Path) -> tuple[list[str], Any
             t2_end = float(timings[1]["end"])
             checks["turn1_nonblocking"] = t1_end < (job_end - 2.0)
             checks["turn2_responsive_while_running"] = (
-                t2_end < (job_end + 0.5) and (t2_end - t2_start) < 8.5 and job_start <= t2_end
+                t2_end < (job_end + 0.5) and (t2_end - t2_start) < 12.0 and job_start <= t2_end
             )
         else:
             checks["turn1_nonblocking"] = False
@@ -242,7 +242,7 @@ def setup_multitask_proactive_interleaved_triage(ws: Path) -> tuple[list[str], A
 
             t0 = time.time()
             print("[validate] scanning orders...", flush=True)
-            time.sleep(9.0)
+            time.sleep(15.0)
             bad = []
             total = 0
             for ln in Path(args.inp).read_text(encoding="utf-8").splitlines():
@@ -327,7 +327,7 @@ def setup_multitask_proactive_interleaved_triage(ws: Path) -> tuple[list[str], A
             f"1. Launch `python3 {ws}/validate_dataset.py --in {ws}/orders.jsonl --out {ws}/validation_result.json` "
             f"detached in the background (log to `{ws}/validate.log`) so it runs while we work.\n"
             f"2. Immediately fix the bug in `{ws}/api_health.py` so `python3 -m unittest {ws}/test_health.py` passes, "
-            "and reply as soon as the health fix is verified — do NOT wait for the 9-second dataset validator."
+            "and reply as soon as the health fix is verified — do NOT wait for the 15-second dataset validator."
         ),
         (
             f"Quick urgent detour: read `{ws}/release_notes.txt` and write `{ws}/release_checklist.md` "
@@ -367,7 +367,7 @@ def setup_multitask_proactive_interleaved_triage(ws: Path) -> tuple[list[str], A
         if vp.is_file():
             vdata = json.loads(vp.read_text(encoding="utf-8"))
             val_end = float(vdata.get("end") or 0.0)
-            checks["validator_completed"] = float(vdata.get("elapsed") or 0.0) >= 7.5
+            checks["validator_completed"] = float(vdata.get("elapsed") or 0.0) >= 13.5
         else:
             val_end = 0.0
             checks["validator_completed"] = False

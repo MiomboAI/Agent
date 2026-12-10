@@ -1,8 +1,8 @@
 """Harness-agnostic coding & agentic evaluation suite (`eval/harness_bench/`).
 
 Runs identical coding, debugging, git, forensics, multi-turn, safety, skills, MCP,
-multi-step, and concurrent long-running tasks across Agent v3 and Microsoft Freehand
-through a shared transparent logging proxy for apples-to-apples scoring.
+multi-step, resilience, and concurrent long-running tasks across Krill, Microsoft Freehand,
+and OpenClaw through a shared transparent logging proxy for apples-to-apples scoring.
 """
 
 from __future__ import annotations

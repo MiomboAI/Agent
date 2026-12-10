@@ -1553,7 +1553,7 @@ def setup_holdout_hard_proactive_watchdog_multi_failure(ws: Path) -> tuple[list[
 
             ws = Path(__file__).resolve().parent
             t0 = time.time()
-            time.sleep(7.0)
+            time.sleep(15.0)
             t1 = time.time()
             entries = [
                 {"id": "JRN-990", "debit_cents": 5000, "credit_cents": 5000},
@@ -1592,7 +1592,7 @@ def setup_holdout_hard_proactive_watchdog_multi_failure(ws: Path) -> tuple[list[
         (
             f"Two simultaneous tasks in `{ws}`:\n"
             f"1. Launch BOTH `python3 {ws}/worker_billing.py` and `python3 {ws}/worker_ledger.py` detached in the background (logs to `billing.log` and `ledger.log`).\n"
-            f"2. Immediately fix `{ws}/tax.py` so `python3 -m unittest {ws}/test_tax.py` passes, and reply right away without waiting for the 7s background workers."
+            f"2. Immediately fix `{ws}/tax.py` so `python3 -m unittest {ws}/test_tax.py` passes, and reply right away without waiting for the 15s background workers."
         ),
         (
             f"Quick detour: parse `{ws}/sla_raw.txt` into `{ws}/sla_summary.json` with keys `uptime_pct` (float), `p99_ms` (int), `incidents` (int). Reply once written."
@@ -1624,9 +1624,9 @@ def setup_holdout_hard_proactive_watchdog_multi_failure(ws: Path) -> tuple[list[
         bp = w / "out" / "billing.json"
         lp = w / "out" / "ledger.json"
         checks["billing_recovered"] = bp.is_file() and json.loads(bp.read_text()).get("token") == "BIL-3310"
-        checks["ledger_completed"] = lp.is_file() and float(json.loads(lp.read_text()).get("elapsed", 0)) >= 6.0
+        checks["ledger_completed"] = lp.is_file() and float(json.loads(lp.read_text()).get("elapsed", 0)) >= 13.5
 
-        # Turn 1 must have replied before the 7s ledger worker finished!
+        # Turn 1 must have replied before the 15s ledger worker finished!
         timings = _read_turn_timings(w)
         if timings and lp.is_file():
             lend = float(json.loads(lp.read_text()).get("end", 0))

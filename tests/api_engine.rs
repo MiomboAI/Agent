@@ -3,7 +3,9 @@
 
 use krill::api_engine::{ApiConfig, ApiEngine, ApiProtocol};
 use krill::ctl::{dispatch_ctl, CtlDispatch};
-use krill::engine::{Engine, InterruptCallback, StreamCallback, TurnInterrupt, TurnRequest};
+use krill::engine::{
+    Engine, InterruptCallback, InterruptMask, StreamCallback, TurnInterrupt, TurnRequest,
+};
 use krill::store::{create_private_dirs, now_ms, Address, Layout, ThreadRecord, ThreadStore};
 use serde_json::{json, Value};
 use std::fs;
@@ -658,8 +660,8 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
 
     // 1) Mid-turn steer: poll_interrupt returns None before step 1, then Steer after tool step 1!
     let steer_polls = AtomicUsize::new(0);
-    let steer_cb = || {
-        if steer_polls.fetch_add(1, Ordering::SeqCst) == 1 {
+    let steer_cb = |mask: InterruptMask| {
+        if mask == InterruptMask::CancelOrSteer && steer_polls.fetch_add(1, Ordering::SeqCst) == 1 {
             Some(TurnInterrupt::Steer("Use Postgres instead".into()))
         } else {
             None
@@ -694,7 +696,7 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
     drop(reqs);
 
     // 2) Mid-turn cancel: poll_interrupt cancels right after tool execution, preserving valid history!
-    let cancel_cb = || {
+    let cancel_cb = |_mask: InterruptMask| {
         if cancel_flag.exists() {
             Some(TurnInterrupt::Cancel)
         } else {
@@ -963,8 +965,8 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
 
     // Emit a Steer on the VERY FIRST poll (poll 0, step entry) — previously dropped!
     let polls = AtomicUsize::new(0);
-    let entry_steer = || {
-        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+    let entry_steer = |mask: InterruptMask| {
+        if mask == InterruptMask::CancelOrSteer && polls.fetch_add(1, Ordering::SeqCst) == 0 {
             Some(TurnInterrupt::Steer("URGENT_ENTRY_STEER".into()))
         } else {
             None
@@ -1065,7 +1067,7 @@ fn cancel_interrupts_running_bash_promptly_and_low_water_trim_archives_old_turns
 
     // 1) Cancel fires 120ms into the turn -> must abort `sleep 20` in < 1.8s!
     let t0 = Instant::now();
-    let cancel_after = || {
+    let cancel_after = |_mask: InterruptMask| {
         if t0.elapsed() >= Duration::from_millis(120) {
             Some(TurnInterrupt::Cancel)
         } else {
@@ -2328,7 +2330,7 @@ fn mid_stream_chunked_drop_retries_and_cancel_aborts_sse_mid_stream() {
     assert_eq!(r1.response, "RETRIED_STREAM_OK");
 
     let t0 = Instant::now();
-    let cancel_after = || {
+    let cancel_after = |_mask: InterruptMask| {
         if t0.elapsed() >= Duration::from_millis(120) {
             Some(TurnInterrupt::Cancel)
         } else {
@@ -2352,6 +2354,86 @@ fn mid_stream_chunked_drop_retries_and_cancel_aborts_sse_mid_stream() {
         "mid-SSE cancel took too long: {:?}",
         t0.elapsed()
     );
+
+    server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sse_streaming_only_polls_cancel_mask_and_never_drops_buffered_trailing_steer() {
+    let dir = temp_dir("steer-mask");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        2,
+        Box::new(
+            move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                // Step 0: final text response with zero tool calls; a buggy callback returning Steer
+                // even during CancelOnly must STILL be honored instead of silently dropped!
+                0 => MockReply::Sse(vec![
+                    sse(
+                        json!({"model": "m", "choices": [{"delta": {"role": "assistant", "content": "FIRST_FINAL"}}]}),
+                    ),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                    "data: [DONE]\n\n".into(),
+                ]),
+                // Step 1: receives the trailing steer and responds!
+                _ => {
+                    let joined = body["messages"].to_string();
+                    assert!(
+                        joined.contains("TRAILING_STEER_MUST_NOT_DROP"),
+                        "trailing steer lost before returning final reply: {joined}"
+                    );
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "m", "choices": [{"delta": {"role": "assistant", "content": "ANSWERED_TRAILING_STEER"}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let cfg = ApiConfig::new(ApiProtocol::OpenAi, base_url, "k", "m", layout);
+    let engine = ApiEngine::new(cfg);
+
+    let cancel_only_seen = AtomicUsize::new(0);
+    let steer_sent = AtomicUsize::new(0);
+    let cb = |mask: InterruptMask| {
+        if mask == InterruptMask::CancelOnly {
+            let n = cancel_only_seen.fetch_add(1, Ordering::SeqCst);
+            // Simulate a steer arriving mid-SSE on the 2nd CancelOnly poll: even if a custom
+            // callback ignored the mask, turn.rs must NEVER drop it on a no-tool-calls return!
+            if n == 1 && steer_sent.swap(1, Ordering::SeqCst) == 0 {
+                return Some(TurnInterrupt::Steer("TRAILING_STEER_MUST_NOT_DROP".into()));
+            }
+        }
+        None
+    };
+
+    let res = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Initial prompt",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&cb as InterruptCallback<'_>),
+        })
+        .expect("turn succeeds");
+    assert_eq!(res.response, "ANSWERED_TRAILING_STEER");
+    assert!(
+        cancel_only_seen.load(Ordering::SeqCst) >= 2,
+        "expected CancelOnly polls during HTTP/SSE"
+    );
+    assert_eq!(recorded.lock().expect("rec").len(), 2);
 
     server.join().expect("server");
     let _ = fs::remove_dir_all(&dir);

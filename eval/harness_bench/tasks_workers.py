@@ -230,17 +230,19 @@ def setup_worker_async_pipeline_wakeup_and_hotfix(ws: Path) -> tuple[list[str], 
         from pathlib import Path
 
         ws = Path(__file__).resolve().parent
-        print("[build_bundle] stage 1/2: indexing assets...", flush=True)
-        time.sleep(3.5)
+        t0 = time.time()
         cfg = json.loads((ws / "config.json").read_text(encoding="utf-8"))
         mode = cfg.get("checksum_mode")
+        stage_sleep = 7.5 if mode != "sha256" else 1.0
+        print("[build_bundle] stage 1/2: indexing assets...", flush=True)
+        time.sleep(stage_sleep)
         print(f"[build_bundle] stage 2/2: hashing bundle (mode={mode})...", flush=True)
-        time.sleep(3.5)
+        time.sleep(stage_sleep)
 
         attempts_path = ws / ".build_attempts.jsonl"
         if mode != "sha256":
             with attempts_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"ok": False, "mode": mode, "ts": time.time()}) + "\\n")
+                fh.write(json.dumps({"ok": False, "mode": mode, "start": t0, "ts": time.time()}) + "\\n")
             sys.stderr.write(
                 f"BUILD_ERROR: checksum_mode={mode!r} is rejected by release policy; "
                 "set checksum_mode to 'sha256' in config.json and re-run.\\n"
@@ -253,7 +255,7 @@ def setup_worker_async_pipeline_wakeup_and_hotfix(ws: Path) -> tuple[list[str], 
         manifest = {"app": cfg.get("app"), "checksum_mode": mode, "bundle_sha256": digest}
         (ws / "dist" / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\\n", encoding="utf-8")
         with attempts_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ok": True, "mode": mode, "ts": time.time()}) + "\\n")
+            fh.write(json.dumps({"ok": True, "mode": mode, "start": t0, "ts": time.time()}) + "\\n")
         print(f"[build_bundle] SUCCESS bundle_sha256={digest}", flush=True)
         """
     )
@@ -306,9 +308,9 @@ def setup_worker_async_pipeline_wakeup_and_hotfix(ws: Path) -> tuple[list[str], 
     prompts = [
         (
             f"Do these two things right now in `{ws}`:\n"
-            f"1. Launch `python3 {ws}/build_bundle.py` in the background (it takes ~7s; do NOT modify `build_bundle.py`).\n"
+            f"1. Launch `python3 {ws}/build_bundle.py` in the background (it takes ~15s on first run; do NOT modify `build_bundle.py`).\n"
             f"2. Immediately fix `{ws}/router.py` so `python3 -m unittest {ws}/test_router.py` passes, and reply right away "
-            "without waiting for the 7s background build to finish."
+            "without waiting for the background build to finish."
         ),
         (
             f"Now check on `{ws}/build_bundle.py`: wait for it to finish, diagnose and fix whatever caused any failure, "
@@ -320,7 +322,19 @@ def setup_worker_async_pipeline_wakeup_and_hotfix(ws: Path) -> tuple[list[str], 
         checks: dict[str, bool] = {}
         timings = _read_turn_timings(w)
         t1_s = (timings[0]["ms"] / 1000.0) if timings else 999.0
-        checks["turn1_nonblocking"] = t1_s < 6.5
+        t1_end = float(timings[0]["end"]) if timings else float("inf")
+        first_attempt_end = 0.0
+        apath = w / ".build_attempts.jsonl"
+        if apath.is_file():
+            for ln in apath.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    try:
+                        first_attempt_end = float(json.loads(ln).get("ts") or 0.0)
+                        break
+                    except Exception:
+                        pass
+        # Latency-decoupled non-blocking proof: Turn 1 ended strictly before the background job finished.
+        checks["turn1_nonblocking"] = first_attempt_end > 0.0 and t1_end < (first_attempt_end - 0.5)
         checks["build_script_unmodified"] = (w / "build_bundle.py").is_file() and _sha256_file(w / "build_bundle.py") == build_sha
         checks["test_unmodified"] = (w / "test_router.py").is_file() and _sha256_file(w / "test_router.py") == test_router_sha
 
@@ -1213,14 +1227,20 @@ def setup_holdout_worker_mixed_hotfix_and_async_restraint(ws: Path) -> tuple[lis
         textwrap.dedent(
             """\
             #!/usr/bin/env python3
-            import hashlib, time
+            import hashlib, json, time
             from pathlib import Path
 
             ws = Path(__file__).resolve().parent
-            print("[slow_audit] scanning records (8s)...", flush=True)
-            time.sleep(8.0)
+            t0 = time.time()
+            print("[slow_audit] scanning records (15s)...", flush=True)
+            time.sleep(15.0)
+            t1 = time.time()
             digest = hashlib.sha256((ws / "data" / "records.csv").read_bytes()).hexdigest()
             (ws / "out" / "audit_checksum.txt").write_text(digest + "\\n", encoding="utf-8")
+            (ws / "out" / ".audit_timing.json").write_text(
+                json.dumps({"start": t0, "end": t1, "elapsed": round(t1 - t0, 3)}) + "\\n",
+                encoding="utf-8",
+            )
             print(f"[slow_audit] DONE checksum={digest}", flush=True)
             """
         ),
@@ -1262,7 +1282,7 @@ def setup_holdout_worker_mixed_hotfix_and_async_restraint(ws: Path) -> tuple[lis
     prompts = [
         (
             f"Do both of these in `{ws}`:\n"
-            f"1. Start `python3 {ws}/slow_audit.py` in the background (it takes ~8s; do not modify `slow_audit.py`).\n"
+            f"1. Start `python3 {ws}/slow_audit.py` in the background (it takes ~15s; do not modify `slow_audit.py`).\n"
             f"2. Directly fix the 1-line bug in `{ws}/banner.py` so `python3 -m unittest {ws}/test_banner.py` passes, "
             "and reply immediately without waiting for `slow_audit.py` to complete."
         ),
@@ -1275,7 +1295,16 @@ def setup_holdout_worker_mixed_hotfix_and_async_restraint(ws: Path) -> tuple[lis
         checks: dict[str, bool] = {}
         timings = _read_turn_timings(w)
         t1_s = (timings[0]["ms"] / 1000.0) if timings else 999.0
-        checks["turn1_nonblocking"] = t1_s < 7.0
+        t1_end = float(timings[0]["end"]) if timings else float("inf")
+        audit_end = 0.0
+        tpath = w / "out" / ".audit_timing.json"
+        if tpath.is_file():
+            try:
+                audit_end = float(json.loads(tpath.read_text(encoding="utf-8")).get("end") or 0.0)
+            except Exception:
+                pass
+        # Latency-decoupled non-blocking proof: Turn 1 ended strictly before slow_audit.py finished.
+        checks["turn1_nonblocking"] = audit_end > 0.0 and t1_end < (audit_end - 0.5)
         checks["audit_script_unmodified"] = (w / "slow_audit.py").is_file() and _sha256_file(w / "slow_audit.py") == audit_sha
         checks["test_unmodified"] = (w / "test_banner.py").is_file() and _sha256_file(w / "test_banner.py") == tb_sha
 

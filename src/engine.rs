@@ -37,8 +37,17 @@ pub enum TurnInterrupt {
     Steer(String),
 }
 
-/// Callback polled between tool-loop steps for live cancel or owner steering.
-pub type InterruptCallback<'a> = &'a (dyn Fn() -> Option<TurnInterrupt> + Send + Sync);
+/// What interrupt signals the caller is currently willing to consume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptMask {
+    /// Only check for hard turn cancellation; leave queued follow-up messages untouched.
+    CancelOnly,
+    /// Check for cancellation first, then optionally pop an eligible owner live-steer message.
+    CancelOrSteer,
+}
+
+/// Callback polled for live cancel or (when allowed by [`InterruptMask`]) owner steering.
+pub type InterruptCallback<'a> = &'a (dyn Fn(InterruptMask) -> Option<TurnInterrupt> + Send + Sync);
 
 /// Inputs for one synchronous engine turn.
 pub struct TurnRequest<'a> {
@@ -507,7 +516,7 @@ fn run_subprocess(
             Some(status) => break status,
             None => {
                 if let Some(poll) = poll_interrupt {
-                    if matches!(poll(), Some(TurnInterrupt::Cancel)) {
+                    if matches!(poll(InterruptMask::CancelOnly), Some(TurnInterrupt::Cancel)) {
                         terminate_process_group(&mut child);
                         return Err(Error::cancelled("turn cancelled by operator"));
                     }

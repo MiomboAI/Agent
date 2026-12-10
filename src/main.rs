@@ -190,7 +190,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
     ];
 
     let stop = register_signals()?;
-    let interrupt_cb = || {
+    let interrupt_cb = |_mask: krill::engine::InterruptMask| {
         stop.load(Ordering::Relaxed)
             .then_some(TurnInterrupt::Cancel)
     };

@@ -12,7 +12,7 @@ use crate::api_engine::wire::{
     remove_trailing_harness_note, RequestOptions, StepOutput, StopReason, ToolMode,
 };
 use crate::api_engine::{ApiConfig, ApiProtocol, MIN_MAX_HISTORY_CHARS};
-use crate::engine::{StreamCallback, TurnInterrupt, TurnRequest};
+use crate::engine::{InterruptMask, StreamCallback, TurnInterrupt, TurnRequest};
 use crate::error::{Error, ErrorKind, Result};
 use crate::store::{fnv1a_u64, now_ms};
 use serde_json::Value;
@@ -107,12 +107,12 @@ impl<'a> TurnGovernor<'a> {
         }
     }
 
-    fn poll(&self) {
+    fn poll_with(&self, mask: InterruptMask) {
         if self.cancelled.load(Ordering::Relaxed) {
             return;
         }
         if let Some(cb) = self.poll_interrupt {
-            if let Some(sig) = cb() {
+            if let Some(sig) = cb(mask) {
                 match sig {
                     TurnInterrupt::Cancel => self.cancelled.store(true, Ordering::Relaxed),
                     TurnInterrupt::Steer(text) => self
@@ -123,6 +123,14 @@ impl<'a> TurnGovernor<'a> {
                 }
             }
         }
+    }
+
+    fn poll_cancel_only(&self) {
+        self.poll_with(InterruptMask::CancelOnly);
+    }
+
+    fn poll_all(&self) {
+        self.poll_with(InterruptMask::CancelOrSteer);
     }
 
     fn is_cancelled(&self) -> bool {
@@ -173,7 +181,7 @@ impl TurnRuntime<'_> {
     fn sleep_cancel_aware(dur: Duration, gov: &TurnGovernor<'_>) -> bool {
         let wake = Instant::now() + dur;
         while Instant::now() < wake {
-            gov.poll();
+            gov.poll_cancel_only();
             if gov.is_cancelled() || Instant::now() >= gov.deadline {
                 return false;
             }
@@ -198,7 +206,7 @@ impl TurnRuntime<'_> {
         let payload = serde_json::to_string(body).map_err(|e| ApiCallError::Other(e.into()))?;
         let mut backoff_ms = 500u64;
         for attempt in 0..MAX_HTTP_ATTEMPTS {
-            gov.poll();
+            gov.poll_cancel_only();
             if gov.is_cancelled() {
                 return Err(ApiCallError::Cancelled);
             }
@@ -401,7 +409,7 @@ impl TurnRuntime<'_> {
             };
 
             let cancel_check = || {
-                gov.poll();
+                gov.poll_cancel_only();
                 gov.is_cancelled() || Instant::now() >= gov.deadline
             };
             let step_out =
@@ -590,7 +598,7 @@ pub(super) fn run_unified_turn(
 
     loop {
         // 1) Poll at step entry — honor BOTH Cancel AND Steer (never drop a step-entry steer).
-        gov.poll();
+        gov.poll_all();
         if gov.is_cancelled() {
             return Ok((
                 "(turn cancelled)".to_string(),
@@ -763,13 +771,25 @@ pub(super) fn run_unified_turn(
             if step_out.has_assistant_content {
                 state.session.messages.push(step_out.assistant_message);
             }
+            // Defense-in-depth: never silently drop a buffered steer on a final no-tool step.
+            if !gov.is_cancelled() {
+                let trailing_steers = gov.take_steers();
+                if !trailing_steers.is_empty() {
+                    for s in trailing_steers {
+                        append_steer_message(rt.cfg.protocol, &mut state.session.messages, &s);
+                    }
+                    rt.store.save_checkpoint(state.session_id, state.session);
+                    reply_prefix.clear();
+                    continue;
+                }
+            }
             return Ok((reply, state.served_model, state.stats));
         }
         max_tokens_retries = 0;
         reply_prefix.clear();
 
         // Check for user cancel before spawning any side-effecting tools.
-        gov.poll();
+        gov.poll_cancel_only();
         if gov.is_cancelled() {
             return Ok((
                 "(turn cancelled)".to_string(),
@@ -790,7 +810,7 @@ pub(super) fn run_unified_turn(
         completed_steps += 1;
         state.session.messages.push(step_out.assistant_message);
 
-        gov.poll();
+        gov.poll_all();
         let cancelled_after_tools = gov.is_cancelled();
         let post_steers = gov.take_steers();
         let combined_steer = (!post_steers.is_empty()).then(|| post_steers.join("\n\n"));
@@ -1003,7 +1023,7 @@ fn run_tools_with_cancel_watch(
                 done = guard;
                 if !*done {
                     drop(done);
-                    gov.poll();
+                    gov.poll_cancel_only();
                     done = lock.lock().expect("tools_done lock poisoned");
                 }
             }
