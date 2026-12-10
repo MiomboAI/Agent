@@ -50,7 +50,7 @@ cargo build --release
 
 ## Step 3 — Short Conversational Onboarding
 
-Summarize what Step 1 found in 2–3 lines, then walk the user through **4 quick choices**:
+Summarize what Step 1 found in 2–3 lines, then present **recommended defaults** for the **4 choices below** in one concise message so the user can either reply *"looks good"* in one turn or override anything:
 
 1. **Name & Identity**
    - Pick a lowercase slug (`[a-z0-9_-]`, e.g., `atlas`).
@@ -64,11 +64,12 @@ Summarize what Step 1 found in 2–3 lines, then walk the user through **4 quick
      - Greet your owner briefly, run `krill ctl capabilities doctor` to report the skills, MCPs, and coding CLIs available on this machine, and ask how they'd like you to work (tone, focus areas, boundaries).
      - Update `identity.md` with their preferences and remove this starter section.
      ```
-2. **Front-End Brain & Worker CLIs**
-   - **Front-end coordinator (`KRILL_ENGINE`):** Recommend the best detected option:
-     - Native Rust direct API (`openai` or `anthropic`) — fastest, lowest overhead (~4–32 MB RSS), works with any OpenAI- or Anthropic-compatible endpoint (`KRILL_API_URL`, `KRILL_API_KEY`, `KRILL_MODEL`).
-     - Or any detected coding CLI plugin (`claude`, `codex`, `agy`, `pi`, `kimi`, `grok`, `muse`) using an existing subscription.
-   - **Detached workers (`krill ctl workers`):** Confirm which detected coding CLIs Krill may spawn for long/parallel coding jobs, and note that preference in `identity.md`.
+2. **Orchestrator & Workers (Engine, Model & Effort)**
+   - **Front-end orchestrator (`KRILL_ENGINE`, `KRILL_MODEL`, optional `KRILL_EFFORT`):** Handles chat, memory, and coordination. Recommend the best detected option, and confirm the exact model & thinking effort:
+     - **Native Rust direct API (`openai` or `anthropic`):** lowest overhead (`~4 MB` RAM, `0.00%` idle CPU), works with any OpenAI- or Anthropic-compatible endpoint (`KRILL_API_URL`, `KRILL_API_KEY`, `KRILL_MODEL`).
+     - **Coding CLI plugin (`claude`, `codex`, `agy`, `pi`, `kimi`, `grok`, `muse`):** uses an existing flat-rate coding subscription or multi-provider CLI with any model it supports.
+     - **If `pi` is selected:** run `pi --list-models` (and inspect `~/.pi/agent/models.json` if present) so the user can pick any `provider/model` (e.g. `zai/glm-5.4`, `qwen/qwen4-max`, custom endpoints, or `provider/model:effort`) instead of falling back to the plugin default.
+   - **Detached workers (`krill ctl workers`):** Confirm which detected CLIs Krill may spawn asynchronously for long/parallel coding jobs, and optionally configure separate worker defaults (`SUBAGENT_ENGINE`, `SUBAGENT_MODEL`, `SUBAGENT_EFFORT` — e.g. a fast front-end orchestrator paired with a stronger or subscription-backed worker engine). Record approved worker CLIs in `identity.md`.
 3. **Where to Talk to It (Comms)**
    - **`board` (Built-in Local / Tailscale Web UI — fastest, zero external accounts):** Slack-like realtime Web UI over local SQLite. Ask for the user's handle (`--owners <handle>`).
    - **`slack` (Socket Mode — best for phone/team):** Substitute `<NAME>` in the manifest below and hand it to the user:
@@ -144,7 +145,7 @@ INSTANCE_DIR="${HOME}/.krill/${NAME}"
   --identity-file "$IDENTITY_TMP"
 ```
 
-Append `KRILL_SOURCE_DIR=$REPO_DIR` (enables self-modification) and any engine/comms secrets (`KRILL_API_URL`, `KRILL_API_KEY`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_OWNER_IDS`, etc. — see `.env.example`) to `$INSTANCE_DIR/.env`, ensure `chmod 600 "$INSTANCE_DIR/.env"`, and run pre-flight verification:
+Append `KRILL_SOURCE_DIR=$REPO_DIR` (enables self-modification), optional tuning (`KRILL_EFFORT`, `SUBAGENT_ENGINE`, `SUBAGENT_MODEL`, `SUBAGENT_EFFORT`), and any engine/comms secrets (`KRILL_API_URL`, `KRILL_API_KEY`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_OWNER_IDS`, etc. — see `.env.example`) to `$INSTANCE_DIR/.env`, ensure `chmod 600 "$INSTANCE_DIR/.env"`, and run pre-flight verification:
 
 ```sh
 chmod 600 "$INSTANCE_DIR/.env"
