@@ -1,34 +1,198 @@
 # Installing Krill
 
-## 1. Build and Verify
+This file is an **agent-executable onboarding runbook** (and human reference).
+Give any coding agent (Claude Code, Codex, Antigravity, Cursor, Pi, etc.) this prompt:
+
+> Read https://raw.githubusercontent.com/MiomboAI/krill/main/INSTALL.md and set up Krill for me on this machine.
+
+## Agent Rules
+
+- **Probe first, ask second:** Inspect the machine silently before asking the user questions.
+- **Protect secrets:** Never echo API keys or Slack tokens in logs or chat. Write secrets directly to `$INSTANCE_DIR/.env` with `chmod 600`.
+- **No unasked installs:** Ask before installing system packages (e.g., Rust/Cargo) or editing system-wide `/etc/systemd/system/`.
+- **Use Krill's own primitives:** Provision the instance with `krill ctl clone create` and verify with `krill ctl check`, `ctl status`, and `ctl daemons` before declaring done.
+
+---
+
+## Step 1 — Silent Machine Probe
+
+Run this single read-only check before asking the user anything:
 
 ```sh
+echo "OS=$(uname -sm)"
+echo "PYTHON=$(python3 --version 2>&1 || echo missing)"
+echo "CARGO=$(command -v cargo || echo missing)"
+echo "SYSTEMD=$(command -v systemctl >/dev/null && echo yes || echo no)"
+echo "LAUNCHD=$(command -v launchctl >/dev/null && echo yes || echo no)"
+echo "TAILSCALE=$(tailscale ip -4 2>/dev/null || echo none)"
+echo "CLIS=$(for c in claude codex agy pi kimi grok muse vb; do command -v "$c" >/dev/null && printf '%s ' "$c"; done)"
+echo "API_KEY_VARS=$(env | awk -F= '/_(API_KEY|TOKEN)$/ && $2 != "" {print $1}' | sort | tr '\n' ' ')"
+echo "CAPABILITY_DIRS=$(for d in ~/.agents/skills ~/.claude ~/.codex ~/.gemini ~/.kimi; do [ -e "$d" ] && printf '%s ' "$d"; done)"
+```
+
+Requirements: Linux or macOS, **Python 3.10+** (stdlib only — no `pip` or `node_modules`), and **Rust (`cargo`)** to build from source. If `cargo` is missing, ask the user for permission before installing Rust via `rustup`.
+
+---
+
+## Step 2 — Build & Self-Test
+
+Clone the repo (or reuse an existing clone) and build the release binary:
+
+```sh
+REPO_DIR="${HOME}/projects/krill"
+[ -d "$REPO_DIR/.git" ] || git clone https://github.com/MiomboAI/krill.git "$REPO_DIR"
+cd "$REPO_DIR"
 cargo build --release
 ./target/release/krill selftest   # must print SELFTEST_OK
-./target/release/krill plugins    # lists bundled engine and comms plugins
 ```
 
-Requirements: Linux or macOS + Python 3 (stdlib only—no `pip install` or `node_modules`).
+---
 
-## 2. Create an Instance Directory
+## Step 3 — Short Conversational Onboarding
+
+Summarize what Step 1 found in 2–3 lines, then walk the user through **4 quick choices**:
+
+1. **Name & Identity**
+   - Pick a lowercase slug (`[a-z0-9_-]`, e.g., `atlas`).
+   - Either let the user paste/describe its role and voice now, **or** use the **self-onboarding starter `identity.md`** below so Krill introduces itself and co-writes `identity.md` on chat #1:
+     ```markdown
+     # <NAME>
+
+     You are <NAME>, a personal agent running on Krill.
+
+     ## First Conversation (remove this section once completed)
+     - Greet your owner briefly, run `krill ctl capabilities doctor` to report the skills, MCPs, and coding CLIs available on this machine, and ask how they'd like you to work (tone, focus areas, boundaries).
+     - Update `identity.md` with their preferences and remove this starter section.
+     ```
+2. **Front-End Brain & Worker CLIs**
+   - **Front-end coordinator (`KRILL_ENGINE`):** Recommend the best detected option:
+     - Native Rust direct API (`openai` or `anthropic`) — fastest, lowest overhead (~4–32 MB RSS), works with any OpenAI- or Anthropic-compatible endpoint (`KRILL_API_URL`, `KRILL_API_KEY`, `KRILL_MODEL`).
+     - Or any detected coding CLI plugin (`claude`, `codex`, `agy`, `pi`, `kimi`, `grok`, `muse`) using an existing subscription.
+   - **Detached workers (`krill ctl workers`):** Confirm which detected coding CLIs Krill may spawn for long/parallel coding jobs, and note that preference in `identity.md`.
+3. **Where to Talk to It (Comms)**
+   - **`board` (Built-in Local / Tailscale Web UI — fastest, zero external accounts):** Slack-like realtime Web UI over local SQLite. Ask for the user's handle (`--owners <handle>`).
+   - **`slack` (Socket Mode — best for phone/team):** Substitute `<NAME>` in the manifest below and hand it to the user:
+     1. Open `https://api.slack.com/apps` → **Create New App → From a manifest** → paste YAML → create & **Install to Workspace**.
+     2. Copy **Bot User OAuth Token** (`xoxb-...` → `SLACK_BOT_TOKEN`).
+     3. Under **Basic Information → App-Level Tokens**, generate a token with scope `connections:write` (`xapp-...` → `SLACK_APP_TOKEN`).
+     ```yaml
+     display_information:
+       name: <NAME>
+     features:
+       app_home:
+         home_tab_enabled: false
+         messages_tab_enabled: true
+         messages_tab_read_only_enabled: false
+       bot_user:
+         display_name: <NAME>
+         always_online: true
+     oauth_config:
+       scopes:
+         bot:
+           - app_mentions:read
+           - channels:history
+           - chat:write
+           - files:read
+           - files:write
+           - groups:history
+           - im:history
+           - im:read
+           - im:write
+           - mpim:history
+           - reactions:read
+           - reactions:write
+           - users:read
+     settings:
+       event_subscriptions:
+         bot_events:
+           - app_mention
+           - message.channels
+           - message.groups
+           - message.im
+       interactivity:
+         is_enabled: true
+       org_deploy_enabled: false
+       socket_mode_enabled: true
+     ```
+   - **`cli` (Terminal):** Local interactive chat via `krill plugin cli`.
+   - **`vercel-board`:** If `vb` (`@vercel/board`) is installed and logged in.
+4. **Directory & Always-On Supervision**
+   - Default instance path: `~/.krill/<name>` (override if the user prefers another path).
+   - Ask whether to install an always-on service (`systemd` on Linux / `LaunchAgent` on macOS) or run in the foreground.
+
+---
+
+## Step 4 — Provision Deterministically
+
+Use Krill's built-in `clone create` command from `$REPO_DIR` so directory permissions (`0700`), `bin/releases/krill-*` + `bin/current` symlink, `plugins/`, `daemons.json`, `board.json`, `identity.md`, `0600 .env`, and `ctl check` are created deterministically:
 
 ```sh
-mkdir -p /srv/krill/my-agent/bin
-cp target/release/krill /srv/krill/my-agent/bin/current
-cp -r plugins /srv/krill/my-agent/plugins
-cp .env.example /srv/krill/my-agent/.env
-chmod 600 /srv/krill/my-agent/.env
-cp identity.example.md /srv/krill/my-agent/identity.md
+INSTANCE_DIR="${HOME}/.krill/${NAME}"
+
+# Choose daemons based on Step 3:
+#   slack  -> "slack,heartbeat"
+#   board  -> "board,heartbeat"
+#   cli    -> "heartbeat"
+./target/release/krill ctl clone create "$INSTANCE_DIR" \
+  --name "$NAME" \
+  --binary ./target/release/krill \
+  --copy-plugins \
+  --engine "$ENGINE" \
+  ${MODEL:+--model "$MODEL"} \
+  --daemons "$DAEMONS" \
+  ${BOARD_DIR:+--board "$BOARD_DIR" --owners "$OWNER_HANDLE"} \
+  --identity-file "$IDENTITY_TMP"
 ```
 
-Edit `/srv/krill/my-agent/.env` to choose `KRILL_ENGINE` (and Slack tokens if using the Slack plugin).
+Append `KRILL_SOURCE_DIR=$REPO_DIR` (enables self-modification) and any engine/comms secrets (`KRILL_API_URL`, `KRILL_API_KEY`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_OWNER_IDS`, etc. — see `.env.example`) to `$INSTANCE_DIR/.env`, ensure `chmod 600 "$INSTANCE_DIR/.env"`, and run pre-flight verification:
 
-## 3. Run Locally or Install Systemd Units
+```sh
+chmod 600 "$INSTANCE_DIR/.env"
+KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl check
+```
 
-- **Interactive CLI:**
+Start Krill (using `krill boot`, which supervises **both** the kernel and all daemons listed in `daemons.json`):
+
+- **Linux (`systemd --user`, no root needed):** Copy `krill.service` to `~/.config/systemd/user/krill-${NAME}.service`, replace `KRILL_DIR` with `$INSTANCE_DIR`, set `Environment=PATH=...` to include the user's coding CLI bins, replace `WantedBy=multi-user.target` with `WantedBy=default.target`, then:
   ```sh
-  KRILL_ROOT=/srv/krill/my-agent /srv/krill/my-agent/bin/current boot
-  KRILL_ROOT=/srv/krill/my-agent /srv/krill/my-agent/bin/current plugin cli
+  systemctl --user daemon-reload
+  systemctl --user enable --now "krill-${NAME}.service"
   ```
-- **Systemd (Linux):** copy `krill.service` (`krill boot`) and `krill-slack.service` (`krill plugin slack`) to `/etc/systemd/system/`, replace `KRILL_DIR`, and start both units.
-- **LaunchAgent (macOS):** copy `krill.plist` to `~/Library/LaunchAgents/`, replace `KRILL_DIR`, and bootstrap with `launchctl`.
+  *(Or install under `/etc/systemd/system/krill-${NAME}.service` with root if requested.)*
+- **macOS (`LaunchAgent`, no sudo):** Copy `krill.plist` to `~/Library/LaunchAgents/com.miombo.krill.${NAME}.plist`, replace `KRILL_NAME`, `KRILL_DIR`, and `HOME_DIR`, validate with `plutil -lint`, then:
+  ```sh
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.miombo.krill.${NAME}.plist
+  ```
+- **Foreground / quick start:**
+  ```sh
+  KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" boot
+  ```
+
+---
+
+## Step 5 — Verify Live & Help the User Find Their Krill
+
+Wait ~3 seconds after startup and confirm everything is healthy:
+
+```sh
+KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl status
+KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl daemons
+```
+
+Confirm `"running": true` and every daemon shows `"status": "running"` with `"restarts": 0`, then give the user a **direct handoff** so they can immediately start chatting:
+
+- **Slack:** Run `KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl comms slack who` to confirm the bot's `@handle` and look up the user's Slack ID (`U...`). Set `SLACK_OWNER_IDS=<OWNER_ID>` in `.env` if unset, restart the `slack` daemon (`krill ctl restart slack`), and send a first DM so the bot appears directly in their Slack sidebar:
+  ```sh
+  KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl send "slack:dm:${OWNER_ID}" "Hi! I'm ${NAME} — online and ready."
+  ```
+- **Board Web UI:** Launch the built-in realtime Web UI and verify HTTP 200:
+  ```sh
+  KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl comms board serve --bind 127.0.0.1:7331
+  ```
+  *(Pass `--bind <tailscale-ip>:7331 --token <secret>` for phone/remote access.)* Print the clickable URL for the user.
+- **CLI:** Print the exact chat command:
+  ```sh
+  KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" plugin cli
+  ```
+
+To add a second Krill later (locally or over SSH/Tailscale), just ask this Krill to clone itself (`krill ctl clone create`).
