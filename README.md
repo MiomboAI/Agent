@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Bare-metal, self-modifiable personal agent harness — designed for the model of the future.</strong><br>
+  <strong>Minimal, self-modifiable personal agent harness — designed for the model of the future.</strong><br>
   1.7–2.3 MB native Rust binary (5 crates, zero Tokio) &middot; 2.6 ms boot &middot; 0.00% idle CPU &middot; ~4 MB RAM
 </p>
 
@@ -18,7 +18,7 @@
 
 ## Design
 
-- **Bare-metal performance:** single native Rust binary (`1.7 MB` arm64 / `2.3 MB` x86_64, `5` crates, zero Tokio, zero interpreter in the hot loop). Boots in `2.6 ms`, idles at `0.00%` CPU on OS `inotify`/`kqueue`, runs at `~4 MB` RAM (`7–8×` less than Python harnesses), executes tool batches in parallel, dispatches `krill ctl` in-process (`1.2 ms`), and reuses persistent TLS keep-alive sockets across chunked SSE turns.
+- **Bare-metal performance & low memory footprint:** a top design consideration — compiled to a single native Rust binary (`1.7 MB` arm64 / `2.3 MB` x86_64, `5` crates, zero Tokio, zero interpreter in the hot loop). Boots in `2.6 ms`, idles at `0.00%` CPU on OS `inotify`/`kqueue`, runs at `~4 MB` RAM (`7–8×` less than Python harnesses), executes tool batches in parallel, dispatches `krill ctl` in-process (`1.2 ms`), and reuses persistent TLS keep-alive sockets across chunked SSE turns.
 - **Built for smarter models:** thin, unopinionated primitives that get out of the model's way ([The Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html), [Unhobbling Agent Harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)).
 - **Coding CLIs & subscriptions:** run **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Pi**, **Kimi**, **Grok**, or **Muse** as the primary engine or as detached workers — offloading heavy work to flat-rate subscriptions to minimize metered API spend.
 - **Filesystem bus & open comms:** atomic `0600` files in `state/inbox/` and `state/outbox/` (no sockets, no lost messages on reload) — designed to work natively with **Slack**, **Vercel Board**, self-hosted **Board**, **CLI**, or any integration following the [plugin protocol](PLUGINS.md).
@@ -62,9 +62,9 @@ All runs use **DeepSeek Direct (`deepseek-reasoner`)** in isolated sandboxes/con
 
 <sub>†Freehand hit 15 container SSL errors on full TB2; `0` Freehand-only passes across all 71 tasks. Sealed holdout input tokens: Krill `70.2k` vs OpenClaw `182.6k` (`2.6×`).</sub>
 
-### Bare-Metal Performance vs Freehand (Localhost SSE)
+### Bare-Metal Performance & Memory vs Freehand (Localhost SSE)
 
-Zero interpreter overhead, zero async runtime, direct OS `inotify`/`kqueue` and POSIX process-group control — measured head-to-head via [`eval/bench_local.py`](eval/bench_local.py):
+Low memory footprint and bare-metal speed are first-class constraints — zero interpreter overhead, zero async runtime, direct OS `inotify`/`kqueue`, and POSIX process-group control — measured via [`eval/bench_local.py`](eval/bench_local.py):
 
 | Metric | Krill (Rust) | Freehand (Python) | Delta |
 | :--- | :---: | :---: | :---: |
