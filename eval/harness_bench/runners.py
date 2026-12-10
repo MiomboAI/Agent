@@ -157,7 +157,7 @@ def run_agent_v3(
                         cancel_meta["triggered"] = True
 
                 for p in sorted(out_dir.iterdir()):
-                    if p in seen or p.name.startswith("."):
+                    if p in seen or p.name.startswith(".") or p.name.endswith("-ctl.json"):
                         continue
                     try:
                         d = json.loads(p.read_text(encoding="utf-8"))

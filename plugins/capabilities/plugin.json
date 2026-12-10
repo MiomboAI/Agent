@@ -6,7 +6,7 @@
   "entrypoints": {
     "ctl": "ctl"
   },
-  "config_files": ["mcp.json", ".mcp.json"],
+  "config_files": ["mcp.json", ".mcp.json", "skills"],
   "commands": [
     "skills",
     "skill",
@@ -16,5 +16,5 @@
     "mcp-call",
     "doctor"
   ],
-  "prompt_hint": "Skills & MCP (`agent ctl capabilities`): `skills|skill|mcps|verify|mcp-tools|mcp-call|doctor` (`$AGENT_ROOT/mcp.json`, `skills/*/SKILL.md`)."
+  "prompt_hint": "Skills & MCP (`agent ctl capabilities`): `skills|skill|mcps|mcp-tools|mcp-call|doctor`."
 }
