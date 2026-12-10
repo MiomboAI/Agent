@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import StreamEmitter, emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
+from krill_plugin import StreamEmitter, emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
 
 cfg = engine_config(__file__)
 prompt = read_prompt()

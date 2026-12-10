@@ -31,7 +31,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         "fireworks",
         DEFAULT_UPSTREAM_BASE,
         "fireworks",
-        ("FIREWORKS_API_KEY", "AGENT_API_KEY"),
+        ("FIREWORKS_API_KEY", "KRILL_API_KEY"),
     ),
     "deepseek": ProviderSpec(
         "deepseek",

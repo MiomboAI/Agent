@@ -1,4 +1,4 @@
-//! Control CLI (`agent ctl`) operating directly on file spools and comms/tool plugin `ctl` entrypoints.
+//! Control CLI (`krill ctl`) operating directly on file spools and comms/tool plugin `ctl` entrypoints.
 //!
 //! Organized into three clean submodules:
 //! - `mod.rs`: command dispatch, dynamic plugin usage/hints, and plugin `ctl` execution
@@ -21,7 +21,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Result of dispatching one `agent ctl <args...>` invocation.
+/// Result of dispatching one `krill ctl <args...>` invocation.
 #[derive(Debug)]
 pub enum CtlDispatch {
     /// Executed directly in-process with formatted output (zero subprocess forks).
@@ -35,7 +35,7 @@ pub enum CtlDispatch {
     },
 }
 
-/// Dispatch one `agent ctl <args...>` command, running kernel builtins in-process and
+/// Dispatch one `krill ctl <args...>` command, running kernel builtins in-process and
 /// resolving comms/tool plugins to their direct executable path.
 ///
 /// # Errors
@@ -77,7 +77,7 @@ pub fn dispatch_ctl(
             let id = rest
                 .first()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| Error::msg("usage: agent ctl cancel-timer <id>"))?;
+                .ok_or_else(|| Error::msg("usage: krill ctl cancel-timer <id>"))?;
             let removed = TimerStore::new(layout.timers_dir()).cancel(id)?;
             Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
                 &json!({ "removed": removed }),
@@ -103,7 +103,7 @@ pub fn dispatch_ctl(
         )?)),
         "send" => {
             if rest.len() < 2 {
-                return Err(Error::msg("usage: agent ctl send <addr> <text...>"));
+                return Err(Error::msg("usage: krill ctl send <addr> <text...>"));
             }
             let addr = Address::try_new(&rest[0])?;
             let mut plugin_args = vec!["send".to_string(), addr.to_string()];
@@ -113,7 +113,7 @@ pub fn dispatch_ctl(
         "read" => {
             let Some(raw) = rest.first() else {
                 return Err(Error::msg(
-                    "usage: agent ctl read <addr> [--limit N] [--cursor C]",
+                    "usage: krill ctl read <addr> [--limit N] [--cursor C]",
                 ));
             };
             let addr = Address::try_new(raw)?;
@@ -125,12 +125,12 @@ pub fn dispatch_ctl(
             let plugin = rest
                 .first()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| Error::msg("usage: agent ctl who <plugin>"))?;
+                .ok_or_else(|| Error::msg("usage: krill ctl who <plugin>"))?;
             resolve_comms_ctl(layout, plugin, vec!["who".to_string()])
         }
         "comms" => {
             let Some((plugin, plugin_args)) = rest.split_first() else {
-                return Err(Error::msg("usage: agent ctl comms <plugin> <args...>"));
+                return Err(Error::msg("usage: krill ctl comms <plugin> <args...>"));
             };
             resolve_comms_ctl(layout, plugin, plugin_args.to_vec())
         }
@@ -153,7 +153,7 @@ pub fn dispatch_ctl(
             let hint = suggest_tool_plugin_for_subcommand(layout, other)
                 .map(|plugin| {
                     format!(
-                        "\nhint: `{other}` is a command of tool plugin `{plugin}` — try: `agent ctl {plugin} {other} ...`"
+                        "\nhint: `{other}` is a command of tool plugin `{plugin}` — try: `krill ctl {plugin} {other} ...`"
                     )
                 })
                 .unwrap_or_default();
@@ -165,7 +165,7 @@ pub fn dispatch_ctl(
     }
 }
 
-/// Execute one `agent ctl <args...>` command from the CLI.
+/// Execute one `krill ctl <args...>` command from the CLI.
 ///
 /// # Errors
 ///
@@ -200,10 +200,10 @@ fn is_valid_tool_name(name: &str) -> bool {
 
 fn exec_plugin_ctl(layout: &Layout, ctl: &Path, args: &[String]) -> Result<()> {
     let mut cmd = Command::new(ctl);
-    cmd.args(args).env("AGENT_ROOT", layout.root());
-    if std::env::var_os("AGENT_BIN").is_none() {
+    cmd.args(args).env("KRILL_ROOT", layout.root());
+    if std::env::var_os("KRILL_BIN").is_none() {
         if let Ok(exe) = std::env::current_exe() {
-            cmd.env("AGENT_BIN", exe);
+            cmd.env("KRILL_BIN", exe);
         }
     }
     let err = cmd.exec();
@@ -214,7 +214,7 @@ pub(super) fn default_addr(fallback_scope: &str, explicit_addr: Option<&str>) ->
     if let Some(raw) = explicit_addr.filter(|v| !v.trim().is_empty()) {
         return Address::try_new(raw);
     }
-    if let Some(raw) = std::env::var("AGENT_ADDR")
+    if let Some(raw) = std::env::var("KRILL_ADDR")
         .ok()
         .filter(|v| !v.trim().is_empty())
     {
@@ -248,7 +248,7 @@ fn suggest_tool_plugin_for_subcommand(layout: &Layout, subcmd: &str) -> Option<S
 
 fn ctl_usage(layout: &Layout) -> String {
     let mut out = String::from(
-        "Usage: agent ctl <command>\n\
+        "Usage: krill ctl <command>\n\
          Commands:\n  \
            status                                            Show live self-introspection, active turns, daemons & plugins\n  \
            daemons                                           Show Layer 0 supervised daemons, PIDs, restarts & log paths\n  \
@@ -264,7 +264,7 @@ fn ctl_usage(layout: &Layout) -> String {
            read <addr> [--limit N] [--cursor C]              Read history via comms plugin ctl\n  \
            who <plugin>                                      List contacts/peers via comms plugin ctl\n  \
            comms <plugin> <args...>                          Invoke arbitrary comms plugin ctl\n  \
-           <tool> <args...>                                  Invoke any discovered tool plugin (`agent plugins`)\n  \
+           <tool> <args...>                                  Invoke any discovered tool plugin (`krill plugins`)\n  \
            wake <delay_secs> <prompt...> [--addr A] [--every S]  Schedule one-shot or recurring wake-up\n  \
            timers                                            List pending wake-ups\n  \
            cancel-timer <id>                                 Cancel a pending wake-up\n  \
@@ -274,7 +274,7 @@ fn ctl_usage(layout: &Layout) -> String {
     );
     let tools = discover_tool_plugins(layout);
     if !tools.is_empty() {
-        out.push_str("\nTool plugins (`agent ctl <tool> <cmd>`):");
+        out.push_str("\nTool plugins (`krill ctl <tool> <cmd>`):");
         for plugin in tools {
             let cmds: Vec<&str> = plugin
                 .manifest

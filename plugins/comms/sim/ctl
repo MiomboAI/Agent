@@ -2,7 +2,7 @@
 """Direct CLI for the Slack-equivalent simulator plugin (`plugins/comms/sim/ctl`).
 
 Supports all standard comms commands (`send`, `read`, `who`) identically to Slack,
-plus observability & test-injection commands via `agent ctl comms sim ...`:
+plus observability & test-injection commands via `krill ctl comms sim ...`:
   - send <addr> <text...>
   - read <addr> [--limit N]
   - who
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "slack"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from agent_plugin import agent_root, load_env
+from krill_plugin import krill_root, load_env
 from sim_lib import SimWorkspace
 from slack_lib import parse_bot_allowlist
 
@@ -40,7 +40,7 @@ def _opt_value(args: list[str], idx: int, flag: str) -> str:
 
 
 def main() -> int:
-    root = agent_root()
+    root = krill_root()
     load_env(root)
 
     args = sys.argv[1:]

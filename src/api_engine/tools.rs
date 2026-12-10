@@ -1,11 +1,11 @@
 //! Minimalist `bash` tool execution with parallel batch waves, true-tail output spooling,
-//! cancel-aware POSIX process-group management, and zero-fork in-process `agent ctl` fast-path.
+//! cancel-aware POSIX process-group management, and zero-fork in-process `krill ctl` fast-path.
 //!
 //! - Commands run in their own POSIX process group (`CommandExt::process_group(0)`), poll for
 //!   mid-turn cancellation and turn deadlines, kill the process group immediately on abort, and
 //!   spool outputs >24 KiB directly to private `0600` files up to 32 MiB so both inline previews
 //!   and saved artifacts always include the true end of long logs.
-//! - Pure single `agent ctl <args...>` invocations dispatch directly in-process (~0.05 ms, 0 forks)
+//! - Pure single `krill ctl <args...>` invocations dispatch directly in-process (~0.05 ms, 0 forks)
 //!   or directly to plugin entrypoints without spawning a shell.
 //! - Multiple `bash` calls emitted in one model step execute concurrently in scoped threads while
 //!   preserving exact result ordering.
@@ -220,7 +220,7 @@ fn try_downscale_image(path: &Path, max_bytes: usize) -> Option<(Vec<u8>, &'stat
     let n = File::open(path).ok()?.read(&mut header).ok()?;
     detect_image_mime(&header[..n])?;
 
-    let tmp_path = std::env::temp_dir().join(format!("agent-img-{}.jpg", next_id("v")));
+    let tmp_path = std::env::temp_dir().join(format!("krill-img-{}.jpg", next_id("v")));
     let tmp_str = tmp_path.to_string_lossy().into_owned();
     let src_str = path.to_string_lossy().into_owned();
 
@@ -392,12 +392,12 @@ fn execute_bash(
     };
     let timeout = Duration::from_secs(timeout_secs);
 
-    // Fast-path: pure single `agent ctl <args...>` command without shell metacharacters.
+    // Fast-path: pure single `krill ctl <args...>` command without shell metacharacters.
     if let Some(ctl_args) = try_parse_pure_ctl_command(command) {
         let agent_addr = req
             .env
             .iter()
-            .find(|(k, _)| k == "AGENT_ADDR")
+            .find(|(k, _)| k == "KRILL_ADDR")
             .map(|(_, v)| v.as_str());
         match dispatch_ctl(layout, &ctl_args, agent_addr) {
             Ok(CtlDispatch::InProcess(out)) => {
@@ -416,7 +416,7 @@ fn execute_bash(
                 );
             }
             Err(err) => {
-                return format!("exit_code: 1\nstderr:\nagent: {err}\n");
+                return format!("exit_code: 1\nstderr:\nkrill: {err}\n");
             }
         }
     }
@@ -433,7 +433,7 @@ fn execute_bash(
     )
 }
 
-/// If `cmd` is a single simple `agent ctl ...` invocation with zero shell metacharacters
+/// If `cmd` is a single simple `krill ctl ...` invocation with zero shell metacharacters
 /// (`|`, `&`, `;`, `<`, `>`, `(`, `)`, `` ` ``, `$`, `\n`, globs, `~`), return the parsed `ctl` arguments.
 pub(super) fn try_parse_pure_ctl_command(cmd: &str) -> Option<Vec<String>> {
     let trimmed = cmd.trim();
@@ -445,7 +445,7 @@ pub(super) fn try_parse_pure_ctl_command(cmd: &str) -> Option<Vec<String>> {
         return None;
     }
     let bin = tokens[0].as_str();
-    if (bin == "agent" || bin == "./agent" || bin.ends_with("/agent")) && tokens[1] == "ctl" {
+    if (bin == "krill" || bin == "./krill" || bin.ends_with("/krill")) && tokens[1] == "ctl" {
         return Some(tokens[2..].to_vec());
     }
     None

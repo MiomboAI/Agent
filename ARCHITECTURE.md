@@ -1,4 +1,4 @@
-# Architecture — Agent v3 File-Spool Microkernel + Plugin Model
+# Architecture — Krill File-Spool Microkernel + Plugin Model
 
 Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero async runtime, zero sockets, zero `unsafe`, zero `.unwrap()` in `src/`.
 
@@ -10,7 +10,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
               state/inbox/*.json  ◄────┴────►  state/outbox/<plugin>/*.json
                                        │
            ┌───────────────────────────▼───────────────────────────┐
-           │              agent kernel  (The Mind)                 │
+           │              krill kernel  (The Mind)                 │
            │  • adaptive poll (2ms active -> 20ms idle, 0% CPU)    │
            │  • serial per Address / parallel across Addresses     │
            │  • lock-free one-file-per-timer state/timers/         │
@@ -20,7 +20,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
            └──────────────┬─────────────────────────┬──────────────┘
                           │ supervised by           │ queried by agent
            ┌──────────────▼──────────┐   ┌──────────▼────────────────────┐
-           │ agent boot (Layer 0)    │   │ plugins/memory/ctl (L1 Index) │
+           │ krill boot (Layer 0)    │   │ plugins/memory/ctl (L1 Index) │
            │ • bin/current/previous  │   │ • SQLite FTS5 + read-only SQL │
            │ • run/ready handshake   │   │ • search / read / sessions    │
            │ • rollback -> inbox/    │   │ • rebuildable from events.jsonl│
@@ -34,7 +34,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 | `src/error.rs` | Single typed crate `Error` (`Display + std::error::Error + Send + Sync + 'static`). |
 | `src/store/` | Modular file-spool & persistence layer (`mod.rs`: `Address`, `Event`, `Outbound`, `Layout`; `fs.rs`: atomic `0600`/`0700` I/O, atomic symlink swap, `.env` loader; `plugins.rs`: plugin discovery; `spools.rs`: `InboxSpool`, `OutboxSpool`, `ThreadStore`, lock-free `TimerStore`, L2 `EventLog`). |
 | `src/engine.rs` | Universal `PluginEngine` (stdin prompt → stdout JSON or plain text, capped pipes, timeout), `MockEngine`, and `resolve_engine` dispatch. |
-| `src/api_engine/` | Minimalist modular native Rust direct-API engine (`mod.rs`: config, keep-alive TLS warmup, `Engine` impl; `wire.rs`: pure OpenAI & Anthropic SSE/JSON codecs, premature-EOF detection, auto-detected `reasoning_content`, inclusive/exclusive cache math; `session.rs`: bounded LRU `SessionStore`, per-step atomic checkpoints, crash repair, 70% low-water-mark trimming + archival; `tools.rs`: effect-classified parallel `read`/`edit`/`write`/`bash` waves, true-tail 32 MiB file spooling, cancel-aware process-group kill, in-process `agent ctl`; `turn.rs`: straight-line step loop, `TurnGovernor`, graceful budget wrap-up). |
+| `src/api_engine/` | Minimalist modular native Rust direct-API engine (`mod.rs`: config, keep-alive TLS warmup, `Engine` impl; `wire.rs`: pure OpenAI & Anthropic SSE/JSON codecs, premature-EOF detection, auto-detected `reasoning_content`, inclusive/exclusive cache math; `session.rs`: bounded LRU `SessionStore`, per-step atomic checkpoints, crash repair, 70% low-water-mark trimming + archival; `tools.rs`: effect-classified parallel `read`/`edit`/`write`/`bash` waves, true-tail 32 MiB file spooling, cancel-aware process-group kill, in-process `krill ctl`; `turn.rs`: straight-line step loop, `TurnGovernor`, graceful budget wrap-up). |
 | `src/kernel.rs` | Adaptive-poll inbox & timer loop (`2ms` active → `20ms` idle, skipping already-queued files), per-address FIFO workers, throttled progressive streaming (`stream_id` / `partial`), live-reloading `identity.md` + `memory.md` + `skills/` index bootstrap, revision-safe thread persistence, L2 verbatim logging, outbox delivery, `run/reload` graceful drain (`EXIT_RELOAD = 75`). |
 | `src/boot.rs` | Layer 0 watchdog: `bin/current` ↔ `bin/previous`, `run/ready` PID check, automatic rollback + stderr report into `state/inbox/`. |
 | `src/ctl.rs` | Direct spool control (`status`, `sessions`, `session`, `check`, `wake`, `timers`, `cancel-timer`, `event`, `reload`, `promote`) and zero-wrapper Unix `exec` passthrough to `plugins/comms/<name>/ctl` and any standalone tool plugin `plugins/<name>/ctl` (`memory`, `workers`, `capabilities`, `heartbeat`, etc.). |
@@ -43,12 +43,12 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 ## On-Disk Layout
 
 ```text
-<AGENT_ROOT>/
+<KRILL_ROOT>/
 ├── .env
 ├── identity.md                # Persona (read fresh per new Address)
 ├── system.md                  # Optional editable operating manual
 ├── memory.md                  # Optional L0 hot cache (agent-owned, cites L2 seq IDs)
-├── HEARTBEAT.md               # Optional proactive checklist for `agent plugin heartbeat`
+├── HEARTBEAT.md               # Optional proactive checklist for `krill plugin heartbeat`
 ├── board.json                 # Optional multi-agent board URI, channels & local trust (owners/leads/peers)
 ├── skills/                    # Optional instance-local SKILL.md guides
 ├── mcp.json / .mcp.json       # Optional instance-local MCP server manifest
@@ -61,7 +61,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
 │   ├── bin/agent              # PATH shim ensuring bare `agent` always resolves to this binary
 │   ├── ready                  # {"pid", "started_ms", "runtime", ...} written by kernel on boot
 │   ├── active.json            # Live snapshot of currently in-flight turns across all addresses
-│   └── reload                 # Trigger file written by `agent ctl reload`
+│   └── reload                 # Trigger file written by `krill ctl reload`
 └── state/
     ├── inbox/                 # Inbound Event JSON files (removed only after turn completes)
     ├── outbox/<plugin>/       # Outbound reply JSON files (removed by comms plugin after send)
@@ -69,7 +69,7 @@ Four Rust crates (`serde`, `serde_json`, `signal-hook`, `ureq` sync TLS), zero a
     ├── sessions/              # Direct-API session histories (`state/sessions/<id>.json`, mode 0600)
     ├── timers/                # Lock-free one-file-per-timer (<fire_at_ms>-<id>.json; one-shot or --every recurring)
     ├── heartbeat/             # Watchdog state (`state.json`: worker idle trackers, pause flag, last checklist)
-    ├── sim/                   # Inspectable Slack-equivalent simulator workspace (`agent plugin sim`)
+    ├── sim/                   # Inspectable Slack-equivalent simulator workspace (`krill plugin sim`)
     ├── memory/
     │   ├── events.jsonl       # L2 lossless immutable verbatim event log ($0 ingest, O(1) tail seek)
     │   └── index.sqlite       # L1 deterministic rebuildable SQLite FTS5 index (WAL, streaming sync)

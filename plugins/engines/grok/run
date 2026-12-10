@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from agent_plugin import StreamEmitter, emit_turn, engine_config, read_prompt, run_messages_stream
+from krill_plugin import StreamEmitter, emit_turn, engine_config, read_prompt, run_messages_stream
 
 EFFORT_MAP = {"max": "xhigh", "xhigh": "xhigh", "high": "high", "medium": "medium", "low": "low"}
 

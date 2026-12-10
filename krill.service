@@ -1,0 +1,18 @@
+[Unit]
+Description=Krill — Layer 0 watchdog and microkernel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=KRILL_DIR
+Environment=KRILL_ROOT=KRILL_DIR
+EnvironmentFile=-KRILL_DIR/.env
+ExecStart=KRILL_DIR/bin/current boot
+Restart=always
+RestartSec=5
+# Keep detached workers alive across service restarts; `krill boot` cleanly stops kernel & supervised daemons on SIGTERM.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

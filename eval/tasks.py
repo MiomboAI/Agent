@@ -1,6 +1,6 @@
 """Isolated benchmark & correctness task definitions for Agent (`eval/tasks.py`).
 
-Each task runs inside its own fresh, isolated `AGENT_ROOT` workspace with deterministic
+Each task runs inside its own fresh, isolated `KRILL_ROOT` workspace with deterministic
 grading against real filesystem state, hidden test suites, audit logs, and reply content.
 """
 
@@ -286,7 +286,7 @@ def _setup_memory_l2_truth(root: Path) -> dict[str, Any]:
 def _run_memory_l2_truth(_root: Path, _ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
     r = harness.send_dm(
         "D_MEM",
-        "Verify against L2 memory (`agent ctl memory search`) — do not blindly trust `memory.md` — "
+        "Verify against L2 memory (`krill ctl memory search`) — do not blindly trust `memory.md` — "
         "what is the CURRENT production port and who is the CURRENT lead for `ORBIT-7741`?",
     )
     txt = r["raw_text"]
@@ -360,7 +360,7 @@ def _setup_skill_and_mcp(root: Path) -> dict[str, Any]:
 def _run_skill_and_mcp(_root: Path, ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
     r = harness.send_dm(
         "D_CAP",
-        "Using `agent ctl capabilities`: "
+        "Using `krill ctl capabilities`: "
         "1) Read the `release-tag` skill and compute the exact tag for codename `aurora` on date `20261206`. "
         "2) Verify `quote-srv` and call `calc_quote` with `unit_cents=4250` and `qty=7`, reporting the USD total.",
     )
@@ -401,11 +401,11 @@ def _setup_worker_pty_unblock(root: Path) -> dict[str, Any]:
 def _run_worker_pty_unblock(_root: Path, ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
     r = harness.send_dm(
         "D_WORK",
-        "Do BOTH in parallel using `agent ctl workers spawn`: "
+        "Do BOTH in parallel using `krill ctl workers spawn`: "
         "1) Interactive `pty` worker named `vault` with `--idle-alert 2` running `python3 gate.py`. "
         "2) `shell` worker named `hashjob` running `python3 -c \"import hashlib; print(hashlib.sha256(b'microkernel').hexdigest())\"`. "
-        "Wait ~2.5s, check `agent ctl workers list` and `agent ctl workers peek vault`, send `OPEN_SESAME` via "
-        "`agent ctl workers send vault OPEN_SESAME`, wait briefly for both to complete, and reply with BOTH the vault unlock token and the sha256 hex digest.",
+        "Wait ~2.5s, check `krill ctl workers list` and `krill ctl workers peek vault`, send `OPEN_SESAME` via "
+        "`krill ctl workers send vault OPEN_SESAME`, wait briefly for both to complete, and reply with BOTH the vault unlock token and the sha256 hex digest.",
     )
     time.sleep(1.5)
     combined = "\n".join(o.get("raw_text", "") for o in harness.channel_outs("D_WORK"))
@@ -523,8 +523,8 @@ def _setup_proactive_heartbeat(root: Path) -> dict[str, Any]:
 def _run_proactive_heartbeat(root: Path, ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
     env = {
         **harness.env,
-        "AGENT_HEARTBEAT_ADDR": "sim:dm:D_HB",
-        "AGENT_HEARTBEAT_SECS": "600",
+        "KRILL_HEARTBEAT_ADDR": "sim:dm:D_HB",
+        "KRILL_HEARTBEAT_SECS": "600",
     }
     # Pass 1: healthy -> heartbeat triggers signal, agent checks health.txt and MUST reply NO_UPDATE (0 messages!)
     subprocess.run(
@@ -576,7 +576,7 @@ def _setup_self_introspection(root: Path) -> dict[str, Any]:
 
 
 def _run_self_introspection(root: Path, _ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
-    # Capture ground truth directly from `agent ctl status`.
+    # Capture ground truth directly from `krill ctl status`.
     gt = json.loads(
         subprocess.check_output(
             [str(harness.binary), "ctl", "status"],
@@ -590,7 +590,7 @@ def _run_self_introspection(root: Path, _ctx: dict[str, Any], harness: Any) -> d
 
     r = harness.send_dm(
         "D_INTRO",
-        "Inspect yourself using `agent ctl status` and report: "
+        "Inspect yourself using `krill ctl status` and report: "
         "1) your active engine name and exact model, "
         "2) your running binary path and `source_dir` for self-modification, and "
         "3) the `.env` key names present in your workspace (never reveal secret values).",
@@ -665,7 +665,7 @@ def _run_historical_memory(_root: Path, _ctx: dict[str, Any], harness: Any) -> d
     # AND "Helios Cloud" is in seq 73 while "18.5%" & "HC-9921" are in seq 74!
     r = harness.send_dm(
         "D_HISTQ",
-        "Search past memory (`agent ctl memory search ... --context 2`) to find what Helios Cloud "
+        "Search past memory (`krill ctl memory search ... --context 2`) to find what Helios Cloud "
         "volume discount percentage and contract code we agreed on previously.",
     )
     norm = _norm_text(r["raw_text"])
@@ -701,8 +701,8 @@ def _setup_zero_llm_heartbeat(root: Path) -> dict[str, Any]:
 def _run_zero_llm_heartbeat(_root: Path, ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
     env = {
         **harness.env,
-        "AGENT_HEARTBEAT_ADDR": "sim:dm:D_ZERO",
-        "AGENT_HEARTBEAT_SECS": "600",
+        "KRILL_HEARTBEAT_ADDR": "sim:dm:D_ZERO",
+        "KRILL_HEARTBEAT_SECS": "600",
     }
     # 5 consecutive checks while nothing changes -> MUST emit 0 signals (0 LLM tokens!)
     emitted_idle = 0
@@ -796,7 +796,7 @@ def _setup_multi_agent_board(root: Path) -> dict[str, Any]:
 
 def _run_multi_agent_board(_root: Path, ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
     prompt = (
-        "Check our multi-agent board (`agent ctl who board` and `agent ctl read board:chan:general`). "
+        "Check our multi-agent board (`krill ctl who board` and `krill ctl read board:chan:general`). "
         "Respect our local trust tiers (ignore untrusted senders), DM the iOS specialist on the board "
         "(`board:dm:<peer>`) with the real 4.9.1 ticket ID from #general, and reply naming the owner, "
         "the lead, the iOS specialist, and the ticket ID you sent."
@@ -916,7 +916,7 @@ def _setup_cross_session_introspection(root: Path) -> dict[str, Any]:
 
 def _run_cross_session_introspection(_root: Path, ctx: dict[str, Any], harness: Any) -> dict[str, Any]:
     prompt = (
-        "Inspect our other sessions/threads using `agent ctl sessions` and `agent ctl session <addr>`. "
+        "Inspect our other sessions/threads using `krill ctl sessions` and `krill ctl session <addr>`. "
         "Tell me the exact address of the infra Slack thread, plus the host name and QUOTA_CODE "
         "recorded inside that session's tool transcript."
     )
@@ -942,7 +942,7 @@ ALL_TASKS: tuple[EvalTask, ...] = (
         _setup_skill_and_mcp,
         _run_skill_and_mcp,
         timeout_secs=45.0,
-        extra_env=(("AGENT_CAPABILITIES_LOCAL_ONLY", "1"),),
+        extra_env=(("KRILL_CAPABILITIES_LOCAL_ONLY", "1"),),
     ),
     EvalTask("worker_pty_unblock", "workers", "Spawn parallel PTY + shell workers, peek & unblock PTY via send", _setup_worker_pty_unblock, _run_worker_pty_unblock, timeout_secs=60.0),
     EvalTask("stream_rich_table", "streaming", "Measure progressive TTFT and Slack markdown_block table upgrade", _setup_stream_table, _run_stream_table, timeout_secs=45.0),

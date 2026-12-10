@@ -38,9 +38,9 @@ jobs:
       - name: Build reviewed-head release candidate and run selftest
         run: |
           cargo build --locked --release
-          ./target/release/agent selftest
+          ./target/release/krill selftest
           mkdir release-artifact
-          cp target/release/agent release-artifact/
+          cp target/release/krill release-artifact/
           python3 - <<'PYPROOF'
           import hashlib, json, os, pathlib, subprocess
           binary = pathlib.Path("release-artifact/agent")

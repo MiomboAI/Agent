@@ -15,5 +15,5 @@
     "send",
     "kill"
   ],
-  "prompt_hint": "Workers (`agent ctl workers spawn|run|list|peek|read|wait|send|kill`): detached `shell`/`pty` or parallel `auto` subagents (`wait` joins; async wakes inbox). Use direct `bash` for quick edits; delegate parallel/long/PTY work (`--help`)."
+  "prompt_hint": "Workers (`krill ctl workers spawn|run|list|peek|read|wait|send|kill`): detached `shell`/`pty` or parallel `auto` subagents (`wait` joins; async wakes inbox). Use direct `bash` for quick edits; delegate parallel/long/PTY work (`--help`)."
 }

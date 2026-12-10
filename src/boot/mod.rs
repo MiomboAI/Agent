@@ -1,8 +1,8 @@
 //! Layer 0 immutable watchdog, daemon supervisor, and atomic release promotion with auto-rollback.
 //!
-//! `agent boot` supervises BOTH `bin/current kernel` (with automatic rollback to `bin/previous`
+//! `krill boot` supervises BOTH `bin/current kernel` (with automatic rollback to `bin/previous`
 //! if a promoted binary crashes or hangs before `run/ready`) AND any configured plugin daemons
-//! (`daemons.json` / `AGENT_DAEMONS`, hot-restartable via `agent ctl restart <name|all>`).
+//! (`daemons.json` / `KRILL_DAEMONS`, hot-restartable via `krill ctl restart <name|all>`).
 
 mod daemons;
 
@@ -46,12 +46,12 @@ impl BootConfig {
     /// Load bootloader settings from environment variables.
     #[must_use]
     pub fn from_env(layout: Layout, kernel_args: Vec<String>) -> Self {
-        let ready_secs = std::env::var("AGENT_BOOT_READY_TIMEOUT_SECS")
+        let ready_secs = std::env::var("KRILL_BOOT_READY_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(DEFAULT_READY_TIMEOUT_SECS);
-        let min_uptime_secs = std::env::var("AGENT_BOOT_MIN_UPTIME_SECS")
+        let min_uptime_secs = std::env::var("KRILL_BOOT_MIN_UPTIME_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_MIN_UPTIME_SECS);
@@ -96,7 +96,7 @@ pub fn promote_binary(
     }
 
     let ts = now_ms();
-    let release_name = format!("agent-{ts}-{}", std::process::id());
+    let release_name = format!("krill-{ts}-{}", std::process::id());
     let release_path = layout.releases_dir().join(&release_name);
     let tmp_path = layout.releases_dir().join(format!(".{release_name}.tmp"));
 
@@ -265,7 +265,7 @@ fn spawn_kernel_child(bin: &Path, config: &BootConfig) -> Result<(Child, Arc<Mut
     let mut child = Command::new(bin)
         .arg("kernel")
         .args(&config.kernel_args)
-        .env("AGENT_ROOT", config.layout.root())
+        .env("KRILL_ROOT", config.layout.root())
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

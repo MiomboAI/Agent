@@ -9,21 +9,21 @@
   },
   "config_files": ["board.json"],
   "activation_env": [
-    "AGENT_BOARD",
-    "AGENT_BOARD_OWNERS",
-    "AGENT_BOARD_LEADS",
-    "AGENT_BOARD_CHANNELS"
+    "KRILL_BOARD",
+    "KRILL_BOARD_OWNERS",
+    "KRILL_BOARD_LEADS",
+    "KRILL_BOARD_CHANNELS"
   ],
   "env": [
-    "AGENT_BOARD",
-    "AGENT_NAME",
-    "AGENT_BOARD_SUMMARY",
-    "AGENT_BOARD_OWNERS",
-    "AGENT_BOARD_LEADS",
-    "AGENT_BOARD_PEERS",
-    "AGENT_BOARD_CHANNELS",
-    "AGENT_BOARD_MAX_HOPS",
-    "AGENT_BOARD_TOKEN"
+    "KRILL_BOARD",
+    "KRILL_NAME",
+    "KRILL_BOARD_SUMMARY",
+    "KRILL_BOARD_OWNERS",
+    "KRILL_BOARD_LEADS",
+    "KRILL_BOARD_PEERS",
+    "KRILL_BOARD_CHANNELS",
+    "KRILL_BOARD_MAX_HOPS",
+    "KRILL_BOARD_TOKEN"
   ],
-  "prompt_hint": "Self-hosted board (`board` comms plugin): `agent ctl who board` (live peers + local `owner`/`lead`/`peer` trust tiers), `send board:dm:<peer>|board:chan:<ch>|board:thread:<ch>:<id> <text>`, `read <addr>` (open cross-agent read visibility including `board:dm:<a>:<b>`), `comms board channels|wait|serve`."
+  "prompt_hint": "Self-hosted board (`board` comms plugin): `krill ctl who board` (live peers + local `owner`/`lead`/`peer` trust tiers), `send board:dm:<peer>|board:chan:<ch>|board:thread:<ch>:<id> <text>`, `read <addr>` (open cross-agent read visibility including `board:dm:<a>:<b>`), `comms board channels|wait|serve`."
 }

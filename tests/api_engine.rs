@@ -1,10 +1,10 @@
 //! Offline integration tests for the native Rust OpenAI & Anthropic SSE direct-API engine
-//! and in-process `agent ctl` fast-path.
+//! and in-process `krill ctl` fast-path.
 
-use agent::api_engine::{ApiConfig, ApiEngine, ApiProtocol};
-use agent::ctl::{dispatch_ctl, CtlDispatch};
-use agent::engine::{Engine, InterruptCallback, StreamCallback, TurnInterrupt, TurnRequest};
-use agent::store::{create_private_dirs, now_ms, Address, Layout, ThreadRecord, ThreadStore};
+use krill::api_engine::{ApiConfig, ApiEngine, ApiProtocol};
+use krill::ctl::{dispatch_ctl, CtlDispatch};
+use krill::engine::{Engine, InterruptCallback, StreamCallback, TurnInterrupt, TurnRequest};
+use krill::store::{create_private_dirs, now_ms, Address, Layout, ThreadRecord, ThreadStore};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -160,7 +160,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
             match *n {
                 1 => {
                     // Stream 2 tool calls via SSE chunks:
-                    //   call_0 -> in-process `agent ctl status` fast-path (works even with empty PATH!)
+                    //   call_0 -> in-process `krill ctl status` fast-path (works even with empty PATH!)
                     //   call_1 -> parallel bash `sleep 0.2; echo PAR_TWO`
                     MockReply::Sse(vec![
                         format!(
@@ -168,7 +168,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
                             json!({
                                 "model": "gpt-test-sse",
                                 "choices": [{"delta": {"tool_calls": [
-                                    {"index": 0, "id": "call_0", "function": {"name": "bash", "arguments": "{\"command\":\"agent ctl "}},
+                                    {"index": 0, "id": "call_0", "function": {"name": "bash", "arguments": "{\"command\":\"krill ctl "}},
                                     {"index": 1, "id": "call_1", "function": {"name": "bash", "arguments": "{\"command\":\"sleep 0.2; echo "}}
                                 ]}}]
                             })
@@ -252,7 +252,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
             prompt: "Run both jobs.",
             session_id: None,
             workdir: &dir,
-            env: &[("AGENT_ADDR".into(), "sim:dm:D1".into())],
+            env: &[("KRILL_ADDR".into(), "sim:dm:D1".into())],
             on_delta: Some(&cb as StreamCallback<'_>),
             poll_interrupt: None,
         })
@@ -715,7 +715,7 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
     drop(engine);
     server.join().expect("server");
 
-    // Bind thread record and inspect via `agent ctl session` -> verify SSE usage + cache_hit_pct!
+    // Bind thread record and inspect via `krill ctl session` -> verify SSE usage + cache_hit_pct!
     let addr = Address::try_new("cli:telemetry").expect("addr");
     ThreadStore::new(layout.threads_dir())
         .save(&ThreadRecord {

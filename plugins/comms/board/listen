@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Push-realtime Board comms listener (`agent plugin board`).
+"""Push-realtime Board comms listener (`krill plugin board`).
 
 Event-driven across all three transports (zero polling loops):
   - Inbound: `DirWatcher` (`inotify`/`kqueue`) on local SQLite WAL, HTTP SSE (`/events`), or SSH `_stream`
-  - Outbound: `DirWatcher` on `$AGENT_ROOT/state/outbox/board/` with live streaming (`post` + throttled `edit`)
+  - Outbound: `DirWatcher` on `$KRILL_ROOT/state/outbox/board/` with live streaming (`post` + throttled `edit`)
   - Presence: periodic lightweight Agent Card `heartbeat` (0 LLM tokens)
 """
 
@@ -23,9 +23,9 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parents[1] / "lib"))
 
-from agent_plugin import (
+from krill_plugin import (
     DirWatcher,
-    agent_root,
+    krill_root,
     atomic_write_json,
     ensure_private_dir,
     poll_outbox,
@@ -45,7 +45,7 @@ def _current_model(root: Path) -> str:
             return str(rt.get("model") or rt.get("engine") or "")
         except Exception:
             pass
-    return os.environ.get("AGENT_MODEL", "").strip()
+    return os.environ.get("KRILL_MODEL", "").strip()
 
 
 def _load_cursor(path: Path) -> int | None:
@@ -58,7 +58,7 @@ def _load_cursor(path: Path) -> int | None:
 
 
 def main() -> int:
-    root = agent_root()
+    root = krill_root()
     cfg = load_board_config(root)
     in_client = BoardClient(cfg, persistent=True)
     out_client = BoardClient(cfg, persistent=True)
@@ -82,10 +82,10 @@ def main() -> int:
     signal.signal(signal.SIGINT, _on_stop)
     signal.signal(signal.SIGTERM, _on_stop)
 
-    # Initialize cursor (skip ancient history on first boot unless AGENT_BOARD_BACKFILL=1).
+    # Initialize cursor (skip ancient history on first boot unless KRILL_BOARD_BACKFILL=1).
     last_id = _load_cursor(cursor_path)
     if last_id is None:
-        if os.environ.get("AGENT_BOARD_BACKFILL", "").strip().lower() in ("1", "true", "yes"):
+        if os.environ.get("KRILL_BOARD_BACKFILL", "").strip().lower() in ("1", "true", "yes"):
             last_id = 0
         else:
             try:

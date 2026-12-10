@@ -1,0 +1,16 @@
+[Unit]
+Description=Krill — Slack Comms plugin
+After=network-online.target krill.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=KRILL_DIR
+Environment=KRILL_ROOT=KRILL_DIR
+EnvironmentFile=-KRILL_DIR/.env
+ExecStart=KRILL_DIR/bin/current plugin slack
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

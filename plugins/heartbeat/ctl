@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Proactive heartbeat daemon & control CLI (`agent ctl heartbeat` / `agent plugin heartbeat`).
+"""Proactive heartbeat daemon & control CLI (`krill ctl heartbeat` / `krill plugin heartbeat`).
 
 Designed for **zero LLM API usage when nothing has changed**:
   1. Diff-gated worker watchdog: stats `state/workers/*/output.log` on a cheap local tick.
@@ -11,8 +11,8 @@ Designed for **zero LLM API usage when nothing has changed**:
      - `` `watch: <cmd>` `` (diff-gated: hashes `(exit_code, stdout)` locally at 0 tokens;
        stamps initial baseline silently and wakes LLM ONLY when output actually changes,
        inlining the new output so the agent needs 0-1 tool calls)
-  3. Optional plain-prose `HEARTBEAT.md` checklist items + quiet hours (`AGENT_HEARTBEAT_SECS`,
-     `AGENT_HEARTBEAT_ADDR`, `AGENT_QUIET_HOURS=HH:MM-HH:MM`, `AGENT_HEARTBEAT_PROSE_ONLY_ON_CHANGE=1`).
+  3. Optional plain-prose `HEARTBEAT.md` checklist items + quiet hours (`KRILL_HEARTBEAT_SECS`,
+     `KRILL_HEARTBEAT_ADDR`, `KRILL_QUIET_HOURS=HH:MM-HH:MM`, `KRILL_HEARTBEAT_PROSE_ONLY_ON_CHANGE=1`).
      When `HEARTBEAT.md` contains only `when:`/`watch:` probes and nothing changes, idle LLM cost is $0.
 
 Commands:
@@ -35,8 +35,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from agent_plugin import (
-    agent_root,
+from krill_plugin import (
+    krill_root,
     atomic_write_json,
     ensure_private_dir,
     is_pid_alive,
@@ -149,7 +149,7 @@ def in_quiet_hours(spec: str, now_dt: datetime | None = None) -> bool:
 
 
 def resolve_default_addr(root: Path) -> str | None:
-    configured = os.environ.get("AGENT_HEARTBEAT_ADDR", "").strip()
+    configured = os.environ.get("KRILL_HEARTBEAT_ADDR", "").strip()
     if configured:
         return configured
     threads_dir = root / "state" / "threads"
@@ -209,12 +209,12 @@ def evaluate_once(
     """Run one zero-LLM-cost evaluation pass over active workers, probes, and `HEARTBEAT.md`."""
     ts = now if now is not None else now_ms()
     state = load_state(root)
-    idle_base_secs = _env_int("AGENT_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
-    checklist_secs = _env_int("AGENT_HEARTBEAT_SECS", DEFAULT_CHECKLIST_SECS)
-    prose_only_on_change = os.environ.get("AGENT_HEARTBEAT_PROSE_ONLY_ON_CHANGE", "").strip().lower() in (
+    idle_base_secs = _env_int("KRILL_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
+    checklist_secs = _env_int("KRILL_HEARTBEAT_SECS", DEFAULT_CHECKLIST_SECS)
+    prose_only_on_change = os.environ.get("KRILL_HEARTBEAT_PROSE_ONLY_ON_CHANGE", "").strip().lower() in (
         "1", "true", "yes"
     )
-    quiet_spec = os.environ.get("AGENT_QUIET_HOURS", "").strip()
+    quiet_spec = os.environ.get("KRILL_QUIET_HOURS", "").strip()
     quiet = in_quiet_hours(quiet_spec, now_dt)
     default_addr = resolve_default_addr(root)
 
@@ -271,7 +271,7 @@ def evaluate_once(
                         "heartbeat",
                         (
                             f"Heartbeat watchdog: worker `{name}` is blocked awaiting input.\n"
-                            f"Inspect with `agent ctl workers peek {name}` and unblock with `agent ctl workers send`."
+                            f"Inspect with `krill ctl workers peek {name}` and unblock with `krill ctl workers send`."
                         ),
                         ts_ms=ts,
                     )
@@ -300,7 +300,7 @@ def evaluate_once(
                             (
                                 f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) has produced no output "
                                 f"for {idle_s}s (escalation {escalations + 1}/{IDLE_MAX_ESCALATIONS}).\n"
-                                f"Check `agent ctl workers peek {name}`; reply NO_UPDATE if healthy."
+                                f"Check `krill ctl workers peek {name}`; reply NO_UPDATE if healthy."
                             ),
                             ts_ms=ts,
                         )
@@ -466,7 +466,7 @@ def run_daemon(root: Path) -> int:
 
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
-    tick_secs = max(1, _env_int("AGENT_HEARTBEAT_TICK_SECS", DEFAULT_TICK_SECS))
+    tick_secs = max(1, _env_int("KRILL_HEARTBEAT_TICK_SECS", DEFAULT_TICK_SECS))
     print(f"heartbeat plugin ready (root={root}, tick={tick_secs}s)", file=sys.stderr, flush=True)
     while not stop:
         try:
@@ -480,11 +480,11 @@ def run_daemon(root: Path) -> int:
 
 
 def main() -> int:
-    root = agent_root()
+    root = krill_root()
     load_env(root)
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        print("Usage: agent ctl heartbeat <status|check [--dry-run] [--force]|pause|resume>")
+        print("Usage: krill ctl heartbeat <status|check [--dry-run] [--force]|pause|resume>")
         return 0
     cmd, rest = args[0], args[1:]
     if cmd == "_daemon":

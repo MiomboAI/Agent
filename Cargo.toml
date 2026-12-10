@@ -1,8 +1,8 @@
 [package]
-name = "agent"
+name = "krill"
 version = "0.3.0"
 edition = "2021"
-description = "Ultra-minimal file-spool microkernel agent harness with pluggable Python/executable engine and comms plugins and Layer 0 rollback supervision."
+description = "Krill — ultra-minimal file-spool microkernel agent harness with pluggable engine and comms plugins and Layer 0 rollback supervision."
 license = "MIT"
 
 [dependencies]

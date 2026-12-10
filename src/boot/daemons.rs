@@ -1,10 +1,10 @@
 //! Layer 0 supervision for configured long-running plugin daemons (`slack`, `board`, `heartbeat`, ...).
 //!
-//! Reads `$AGENT_ROOT/daemons.json` and/or `AGENT_DAEMONS`, spawns each daemon via
+//! Reads `$KRILL_ROOT/daemons.json` and/or `KRILL_DAEMONS`, spawns each daemon via
 //! `<bin/current> plugin <name> <args...>` in its own POSIX process group with logs in
 //! `run/logs/<name>.log`, writes live status atomically to `run/daemons.json`, auto-restarts
 //! crashes with exponential backoff, hot-reloads config changes on mtime change, and honors
-//! `agent ctl restart <name|all>` markers (`run/restart.<name>`).
+//! `krill ctl restart <name|all>` markers (`run/restart.<name>`).
 
 use crate::store::{create_private_dirs, now_ms, write_json_atomic, Layout};
 use serde_json::{json, Value};
@@ -105,7 +105,7 @@ impl ManagedDaemon {
         cmd.arg("plugin")
             .arg(&self.spec.name)
             .args(&self.spec.args)
-            .env("AGENT_ROOT", layout.root())
+            .env("KRILL_ROOT", layout.root())
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg)
@@ -190,7 +190,7 @@ fn run_daemon_loop(layout: Layout, boot_stop: Arc<AtomicBool>, local_stop: Arc<A
         let mut dirty = first_pass;
         first_pass = false;
 
-        // Reconcile `daemons.json` + `AGENT_DAEMONS` on startup and whenever `daemons.json` changes.
+        // Reconcile `daemons.json` + `KRILL_DAEMONS` on startup and whenever `daemons.json` changes.
         let cfg_mtime = fs::metadata(layout.daemons_config_path())
             .ok()
             .and_then(|m| m.modified().ok());
@@ -232,7 +232,7 @@ fn run_daemon_loop(layout: Layout, boot_stop: Arc<AtomicBool>, local_stop: Arc<A
             }
         }
 
-        // Handle `agent ctl restart all` or `agent ctl restart <name>` markers.
+        // Handle `krill ctl restart all` or `krill ctl restart <name>` markers.
         let all_marker = layout.restart_marker_path("all");
         let restart_all = all_marker.exists();
         if restart_all {
@@ -331,7 +331,7 @@ fn resolve_active_bin(layout: &Layout) -> PathBuf {
 
 fn load_daemon_specs(layout: &Layout) -> Vec<DaemonSpec> {
     let mut specs: BTreeMap<String, DaemonSpec> = BTreeMap::new();
-    if let Ok(raw_env) = std::env::var("AGENT_DAEMONS") {
+    if let Ok(raw_env) = std::env::var("KRILL_DAEMONS") {
         for item in raw_env.split(',') {
             let name = item.trim().to_ascii_lowercase();
             if is_valid_daemon_name(&name) {
