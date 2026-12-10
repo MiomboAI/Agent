@@ -437,6 +437,7 @@ def main() -> None:
     ap.add_argument("--freehand-src", type=Path, default=Path(os.environ.get("BENCH_FREEHAND_SRC", "")))
     args = ap.parse_args()
 
+    args.krill_bin = args.krill_bin.resolve()
     if not args.krill_bin.is_file():
         sys.exit(f"krill binary not found at {args.krill_bin} — run `cargo build --release` first")
 

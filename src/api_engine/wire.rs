@@ -21,12 +21,24 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Maximum single SSE line length (4 MiB) to guard against runaway/malformed server frames.
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum trailing bytes drained after a terminal marker (`[DONE]` / `message_stop`) to let
 /// `ureq`'s `PoolReturnRead` hit EOF and return the socket to the keep-alive pool.
 const MAX_TRAILING_DRAIN_BYTES: usize = 8 * 1024;
+/// Upper wall-clock bound on post-marker EOF drain so stalled peers never hang the turn.
+const MAX_TRAILING_DRAIN_TIME: Duration = Duration::from_millis(50);
+
+/// Why an in-flight SSE stream was aborted mid-response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamAbort {
+    /// Explicit operator cancel (`krill ctl cancel`).
+    Cancel,
+    /// Turn wall-clock deadline reached; caller should hand off to graceful wrap-up.
+    Deadline,
+}
 
 /// Whether a provider's reported `input_tokens` already includes `cache_read_tokens`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -732,11 +744,11 @@ pub(super) fn read_step_response(
     protocol: ApiProtocol,
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
-    cancel_check: &dyn Fn() -> bool,
+    abort_check: &dyn Fn() -> Option<StreamAbort>,
 ) -> Result<StepOutput> {
     match protocol {
-        ApiProtocol::OpenAi => read_openai_response(resp, on_delta, cancel_check),
-        ApiProtocol::Anthropic => read_anthropic_response(resp, on_delta, cancel_check),
+        ApiProtocol::OpenAi => read_openai_response(resp, on_delta, abort_check),
+        ApiProtocol::Anthropic => read_anthropic_response(resp, on_delta, abort_check),
     }
 }
 
@@ -813,11 +825,21 @@ impl<R: Read> SseReader<R> {
         Ok(Some(String::from_utf8_lossy(&self.line_buf).into_owned()))
     }
 
-    /// Read the next complete SSE event. Returns `Ok(None)` at clean EOF.
-    fn next_event(&mut self) -> std::io::Result<Option<SseEvent>> {
+    /// Read the next complete SSE event. Returns `Ok(None)` at clean EOF, or aborts promptly on
+    /// keep-alive comment frames if `abort_check` fires.
+    fn next_event(
+        &mut self,
+        abort_check: &dyn Fn() -> Option<StreamAbort>,
+    ) -> Result<Option<SseEvent>> {
         let mut event_name: Option<String> = None;
         let mut data_lines: Vec<String> = Vec::new();
-        while let Some(line) = self.read_line()? {
+        while let Some(line) = self
+            .read_line()
+            .map_err(|err| Error::io("reading SSE stream", err))?
+        {
+            if let Some(reason) = abort_check() {
+                return Err(stream_abort_error(reason));
+            }
             if line.is_empty() {
                 if !data_lines.is_empty() {
                     return Ok(Some(SseEvent {
@@ -851,17 +873,25 @@ impl<R: Read> SseReader<R> {
         }
     }
 
-    /// Drain up to `MAX_TRAILING_DRAIN_BYTES` until EOF so `ureq::PoolReturnRead` observes `Ok(0)`
-    /// (including chunked `0\r\n\r\n`) and returns the keep-alive connection to the pool.
+    /// Drain up to `MAX_TRAILING_DRAIN_BYTES` / `MAX_TRAILING_DRAIN_TIME` until EOF so
+    /// `ureq::PoolReturnRead` observes `Ok(0)` and returns the keep-alive connection to the pool.
     fn drain_to_eof_for_keepalive(&mut self) {
+        let deadline = Instant::now() + MAX_TRAILING_DRAIN_TIME;
         let mut drained = 0usize;
         let mut scratch = [0u8; 512];
-        while drained < MAX_TRAILING_DRAIN_BYTES {
+        while drained < MAX_TRAILING_DRAIN_BYTES && Instant::now() < deadline {
             match self.reader.read(&mut scratch) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => drained += n,
             }
         }
+    }
+}
+
+fn stream_abort_error(reason: StreamAbort) -> Error {
+    match reason {
+        StreamAbort::Cancel => Error::cancelled("turn cancelled during SSE stream"),
+        StreamAbort::Deadline => Error::timeout("turn deadline reached during SSE stream"),
     }
 }
 
@@ -942,7 +972,7 @@ fn classify_openai_stop(
 fn read_openai_response(
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
-    cancel_check: &dyn Fn() -> bool,
+    abort_check: &dyn Fn() -> Option<StreamAbort>,
 ) -> Result<StepOutput> {
     if !is_sse_response(&resp) {
         let text = resp
@@ -965,15 +995,13 @@ fn read_openai_response(
     let mut refused = false;
     // Map tool call stream index -> (id, name, arguments_buf)
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut last_tc_idx: Option<usize> = None;
 
     loop {
-        if cancel_check() {
-            return Err(Error::cancelled("turn cancelled during OpenAI SSE stream"));
+        if let Some(reason) = abort_check() {
+            return Err(stream_abort_error(reason));
         }
-        let Some(ev) = sse
-            .next_event()
-            .map_err(|err| Error::io("reading OpenAI SSE stream", err))?
-        else {
+        let Some(ev) = sse.next_event(abort_check)? else {
             break;
         };
         let data = ev.data.trim();
@@ -1041,7 +1069,16 @@ fn read_openai_response(
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
-                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let has_new_id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    let idx = match tc.get("index").and_then(Value::as_u64) {
+                        Some(n) => n as usize,
+                        None if has_new_id => tc_acc.keys().next_back().map_or(0, |k| k + 1),
+                        None => last_tc_idx.unwrap_or(0),
+                    };
+                    last_tc_idx = Some(idx);
                     let entry = tc_acc
                         .entry(idx)
                         .or_insert_with(|| (String::new(), String::new(), String::new()));
@@ -1206,7 +1243,7 @@ fn classify_anthropic_stop(
 fn read_anthropic_response(
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
-    cancel_check: &dyn Fn() -> bool,
+    abort_check: &dyn Fn() -> Option<StreamAbort>,
 ) -> Result<StepOutput> {
     if !is_sse_response(&resp) {
         let text = resp
@@ -1244,15 +1281,10 @@ fn read_anthropic_response(
     let mut stop_reason_raw: Option<String> = None;
 
     loop {
-        if cancel_check() {
-            return Err(Error::cancelled(
-                "turn cancelled during Anthropic SSE stream",
-            ));
+        if let Some(reason) = abort_check() {
+            return Err(stream_abort_error(reason));
         }
-        let Some(frame) = sse
-            .next_event()
-            .map_err(|err| Error::io("reading Anthropic SSE stream", err))?
-        else {
+        let Some(frame) = sse.next_event(abort_check)? else {
             break;
         };
         let data = frame.data.trim();

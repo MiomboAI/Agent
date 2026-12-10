@@ -471,3 +471,75 @@ fn layer0_supervises_daemons_restarts_on_ctl_and_reconciles_daemons_json() {
     drop(_guard);
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn layer0_reloads_dotenv_edits_and_deletions_live_on_daemon_restart() {
+    let layout = temp_layout("dotenv-reload");
+    layout.ensure_dirs().expect("dirs");
+    let bin = agent_bin();
+    let probe_out = layout.root().join("probe.txt");
+    let daemon_dir = layout.root().join("plugins").join("envprobe");
+    create_private_dirs(&daemon_dir).expect("plugin dir");
+    fs::write(
+        daemon_dir.join("plugin.json"),
+        r#"{"name":"envprobe","kind":"tool","entrypoints":{"listen":"listen"}}"#,
+    )
+    .expect("manifest");
+    fs::write(
+        daemon_dir.join("listen"),
+        format!(
+            "#!/bin/sh\nprintf 'A=%s;B=%s\\n' \"${{LIVE_A:-<unset>}}\" \"${{LIVE_B:-<unset>}}\" > \"{}\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+            probe_out.display()
+        ),
+    )
+    .expect("listen");
+    fs::set_permissions(daemon_dir.join("listen"), fs::Permissions::from_mode(0o700))
+        .expect("chmod");
+    fs::write(layout.daemons_config_path(), r#"{"daemons":["envprobe"]}"#).expect("daemons.json");
+    fs::write(layout.env_path(), "LIVE_A=v1\nLIVE_B=keep1\n").expect("initial .env");
+
+    // Pre-populate LIVE_A & LIVE_B on boot's own env (simulating systemd `EnvironmentFile=`).
+    let child = Command::new(&bin)
+        .args(["boot", "--mock"])
+        .env("KRILL_ROOT", layout.root())
+        .env("LIVE_A", "v1")
+        .env("LIVE_B", "keep1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn boot");
+    let _guard = ChildGuard(child);
+    let _ = wait_for_pid(&layout, None, Duration::from_secs(5));
+
+    let wait_probe = |want: &str| {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            if fs::read_to_string(&probe_out)
+                .map(|s| s.trim() == want)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        panic!(
+            "expected probe {want:?}, got {:?}",
+            fs::read_to_string(&probe_out)
+        );
+    };
+    wait_probe("A=v1;B=keep1");
+
+    // Edit LIVE_A and delete LIVE_B in `.env`, then restart only `envprobe`.
+    fs::write(layout.env_path(), "LIVE_A=v2\n").expect("updated .env");
+    let restart = Command::new(&bin)
+        .args(["ctl", "restart", "envprobe"])
+        .env("KRILL_ROOT", layout.root())
+        .output()
+        .expect("ctl restart");
+    assert!(restart.status.success());
+    wait_probe("A=v2;B=<unset>");
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(layout.root());
+}

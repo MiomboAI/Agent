@@ -15,10 +15,10 @@ effort = cfg["effort"]
 session_id = cfg["session_id"]
 perm_mode = os.environ.get("KRILL_CLAUDE_PERMISSION_MODE", "").strip()
 
-# `stream-json` + `--include-partial-messages` streams text deltas live; `--verbose` is required by
-# the CLI for stream-json in print mode. The final `result` event carries reply, session, and usage.
+# `stream-json` + `--include-partial-messages` streams text deltas live; `-p` reads the prompt
+# from stdin (avoids Linux argv E2BIG on large prompts). Final `result` carries reply/session/usage.
 argv = [
-    cfg["binary"], "-p", prompt, "--model", model,
+    cfg["binary"], "-p", "--model", model,
     "--output-format", "stream-json", "--verbose", "--include-partial-messages",
 ]
 if perm_mode:
@@ -33,5 +33,5 @@ if session_id:
     argv.extend(["--resume", session_id])
 argv.extend(cfg["extra_args"])
 
-text, sid, served, usage = run_messages_stream(argv, "claude", StreamEmitter())
+text, sid, served, usage = run_messages_stream(argv, "claude", StreamEmitter(), stdin_text=prompt)
 emit_turn(response=text, session_id=sid or session_id, served_model=served or model, usage=usage)

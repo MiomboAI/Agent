@@ -26,24 +26,37 @@ pub(super) fn is_transient_rate_limit(err: &Error) -> bool {
     {
         return false;
     }
-    lower.contains("429")
+    lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("code 429")
+        || lower.contains("too many requests")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("速率限制")
         || lower.contains("overloaded")
-        || lower.contains("503")
+        || lower.contains("http 503")
+        || lower.contains("status 503")
+        || lower.contains("503 service")
 }
 
 /// Strip `<think>...</think>` reasoning blocks (case-insensitive) from model output.
+///
+/// An unclosed `<think>` is stripped only when it opens at the very start of the reply
+/// (streaming reasoning prefix); literal `<think>` mentions inside normal prose are preserved.
 pub(super) fn strip_think_blocks(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = find_ascii_ci(rest, "<think>") {
-        out.push_str(&rest[..start]);
+        let before = &rest[..start];
         let after = &rest[start + "<think>".len()..];
         if let Some(end) = find_ascii_ci(after, "</think>") {
+            out.push_str(before);
             rest = &after[end + "</think>".len()..];
+        } else if out.trim().is_empty() && before.trim().is_empty() {
+            rest = "";
+            break;
         } else {
+            out.push_str(rest);
             rest = "";
             break;
         }

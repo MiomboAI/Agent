@@ -71,13 +71,18 @@ pub fn run_kernel(
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_MAX_CONCURRENT_TURNS);
 
+    let timers = TimerStore::new(layout.timers_dir());
+    let recovered = timers.recover_abandoned_claims();
+    if recovered > 0 {
+        eprintln!("kernel: recovered {recovered} abandoned claimed timer(s) on startup");
+    }
     let core = KernelCore::new(
         layout.clone(),
         engine,
         InboxSpool::new(layout.inbox_dir()),
         OutboxSpool::new(layout.outbox_root()),
         ThreadStore::new(layout.threads_dir()),
-        TimerStore::new(layout.timers_dir()),
+        timers,
         EventLog::open(layout.event_log_path()),
         current_exe,
         path_with_shim,
@@ -108,6 +113,9 @@ pub fn run_kernel(
     let watch_ok = watcher.watch(&layout.inbox_dir())
         && watcher.watch(&layout.timers_dir())
         && watcher.watch(&layout.run_dir());
+    if !watch_ok {
+        eprintln!("kernel: OS directory watcher unavailable; falling back to short polling");
+    }
 
     let mut exit = KernelExit::Shutdown;
     let mut last_timer_check = Instant::now()

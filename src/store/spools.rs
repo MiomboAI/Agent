@@ -2,7 +2,7 @@
 
 use super::fs::{
     create_private_dirs, fnv1a_hex, iso_utc, list_sorted_json, next_id, next_seq, now_ms,
-    sanitize_stem, write_json_atomic,
+    sanitize_stem, write_json_atomic, write_private_atomic,
 };
 use super::{Address, Event, EventKind, Outbound, TrustTier};
 use crate::error::{Error, Result};
@@ -116,14 +116,51 @@ impl InboxSpool {
         list_sorted_json(&self.dir).map(|v| v.len()).unwrap_or(0)
     }
 
-    /// Remove a processed event file (ignores `NotFound`).
+    /// Increment and persist the delivery-attempt counter for `path`, returning the new count (`1` on first attempt).
+    #[must_use]
+    pub fn record_attempt(&self, path: &Path) -> u32 {
+        let Some(sidecar) = attempt_sidecar_path(path) else {
+            return 1;
+        };
+        let prev = fs::read_to_string(&sidecar)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let next = prev.saturating_add(1);
+        let _ = write_private_atomic(&sidecar, format!("{next}\n").as_bytes());
+        next
+    }
+
+    /// Quarantine a repeatedly failing/poison event into `state/inbox/.poison/` and clean up its attempt marker.
+    pub fn quarantine_poison(&self, path: &Path) {
+        let poison_dir = self.dir.join(".poison");
+        if create_private_dirs(&poison_dir).is_ok() {
+            if let Some(name) = path.file_name() {
+                let _ = fs::rename(path, poison_dir.join(name));
+            }
+        }
+        if let Some(sidecar) = attempt_sidecar_path(path) {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+
+    /// Remove a processed event file and its attempt sidecar (ignores `NotFound`).
     pub fn complete(&self, path: &Path) {
         if let Err(err) = fs::remove_file(path) {
             if err.kind() != io::ErrorKind::NotFound {
                 eprintln!("inbox: could not remove {}: {err}", path.display());
             }
         }
+        if let Some(sidecar) = attempt_sidecar_path(path) {
+            let _ = fs::remove_file(sidecar);
+        }
     }
+}
+
+fn attempt_sidecar_path(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    Some(parent.join(format!(".attempts.{name}")))
 }
 
 fn is_older_than(path: &Path, age: Duration) -> bool {
@@ -472,6 +509,38 @@ impl TimerStore {
         Ok(due)
     }
 
+    /// Recover any `.claiming-<pid>-<seq>-<orig>` timer files left behind by a crashed kernel.
+    #[must_use]
+    pub fn recover_abandoned_claims(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut recovered = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(".claiming-") else {
+                continue;
+            };
+            let mut parts = rest.splitn(3, '-');
+            let (_pid, _seq, orig) = match (parts.next(), parts.next(), parts.next()) {
+                (Some(p), Some(s), Some(o))
+                    if !p.is_empty() && !s.is_empty() && o.ends_with(".json") =>
+                {
+                    (p, s, o)
+                }
+                _ => continue,
+            };
+            let target = self.dir.join(orig);
+            if !target.exists() && fs::rename(&path, &target).is_ok() {
+                recovered += 1;
+            }
+        }
+        recovered
+    }
+
     /// Atomically claim `path` via hidden-file rename before delivering/rescheduling.
     ///
     /// Returns `Ok(None)` if the timer was already cancelled or claimed by another worker
@@ -719,7 +788,20 @@ impl EventLog {
                     )));
                 }
             }
-            let file = OpenOptions::new()
+            let needs_leading_newline = fs::File::open(&self.path)
+                .ok()
+                .and_then(|mut f| {
+                    let len = f.metadata().ok()?.len();
+                    if len == 0 {
+                        return Some(false);
+                    }
+                    f.seek(SeekFrom::End(-1)).ok()?;
+                    let mut last = [0u8; 1];
+                    f.read_exact(&mut last).ok()?;
+                    Some(last[0] != b'\n')
+                })
+                .unwrap_or(false);
+            let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
@@ -727,6 +809,9 @@ impl EventLog {
                 .map_err(|err| {
                     Error::io(format!("opening event log {}", self.path.display()), err)
                 })?;
+            if needs_leading_newline {
+                let _ = file.write_all(b"\n");
+            }
             guard.file = Some(file);
         }
 

@@ -994,11 +994,33 @@ class _HubBroker:
             try:
                 q.put_nowait((event_type, payload))
             except queue.Full:
+                # Signal slow subscriber to resync cleanly rather than silently skipping events.
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
                 try:
-                    q.get_nowait()
-                    q.put_nowait((event_type, payload))
-                except Exception:
+                    q.put_nowait(("resync", {"reason": "slow_client"}))
+                except queue.Full:
                     pass
+
+
+def _origin_matches_host(origin: str, host_header: str) -> bool:
+    if not origin:
+        return True
+    parsed = urllib.parse.urlparse(origin.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    orig_host = (parsed.hostname or "").lower()
+    orig_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    raw_host = host_header.strip()
+    if not raw_host:
+        return False
+    hp = urllib.parse.urlparse(f"{parsed.scheme}://{raw_host}")
+    req_host = (hp.hostname or "").lower()
+    req_port = hp.port or (443 if parsed.scheme == "https" else 80)
+    return bool(orig_host) and orig_host == req_host and orig_port == req_port
 
 
 def serve_http(
@@ -1140,6 +1162,11 @@ def serve_http(
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         continue
+                    if ev_type == "resync":
+                        frame = f"event: resync\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        self.wfile.write(frame.encode("utf-8"))
+                        self.wfile.flush()
+                        break
                     if ev_type == "message":
                         mid = int(payload.get("id") or 0)
                         if mid <= sent_max_id:
@@ -1170,6 +1197,14 @@ def serve_http(
         def do_POST(self) -> None:  # noqa: N802
             if self.path != "/rpc":
                 self._send(404, {"ok": False, "error": "not found"})
+                return
+            origin = self.headers.get("Origin", "")
+            if origin and not _origin_matches_host(origin, self.headers.get("Host", "")):
+                self._send(403, {"ok": False, "error": "cross-origin request rejected"})
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send(415, {"ok": False, "error": "Content-Type must be application/json"})
                 return
             ok, auth_sender = _check_auth(self.headers.get("Authorization", ""))
             if not ok:

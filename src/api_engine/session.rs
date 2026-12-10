@@ -462,23 +462,26 @@ pub(super) fn message_char_len(val: &Value) -> usize {
     }
 }
 
-/// True when `msg` is a synthetic `[harness]` control/budget note rather than a human user turn.
-fn is_harness_note(msg: &Value) -> bool {
+/// True when `msg` is a synthetic `[harness]` control/budget note or mid-turn `[live steer ...]`
+/// injection rather than a standalone user turn start.
+fn is_harness_or_steer_note(msg: &Value) -> bool {
+    let matches_prefix = |s: &str| s.starts_with("[harness]") || s.starts_with("[live steer from ");
     msg.get("content")
         .and_then(Value::as_str)
-        .is_some_and(|s| s.starts_with("[harness]"))
+        .is_some_and(matches_prefix)
         || msg
             .get("content")
             .and_then(Value::as_array)
             .and_then(|arr| arr.first())
             .and_then(|b| b.get("text"))
             .and_then(Value::as_str)
-            .is_some_and(|s| s.starts_with("[harness]"))
+            .is_some_and(matches_prefix)
 }
 
-/// True when `msg` starts a clean human user turn (never an Anthropic `tool_result` or `[harness]` note).
+/// True when `msg` starts a clean human user turn (never an Anthropic `tool_result`, `[harness]`,
+/// or mid-turn `[live steer ...]` injection).
 pub(super) fn is_clean_turn_start(msg: &Value, protocol: ApiProtocol) -> bool {
-    if msg.get("role").and_then(Value::as_str) != Some("user") || is_harness_note(msg) {
+    if msg.get("role").and_then(Value::as_str) != Some("user") || is_harness_or_steer_note(msg) {
         return false;
     }
     match protocol {

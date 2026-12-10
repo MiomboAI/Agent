@@ -56,6 +56,8 @@ LEASE_INTERVAL = 300.0
 STATUS_POLL_SECS = 0.5
 FAILURE_COOLDOWN_SECS = 300.0
 DEDUP_CAP = 512
+MAX_OUTBOX_ATTEMPTS = 10
+OUTBOX_MAX_BACKOFF_SECS = 60.0
 
 
 def _load_status_lines(root: Path) -> list[str]:
@@ -125,15 +127,47 @@ def main() -> None:
 
     stream_ts: dict[str, str] = {}
     stream_last_text: dict[str, str] = {}
+    finalized_streams: collections.deque[str] = collections.deque(maxlen=256)
     last_failure_by_addr: dict[str, tuple[str, float]] = {}
+    outbox_retries: dict[str, tuple[int, float]] = {}
+    failed_outbox_dir = outbox_dir / ".failed"
+
+    def _quarantine_outbox(p: Path) -> None:
+        try:
+            ensure_private_dir(failed_outbox_dir)
+            os.replace(p, failed_outbox_dir / p.name)
+        except OSError:
+            p.unlink(missing_ok=True)
+        outbox_retries.pop(p.name, None)
+
+    def _record_transient_outbox_err(p: Path, exc: Exception) -> float:
+        attempts, _ = outbox_retries.get(p.name, (0, 0.0))
+        attempts += 1
+        if attempts >= MAX_OUTBOX_ATTEMPTS:
+            print(f"slack: dead-lettering {p.name} after {attempts} failures: {exc}", file=sys.stderr, flush=True)
+            _quarantine_outbox(p)
+            return 0.0
+        delay = min(OUTBOX_MAX_BACKOFF_SECS, float(1 << min(attempts - 1, 6)))
+        outbox_retries[p.name] = (attempts, time.monotonic() + delay)
+        return delay
 
     def outbox_loop() -> None:
         try:
             while not stop.is_set():
-                retry_delay = False
+                next_wait: float | None = None
+                blocked_addrs: set[str] = set()
+                now_loop = time.monotonic()
                 for path, msg in poll_outbox(root, "slack"):
+                    addr = str(msg.get("addr") or "")
+                    if addr in blocked_addrs:
+                        continue
+                    retry_info = outbox_retries.get(path.name)
+                    if retry_info is not None and now_loop < retry_info[1]:
+                        blocked_addrs.add(addr)
+                        rem = retry_info[1] - now_loop
+                        next_wait = rem if next_wait is None else min(next_wait, rem)
+                        continue
                     try:
-                        addr = str(msg["addr"])
                         target = parse_slack_addr(addr, bridge_channel)
                         text = str(msg.get("text") or "")
                         if msg.get("reply_to_bot"):
@@ -143,9 +177,16 @@ def main() -> None:
                         stream_id = msg.get("stream_id")
                         partial = bool(msg.get("partial"))
 
+                        # Discard stale partials arriving after their final message was already sent.
+                        if partial and isinstance(stream_id, str) and stream_id in finalized_streams:
+                            path.unlink(missing_ok=True)
+                            outbox_retries.pop(path.name, None)
+                            continue
+
                         # Belt-and-suspenders guard: never leak bare SILENCE/SILENT sentinels.
                         if blocks is None and attachments is None and is_silence_text(text):
                             if isinstance(stream_id, str) and not partial:
+                                finalized_streams.append(stream_id)
                                 orphaned = stream_ts.pop(stream_id, None)
                                 stream_last_text.pop(stream_id, None)
                                 if orphaned:
@@ -154,6 +195,7 @@ def main() -> None:
                                     except Exception:
                                         pass
                             path.unlink(missing_ok=True)
+                            outbox_retries.pop(path.name, None)
                             continue
 
                         # Belt-and-suspenders per-address cooldown on duplicate failure/quota banners.
@@ -165,6 +207,7 @@ def main() -> None:
                                 prev = last_failure_by_addr.get(addr)
                                 if prev is not None and prev[0] == fsig and (now_m - prev[1]) < FAILURE_COOLDOWN_SECS:
                                     path.unlink(missing_ok=True)
+                                    outbox_retries.pop(path.name, None)
                                     continue
                                 last_failure_by_addr[addr] = (fsig, now_m)
                             elif fsig is None:
@@ -202,23 +245,32 @@ def main() -> None:
                                     stream_last_text.pop(stream_id, None)
                                 else:
                                     api.send_rendered(target, text)
+                                finalized_streams.append(stream_id)
                         else:
                             api.send_rendered(target, text)
                         path.unlink(missing_ok=True)
+                        outbox_retries.pop(path.name, None)
                     except SlackApiError as exc:
                         print(f"slack: failed delivering {path.name}: {exc}", file=sys.stderr, flush=True)
                         if exc.permanent:
-                            path.unlink(missing_ok=True)
+                            _quarantine_outbox(path)
                         else:
-                            retry_delay = True
+                            blocked_addrs.add(addr)
+                            d = _record_transient_outbox_err(path, exc)
+                            if d > 0:
+                                next_wait = d if next_wait is None else min(next_wait, d)
                     except ValueError as exc:
                         print(f"slack: dropping invalid outbox {path.name}: {exc}", file=sys.stderr, flush=True)
                         path.unlink(missing_ok=True)
+                        outbox_retries.pop(path.name, None)
                     except Exception as exc:
                         print(f"slack: failed delivering {path.name}: {exc}", file=sys.stderr, flush=True)
-                        retry_delay = True
-                if retry_delay:
-                    stop.wait(1.0)
+                        blocked_addrs.add(addr)
+                        d = _record_transient_outbox_err(path, exc)
+                        if d > 0:
+                            next_wait = d if next_wait is None else min(next_wait, d)
+                if next_wait is not None:
+                    outbox_watcher.wait(timeout=max(0.1, min(next_wait, 1.0)))
                 else:
                     outbox_watcher.wait(timeout=1.0 if outbox_watcher.backend != "fallback" else 0.05)
         finally:
@@ -311,6 +363,10 @@ def main() -> None:
     backoff = 5.0
 
     dedup_lock = threading.Lock()
+    dedup_in_flight: set[tuple[str, str]] = set()
+    raw_spool_dir = root / "state" / "spool" / "slack_raw"
+    ensure_private_dir(raw_spool_dir)
+    raw_spool_seq = 0
     inbound_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="slack-in")
 
     def _save_dedup_locked() -> None:
@@ -320,12 +376,20 @@ def main() -> None:
             pass
 
     def _dedup_push(key: tuple[str, str], norm: dict) -> None:
+        # Reserve `key` atomically under the lock so concurrent `message` + `app_mention` frames
+        # for one bridge mention can never both push to the inbox.
         with dedup_lock:
-            if key in dedup_set:
+            if key in dedup_set or key in dedup_in_flight:
                 return
-        # Persist to inbox FIRST so a failed local write never suppresses retries.
-        push_inbox(root, norm)
+            dedup_in_flight.add(key)
+        try:
+            push_inbox(root, norm)
+        except Exception:
+            with dedup_lock:
+                dedup_in_flight.discard(key)
+            raise
         with dedup_lock:
+            dedup_in_flight.discard(key)
             if key in dedup_set:
                 return
             dedup_set.add(key)
@@ -334,68 +398,93 @@ def main() -> None:
                 dedup_set.discard(dedup_order.popleft())
             _save_dedup_locked()
 
-    def _process_event_async(inner: dict, routed: tuple[dict, str, str]) -> None:
-        norm, ch, ts = routed
-        key = (ch, ts)
-        with dedup_lock:
-            if key in dedup_set:
+    def _process_raw_envelope(data: dict, spool_path: Path | None) -> None:
+        try:
+            msg_type = data.get("type")
+            envelope_payload = data.get("payload") or {}
+            if not isinstance(envelope_payload, dict):
                 return
-        try:
-            enrich_inbound_event(
-                norm,
-                inner,
-                root=root,
-                api=api,
-                user_cache=user_cache,
-                bot_token=api.bot_token,
-            )
-            _dedup_push(key, norm)
-        except Exception as exc:
-            print(f"slack: inbound event processing failed ({ch}/{ts}): {exc}", file=sys.stderr, flush=True)
-
-    def _process_interaction_async(envelope_payload: dict) -> None:
-        try:
-            routed_act = route_slack_interaction(
-                envelope_payload,
-                bot_user_id,
-                bridge_channel,
-                bot_allowlist,
-                owner_ids=owner_ids,
-                owner_only=owner_only,
-                user_cache=user_cache,
-            )
-            if routed_act is None:
+            if msg_type == "slash_commands":
+                routed_cmd = route_slack_slash_command(
+                    envelope_payload,
+                    bridge_channel,
+                    owner_ids=owner_ids,
+                    owner_only=owner_only,
+                    user_cache=user_cache,
+                )
+                if routed_cmd is not None:
+                    _dedup_push((f"cmd:{routed_cmd['addr']}", routed_cmd["id"]), routed_cmd)
                 return
-            norm, meta = routed_act
-            key = (f"act:{meta['channel']}", meta["action_ts"])
-            _dedup_push(key, norm)
-            if meta.get("is_choice") and meta.get("channel") and meta.get("message_ts"):
-                try:
-                    api.update_choices_resolved(
-                        meta["channel"],
-                        meta["message_ts"],
-                        str(meta.get("question") or ""),
-                        str(meta.get("chosen") or ""),
-                        str(meta.get("user_name") or meta.get("user_id") or ""),
-                    )
-                except Exception as exc:
-                    print(f"slack: choice message update failed: {exc}", file=sys.stderr, flush=True)
-        except Exception as exc:
-            print(f"slack: interactive processing failed: {exc}", file=sys.stderr, flush=True)
+            if msg_type == "interactive":
+                routed_act = route_slack_interaction(
+                    envelope_payload,
+                    bot_user_id,
+                    bridge_channel,
+                    bot_allowlist,
+                    owner_ids=owner_ids,
+                    owner_only=owner_only,
+                    user_cache=user_cache,
+                )
+                if routed_act is None:
+                    return
+                norm, meta = routed_act
+                _dedup_push((f"act:{meta['channel']}", meta["action_ts"]), norm)
+                if meta.get("is_choice") and meta.get("channel") and meta.get("message_ts"):
+                    try:
+                        api.update_choices_resolved(
+                            meta["channel"],
+                            meta["message_ts"],
+                            str(meta.get("question") or ""),
+                            str(meta.get("chosen") or ""),
+                            str(meta.get("user_name") or meta.get("user_id") or ""),
+                        )
+                    except Exception as exc:
+                        print(f"slack: choice message update failed: {exc}", file=sys.stderr, flush=True)
+                return
 
-    def _process_slash_async(envelope_payload: dict) -> None:
-        try:
-            routed_cmd = route_slack_slash_command(
-                envelope_payload,
-                bridge_channel,
-                owner_ids=owner_ids,
-                owner_only=owner_only,
-                user_cache=user_cache,
-            )
-            if routed_cmd is not None:
-                _dedup_push((f"cmd:{routed_cmd['addr']}", routed_cmd["id"]), routed_cmd)
+            inner = envelope_payload.get("event")
+            if isinstance(inner, dict):
+                routed = route_slack_event(
+                    inner,
+                    bot_user_id,
+                    bridge_channel,
+                    bot_allowlist,
+                    owner_ids=owner_ids,
+                    owner_only=owner_only,
+                )
+                if routed is None:
+                    return
+                norm, ch, ts = routed
+                key = (ch, ts)
+                with dedup_lock:
+                    if key in dedup_set or key in dedup_in_flight:
+                        return
+                enrich_inbound_event(
+                    norm,
+                    inner,
+                    root=root,
+                    api=api,
+                    user_cache=user_cache,
+                    bot_token=api.bot_token,
+                )
+                _dedup_push(key, norm)
         except Exception as exc:
-            print(f"slack: slash command processing failed: {exc}", file=sys.stderr, flush=True)
+            print(f"slack: inbound processing failed: {exc}", file=sys.stderr, flush=True)
+        finally:
+            if spool_path is not None:
+                spool_path.unlink(missing_ok=True)
+
+    # Replay any raw envelopes persisted before a prior crash/restart.
+    for stale in sorted(raw_spool_dir.glob("*.json")):
+        try:
+            stale_data = json.loads(stale.read_text(encoding="utf-8"))
+        except Exception:
+            stale.unlink(missing_ok=True)
+            continue
+        if isinstance(stale_data, dict):
+            inbound_pool.submit(_process_raw_envelope, stale_data, stale)
+        else:
+            stale.unlink(missing_ok=True)
 
     while not stop.is_set():
         ws = None
@@ -435,35 +524,15 @@ def main() -> None:
                     elif msg_type == "disconnect":
                         break
                     else:
+                        # Persist raw envelope durably BEFORE sending ACK so a restart/crash never
+                        # drops an already-ACKed Socket Mode event while staying well under Slack's 3s cap.
+                        raw_spool_seq += 1
+                        spool_path = raw_spool_dir / f"{int(time.time() * 1000):013d}-{os.getpid()}-{raw_spool_seq}.json"
+                        atomic_write_json(spool_path, data)
                         env_id = data.get("envelope_id")
-
-                        def _ack_envelope() -> None:
-                            if isinstance(env_id, str) and env_id:
-                                ws.send_text(json.dumps({"envelope_id": env_id}))
-
-                        # ACK immediately (<50 ms) to satisfy Slack's strict 3-second Socket Mode
-                        # deadline before any network/file download/transcoding runs in background.
-                        _ack_envelope()
-                        envelope_payload = data.get("payload") or {}
-                        if msg_type == "slash_commands" and isinstance(envelope_payload, dict):
-                            inbound_pool.submit(_process_slash_async, envelope_payload)
-                            continue
-                        if msg_type == "interactive" and isinstance(envelope_payload, dict):
-                            inbound_pool.submit(_process_interaction_async, envelope_payload)
-                            continue
-
-                        inner = envelope_payload.get("event") if isinstance(envelope_payload, dict) else None
-                        if isinstance(inner, dict):
-                            routed = route_slack_event(
-                                inner,
-                                bot_user_id,
-                                bridge_channel,
-                                bot_allowlist,
-                                owner_ids=owner_ids,
-                                owner_only=owner_only,
-                            )
-                            if routed is not None:
-                                inbound_pool.submit(_process_event_async, inner, routed)
+                        if isinstance(env_id, str) and env_id:
+                            ws.send_text(json.dumps({"envelope_id": env_id}))
+                        inbound_pool.submit(_process_raw_envelope, data, spool_path)
         except Exception as exc:
             if not stop.is_set():
                 print(f"slack socket ended: {exc}", file=sys.stderr, flush=True)

@@ -11,6 +11,7 @@ from krill_plugin import (
     extract_error_message,
     extract_usage,
     merge_usage,
+    prompt_file,
     read_prompt,
     run_cli_stream,
 )
@@ -21,14 +22,6 @@ model = cfg["model"]
 effort = cfg["effort"]
 session_id = cfg["session_id"]
 
-argv = [cfg["binary"], "exec", "--json", "--yolo", "--model", model]
-if effort:
-    argv.extend(["--reasoning-effort", effort])
-if session_id:
-    argv.extend(["--session-id", session_id])
-argv.extend(cfg["extra_args"])
-argv.extend(["--", prompt])
-
 sid = session_id
 served = None
 response = ""
@@ -36,36 +29,45 @@ completed = False
 last_error = None
 usage_acc: dict = {}
 live = StreamEmitter()
-for ev in run_cli_stream(argv):
-    stream = ev.get("stream")
-    if isinstance(stream, dict) and stream.get("kind") == "session" and isinstance(stream.get("id"), str):
-        sid = stream["id"]
-    ptype = ev.get("payload_type")
-    payload = ev.get("payload") or {}
-    if not isinstance(payload, dict):
-        payload = {}
-    err_msg = extract_error_message(ev)
-    if err_msg:
-        last_error = err_msg
-    if ptype == "run.model.configured" and isinstance(payload.get("model_id"), str):
-        served = payload["model_id"]
-        emit_progress(f"muse model {served}")
-    elif ptype == "tool.call.started" and payload.get("name"):
-        live.reset()
-        emit_progress(f"tool: {payload['name']}")
-    elif ptype == "run.output.delta":
-        live.append(str(payload.get("text") or ""))
-    elif ptype == "run.usage":
-        for entry in payload.get("models") or []:
-            merge_usage(usage_acc, extract_usage(entry))
-    elif ptype == "run.terminal.completed":
-        completed = payload.get("terminal") == "completed"
-        if isinstance(payload.get("text"), str):
-            response = payload["text"]
-        if isinstance(payload.get("usage"), dict):
+with prompt_file(prompt) as pfile:
+    argv = [cfg["binary"], "exec", "--json", "--yolo", "--model", model]
+    if effort:
+        argv.extend(["--reasoning-effort", effort])
+    if session_id:
+        argv.extend(["--session-id", session_id])
+    argv.extend(cfg["extra_args"])
+    argv.extend(["--prompt-file", pfile])
+
+    for ev in run_cli_stream(argv):
+        stream = ev.get("stream")
+        if isinstance(stream, dict) and stream.get("kind") == "session" and isinstance(stream.get("id"), str):
+            sid = stream["id"]
+        ptype = ev.get("payload_type")
+        payload = ev.get("payload") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        err_msg = extract_error_message(ev)
+        if err_msg:
+            last_error = err_msg
+        if ptype == "run.model.configured" and isinstance(payload.get("model_id"), str):
+            served = payload["model_id"]
+            emit_progress(f"muse model {served}")
+        elif ptype == "tool.call.started" and payload.get("name"):
+            live.reset()
+            emit_progress(f"tool: {payload['name']}")
+        elif ptype == "run.output.delta":
+            live.append(str(payload.get("text") or ""))
+        elif ptype == "run.usage":
+            for entry in payload.get("models") or []:
+                merge_usage(usage_acc, extract_usage(entry))
+        elif ptype == "run.terminal.completed":
+            completed = payload.get("terminal") == "completed"
+            if isinstance(payload.get("text"), str):
+                response = payload["text"]
+            if isinstance(payload.get("usage"), dict):
+                merge_usage(usage_acc, extract_usage(payload["usage"]))
+        elif isinstance(payload.get("usage"), dict):
             merge_usage(usage_acc, extract_usage(payload["usage"]))
-    elif isinstance(payload.get("usage"), dict):
-        merge_usage(usage_acc, extract_usage(payload["usage"]))
 
 if not completed or not response:
     if last_error:

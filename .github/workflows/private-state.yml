@@ -40,10 +40,11 @@ jobs:
           if [ -n "$CHECK_BASE" ] && [ "$CHECK_BASE" != "0000000000000000000000000000000000000000" ]; then
             git diff --check "$CHECK_BASE" HEAD
           fi
-      - name: Build reviewed-head release candidate and run selftest
+      - name: Build reviewed-head release candidate, selftest, and local benchmark smoke
         run: |
           cargo build --locked --release
           ./target/release/krill selftest
+          python3 eval/bench_local.py --krill-bin ./target/release/krill
           mkdir release-artifact
           cp target/release/krill release-artifact/
           python3 - <<'PYPROOF'

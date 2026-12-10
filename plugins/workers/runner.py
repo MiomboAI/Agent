@@ -86,6 +86,7 @@ def execute_engine(
         stdin=subprocess.DEVNULL if is_shell else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        bufsize=0,
         start_new_session=True,
     )
     if on_child_start is not None:
@@ -132,16 +133,26 @@ def execute_engine(
                 if line.strip():
                     on_activity(line.strip())
 
-    def _pump(stream: Any, buf: bytearray, stream_live: bool) -> None:
-        while chunk := stream.read(4096):
+    def _pump(fd: int, buf: bytearray, stream_live: bool) -> None:
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
             _append_capped(buf, chunk)
             if stream_live:
                 _record_live(chunk)
 
-    t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_buf, is_shell), daemon=True)
-    t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_buf, True), daemon=True)
-    t_out.start()
-    t_err.start()
+    out_fd = proc.stdout.fileno() if proc.stdout is not None else None
+    err_fd = proc.stderr.fileno() if proc.stderr is not None else None
+    t_out = threading.Thread(target=_pump, args=(out_fd, stdout_buf, is_shell), daemon=True) if out_fd is not None else None
+    t_err = threading.Thread(target=_pump, args=(err_fd, stderr_buf, True), daemon=True) if err_fd is not None else None
+    if t_out is not None:
+        t_out.start()
+    if t_err is not None:
+        t_err.start()
 
     try:
         if proc.stdin is not None:
@@ -163,8 +174,12 @@ def execute_engine(
             rc = 124
             _append_capped(stderr_buf, f"\nworker timed out after {timeout_secs}s\n".encode("utf-8"))
     finally:
-        t_out.join(timeout=5)
-        t_err.join(timeout=5)
+        if t_out is not None:
+            t_out.join(timeout=2.0)
+        if t_err is not None:
+            t_err.join(timeout=2.0)
+        # `bufsize=0` makes stdout/stderr unbuffered `FileIO`, so `.close()` never deadlocks on a
+        # BufferedReader lock even if a lingering background grandchild still holds the write end.
         for fh in (proc.stdout, proc.stderr, log_file):
             if fh is not None:
                 fh.close()

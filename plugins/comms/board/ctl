@@ -127,9 +127,13 @@ def cmd_send(cfg: dict[str, Any], args: list[str]) -> None:
         raise ValueError("usage: krill ctl send board:<dm:peer|chan:name|thread:name:id> <text...>")
     channel, thread_id = parse_board_addr(args[0], cfg["name"])
     text = " ".join(args[1:]).strip()
+    try:
+        hop = max(0, int(os.environ.get("KRILL_BOARD_HOP", "0")))
+    except ValueError:
+        hop = 0
     client = BoardClient(cfg)
     try:
-        msg = client.call("post", {"channel": channel, "thread_id": thread_id, "sender": cfg["name"], "text": text})
+        msg = client.call("post", {"channel": channel, "thread_id": thread_id, "sender": cfg["name"], "text": text, "hop": hop})
     finally:
         client.close()
     emit(msg)

@@ -649,7 +649,11 @@ pub(super) fn try_parse_pure_ctl_command(cmd: &str) -> Option<Vec<String>> {
         return None;
     }
     let bin = tokens[0].as_str();
-    if (bin == "krill" || bin == "./krill" || bin.ends_with("/krill")) && tokens[1] == "ctl" {
+    let is_self_bin = bin == "krill"
+        || std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| Path::new(bin) == exe);
+    if is_self_bin && tokens[1] == "ctl" {
         return Some(tokens[2..].to_vec());
     }
     None
@@ -916,9 +920,16 @@ fn terminate_process_group(child: &mut Child) -> Option<ExitStatus> {
     let grace_until = Instant::now() + SIGTERM_GRACE;
     while Instant::now() < grace_until {
         match child.try_wait() {
-            Ok(Some(st)) => return Some(st),
+            Ok(Some(st)) => {
+                // Always SIGKILL the process group so surviving grandchildren are reaped too.
+                let _ = signal_pgid(pgid, libc::SIGKILL);
+                return Some(st);
+            }
             Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => return None,
+            Err(_) => {
+                let _ = signal_pgid(pgid, libc::SIGKILL);
+                return None;
+            }
         }
     }
     let _ = signal_pgid(pgid, libc::SIGKILL);

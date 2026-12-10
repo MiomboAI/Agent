@@ -3530,5 +3530,136 @@ class TestWave3Hardening(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+class TestFableHardening(unittest.TestCase):
+    def test_worker_runner_streams_sub_4k_immediately_and_exits_with_grandchild(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "lib"))
+        sys.path.insert(0, str(REPO / "plugins" / "workers"))
+        import runner
+
+        root = Path(tempfile.mkdtemp(prefix="krill-runner-hard-"))
+        try:
+            log_path = root / "output.log"
+            seen: list[str] = []
+            seen_first_at: list[float] = []
+            t0 = time.monotonic()
+
+            def _on_act(line: str) -> None:
+                seen.append(line)
+                if not seen_first_at and "EARLY_SMALL_LINE" in line:
+                    seen_first_at.append(time.monotonic() - t0)
+
+            # Emits <4 KiB immediately, sleeps 0.4s, and leaves a short background grandchild holding stdout.
+            cmd = "echo EARLY_SMALL_LINE; sleep 0.4; (sleep 10) >/dev/null 2>&1 & (sleep 1.2) &"
+            rc, parsed, _ = runner.execute_engine(
+                None,
+                cmd,
+                str(root),
+                os.environ.copy(),
+                timeout_secs=10,
+                log_path=log_path,
+                on_activity=_on_act,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("EARLY_SMALL_LINE", parsed["response"])
+            self.assertTrue(seen_first_at, f"expected live activity callback before exit: {seen}")
+            self.assertLess(seen_first_at[0], 0.35, f"output lagged behind 4 KiB buffer: {seen_first_at[0]:.3f}s")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_board_http_csrf_checks_and_claude_grok_muse_avoid_prompt_on_argv(self) -> None:
+        import socket as sock_mod
+        import urllib.error
+        import urllib.request
+
+        root = Path(tempfile.mkdtemp(prefix="krill-fable-hard-"))
+        hub = None
+        try:
+            with sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+
+            env = {**os.environ, "KRILL_ROOT": str(root), "KRILL_PLUGINS_DIR": str(REPO / "plugins")}
+            hub = subprocess.Popen(
+                [str(KRILL_BIN), "plugin", "board-hub", "--bind", f"127.0.0.1:{port}", "--board", str(root / "board")],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            dl = time.time() + 5.0
+            while time.time() < dl:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                        if r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+
+            # 1) Non-JSON Content-Type rejected (415)
+            req_plain = urllib.request.Request(
+                f"http://127.0.0.1:{port}/rpc",
+                data=b'{"op":"info","params":{}}',
+                headers={"Content-Type": "text/plain"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_ct:
+                urllib.request.urlopen(req_plain, timeout=2)
+            self.assertEqual(ctx_ct.exception.code, 415)
+
+            # 2) Cross-origin Origin rejected (403)
+            req_xorig = urllib.request.Request(
+                f"http://127.0.0.1:{port}/rpc",
+                data=b'{"op":"info","params":{}}',
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_or:
+                urllib.request.urlopen(req_xorig, timeout=2)
+            self.assertEqual(ctx_or.exception.code, 403)
+
+            # 3) Same-origin application/json succeeds (200)
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/rpc",
+                data=b'{"op":"info","params":{}}',
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=2) as r_ok:
+                self.assertEqual(r_ok.status, 200)
+
+            # 4) Verify claude (stdin), grok (--prompt-file), and muse (--prompt-file) never put prompt on argv.
+            secret_prompt = "PROMPT_MUST_NOT_APPEAR_ON_ARGV_9911"
+            for eng, env_var, out_json in (
+                ("claude", "CLAUDE_BIN", '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'),
+                ("grok", "GROK_BIN", '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s2"}'),
+                ("muse", "MUSE_BIN", '{"stream":{"kind":"session","id":"s3"}}\n{"payload_type":"run.terminal.completed","payload":{"terminal":"completed","text":"ok"}}'),
+            ):
+                argv_log = root / f"{eng}.argv"
+                shim = root / f"shim-{eng}.sh"
+                shim.write_text(
+                    f"#!/bin/sh\nprintf '%s\\n' \"$*\" > {argv_log}\nprintf '%s\\n' '{out_json}'\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o700)
+                e = {**os.environ, env_var: str(shim), "KRILL_WORKDIR": str(root)}
+                subprocess.check_output(
+                    [str(REPO / "plugins" / "engines" / eng / "run")],
+                    input=secret_prompt,
+                    env=e,
+                    text=True,
+                )
+                self.assertNotIn(secret_prompt, argv_log.read_text(encoding="utf-8"), f"{eng} leaked prompt onto argv")
+        finally:
+            if hub is not None:
+                hub.terminate()
+                try:
+                    hub.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    hub.kill()
+                if hub.stderr:
+                    hub.stderr.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
