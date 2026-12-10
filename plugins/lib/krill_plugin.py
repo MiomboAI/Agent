@@ -228,15 +228,18 @@ class DirWatcher:
 
     _IN_NONBLOCK = 0o0004000
     _IN_CLOEXEC = 0o2000000
-    _IN_MASK = 0x00000002 | 0x00000008 | 0x00000080 | 0x00000100 | 0x00000400 | 0x00000800  # MODIFY|CLOSE_WRITE|MOVED_TO|CREATE|DELETE_SELF|MOVE_SELF
+    _IN_DELETE_SELF = 0x00000400
+    _IN_MOVE_SELF = 0x00000800
+    _IN_IGNORED = 0x00008000
+    _IN_MASK = 0x00000002 | 0x00000008 | 0x00000080 | 0x00000100 | _IN_DELETE_SELF | _IN_MOVE_SELF  # MODIFY|CLOSE_WRITE|MOVED_TO|CREATE|DELETE_SELF|MOVE_SELF
 
     def __init__(self, paths: list[Path] | None = None) -> None:
         self._closed = False
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
         os.set_blocking(self._wake_w, False)
-        # path -> (wd_or_fd, st_dev, st_ino)
-        self._watched: dict[Path, tuple[int, int, int]] = {}
+        # path -> (wd_or_fd, st_dev, st_ino, st_ctime_ns)
+        self._watched: dict[Path, tuple[int, int, int, int]] = {}
         self._desired: list[Path] = []
         self._inotify_fd: int | None = None
         self._libc: Any = None
@@ -285,7 +288,7 @@ class DirWatcher:
         prev = self._watched.pop(path, None)
         if prev is None:
             return
-        handle, _, _ = prev
+        handle = prev[0]
         if self._inotify_fd is not None and self._libc is not None:
             try:
                 self._libc.inotify_rm_watch(self._inotify_fd, handle)
@@ -298,12 +301,12 @@ class DirWatcher:
                 pass
 
     def _refresh_watches(self) -> None:
-        """Re-attach watches for any registered path that was recreated or replaced (new inode)."""
+        """Re-attach watches for any registered path that was recreated or replaced (even if inode was reused)."""
         for p in self._desired:
             self.add(p)
 
     def add(self, path: Path) -> bool:
-        """Register (or refresh on inode change) an existing file or directory for kernel notifications."""
+        """Register (or refresh on recreation/replacement) an existing file or directory for kernel notifications."""
         if self._closed:
             return False
         resolved = Path(path)
@@ -315,16 +318,26 @@ class DirWatcher:
             self._remove_watch(resolved)
             return False
         prev = self._watched.get(resolved)
-        if prev is not None and prev[1] == st.st_dev and prev[2] == st.st_ino:
+        if self._inotify_fd is not None and self._libc is not None:
+            # Always call inotify_add_watch: it is idempotent (~1us) for a live watch on the same
+            # dentry and reliably re-attaches a fresh wd even when a deleted dir/file reuses the
+            # exact same (st_dev, st_ino) on tmpfs/ext4!
+            wd = self._libc.inotify_add_watch(self._inotify_fd, os.fsencode(str(resolved)), self._IN_MASK)
+            if wd >= 0:
+                if prev is not None and prev[0] != wd:
+                    try:
+                        self._libc.inotify_rm_watch(self._inotify_fd, prev[0])
+                    except Exception:
+                        pass
+                self._watched[resolved] = (wd, st.st_dev, st.st_ino, st.st_ctime_ns)
+                return True
+            self._remove_watch(resolved)
+            return False
+        if prev is not None and prev[1] == st.st_dev and prev[2] == st.st_ino and prev[3] == st.st_ctime_ns:
             return True
         if prev is not None:
             self._remove_watch(resolved)
-        if self._inotify_fd is not None and self._libc is not None:
-            wd = self._libc.inotify_add_watch(self._inotify_fd, os.fsencode(str(resolved)), self._IN_MASK)
-            if wd >= 0:
-                self._watched[resolved] = (wd, st.st_dev, st.st_ino)
-                return True
-        elif self._kq is not None:
+        if self._kq is not None:
             o_flags = getattr(os, "O_EVTONLY", os.O_RDONLY)
             try:
                 fd = os.open(str(resolved), o_flags)
@@ -346,7 +359,7 @@ class DirWatcher:
                     ],
                     0,
                 )
-                self._watched[resolved] = (fd, st.st_dev, st.st_ino)
+                self._watched[resolved] = (fd, st.st_dev, st.st_ino, st.st_ctime_ns)
                 return True
             except OSError:
                 pass
@@ -361,13 +374,29 @@ class DirWatcher:
             pass
 
     def _drain_fd(self, fd: int) -> None:
+        import struct
+
+        dead_wds: set[int] = set()
+        is_inotify = self._inotify_fd is not None and fd == self._inotify_fd
         while True:
             try:
                 chunk = os.read(fd, 4096)
                 if not chunk:
                     break
+                if is_inotify:
+                    off = 0
+                    n = len(chunk)
+                    while off + 16 <= n:
+                        wd, mask, _cookie, name_len = struct.unpack_from("<iIII", chunk, off)
+                        if mask & (self._IN_DELETE_SELF | self._IN_MOVE_SELF | self._IN_IGNORED):
+                            dead_wds.add(wd)
+                        off += 16 + name_len
             except (BlockingIOError, InterruptedError, OSError):
                 break
+        if dead_wds:
+            for p, entry in list(self._watched.items()):
+                if entry[0] in dead_wds:
+                    self._watched.pop(p, None)
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until a watched path changes or `wakeup()` fires; returns False on timeout."""
@@ -382,6 +411,15 @@ class DirWatcher:
             if not events:
                 return False
             self._drain_fd(self._wake_r)
+            dead_fds = {
+                ev.ident
+                for ev in events
+                if ev.filter == select.KQ_FILTER_VNODE
+                and (ev.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME))
+            }
+            for p, entry in list(self._watched.items()):
+                if entry[0] in dead_fds:
+                    self._remove_watch(p)
             self._refresh_watches()
             return True
         if self._sel is not None:
@@ -420,9 +458,9 @@ class DirWatcher:
                 pass
             self._inotify_fd = None
         if self._kq is not None:
-            for handle, _, _ in self._watched.values():
+            for entry in self._watched.values():
                 try:
-                    os.close(handle)
+                    os.close(entry[0])
                 except OSError:
                     pass
             try:
