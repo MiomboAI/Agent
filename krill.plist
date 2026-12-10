@@ -28,6 +28,9 @@
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <!-- Keep detached workers alive across restarts; `krill boot` cleanly stops kernel & supervised daemons on SIGTERM. -->
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>StandardOutPath</key>
   <string>KRILL_DIR/krill.out.log</string>
   <key>StandardErrorPath</key>

@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=KRILL_DIR
 Environment=KRILL_ROOT=KRILL_DIR
-EnvironmentFile=-KRILL_DIR/.env
+# Note: `krill` loads KRILL_DIR/.env natively on every kernel start/restart so editing `.env`
+# and running `krill ctl restart` takes effect live without needing `systemctl restart`.
 ExecStart=KRILL_DIR/bin/current boot
 Restart=always
 RestartSec=5

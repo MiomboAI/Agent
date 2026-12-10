@@ -16,13 +16,16 @@ from __future__ import annotations
 
 import json
 import os
+import queue
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from krill_plugin import krill_root, load_env
+from krill_plugin import krill_root, parse_env_file
 
 DEFAULT_MCP_TIMEOUT_SECS = 15.0
 
@@ -164,10 +167,10 @@ import re as _re
 _ENV_REF_RE = _re.compile(r"\$\{([A-Z0-9_]+)\}")
 
 
-def _expand_env_str(raw: str, missing: list[str]) -> str:
+def _expand_env_str(raw: str, missing: list[str], env_lookup: dict[str, str]) -> str:
     def _sub(match: _re.Match[str]) -> str:
         var = match.group(1)
-        val = os.environ.get(var)
+        val = env_lookup.get(var)
         if val is None or val == "":
             if var not in missing:
                 missing.append(var)
@@ -178,7 +181,7 @@ def _expand_env_str(raw: str, missing: list[str]) -> str:
 
 
 def _normalize_mcp_entry(
-    name: str, cfg: dict[str, Any], source: str, config_path: Path
+    name: str, cfg: dict[str, Any], source: str, config_path: Path, env_lookup: dict[str, str]
 ) -> dict[str, Any] | None:
     if cfg.get("disabled") is True or cfg.get("enabled") is False:
         return None
@@ -188,9 +191,10 @@ def _normalize_mcp_entry(
     if isinstance(cmd, str) and cmd.strip():
         import shutil
 
-        args = [_expand_env_str(str(a), missing_env) for a in (cfg.get("args") or [])]
+        raw_args = [str(a) for a in (cfg.get("args") or [])]
+        args = [_expand_env_str(a, missing_env, env_lookup) for a in raw_args]
         raw_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
-        env = {str(k): _expand_env_str(str(v), missing_env) for k, v in raw_env.items()}
+        env = {str(k): _expand_env_str(str(v), missing_env, env_lookup) for k, v in raw_env.items()}
         resolved_bin = shutil.which(cmd.strip())
         return {
             "name": name,
@@ -199,6 +203,7 @@ def _normalize_mcp_entry(
             "transport": "stdio",
             "command": cmd.strip(),
             "args": args,
+            "raw_args": raw_args,
             "cwd": str(cfg["cwd"]) if cfg.get("cwd") else None,
             "env": env,
             "headers": {},
@@ -208,13 +213,15 @@ def _normalize_mcp_entry(
         }
     if isinstance(url, str) and url.strip():
         raw_hdrs = cfg.get("headers") if isinstance(cfg.get("headers"), dict) else {}
-        headers = {str(k): _expand_env_str(str(v), missing_env) for k, v in raw_hdrs.items()}
+        headers = {str(k): _expand_env_str(str(v), missing_env, env_lookup) for k, v in raw_hdrs.items()}
+        raw_url = url.strip()
         return {
             "name": name,
             "source": source,
             "config_path": str(config_path),
             "transport": "http",
-            "url": _expand_env_str(url.strip(), missing_env),
+            "url": _expand_env_str(raw_url, missing_env, env_lookup),
+            "raw_url": raw_url,
             "env": {},
             "headers": headers,
             "missing_env_vars": missing_env,
@@ -232,7 +239,7 @@ def _is_mcp_server_obj(val: Any) -> bool:
 
 
 def _load_mcp_file(
-    path: Path, source: str, kind: str, warnings: list[str] | None = None
+    path: Path, source: str, kind: str, env_lookup: dict[str, str], warnings: list[str] | None = None
 ) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -262,24 +269,33 @@ def _load_mcp_file(
     out: list[dict[str, Any]] = []
     for name, cfg in block.items():
         if isinstance(cfg, dict):
-            norm = _normalize_mcp_entry(str(name), cfg, source, path)
+            norm = _normalize_mcp_entry(str(name), cfg, source, path, env_lookup)
             if norm:
                 out.append(norm)
     return out
 
 
+def _env_lookup_for_root(root: Path) -> dict[str, str]:
+    """Read `.env` into a private dict merged with `os.environ` without polluting child subprocesses."""
+    env_file = Path(os.environ.get("KRILL_ENV_FILE") or (root / ".env"))
+    merged = parse_env_file(env_file)
+    merged.update(os.environ)
+    return merged
+
+
 def discover_mcps(
     root: Path, warnings: list[str] | None = None
 ) -> dict[str, dict[str, Any]]:
+    env_lookup = _env_lookup_for_root(root)
     found: dict[str, dict[str, Any]] = {}
     sources: list[tuple[str, Path, str]] = [
         ("instance", root / "mcp.json", "json"),
         ("instance", root / ".mcp.json", "json"),
     ]
-    override = os.environ.get("KRILL_MCP_CONFIG", "").strip()
+    override = env_lookup.get("KRILL_MCP_CONFIG", "").strip()
     if override:
         sources.insert(0, ("env", Path(override).expanduser(), "json"))
-    if os.environ.get("KRILL_CAPABILITIES_LOCAL_ONLY", "").strip().lower() not in ("1", "true", "yes"):
+    if env_lookup.get("KRILL_CAPABILITIES_LOCAL_ONLY", "").strip().lower() not in ("1", "true", "yes"):
         home = Path.home()
         sources.extend([
             ("agy", home / ".gemini" / "config" / "mcp_config.json", "json"),
@@ -290,14 +306,14 @@ def discover_mcps(
         ])
 
     for label, path, kind in sources:
-        for entry in _load_mcp_file(path, label, kind, warnings=warnings):
+        for entry in _load_mcp_file(path, label, kind, env_lookup, warnings=warnings):
             if entry["name"] not in found:
                 found[entry["name"]] = entry
     return found
 
 
 def public_mcp_view(entry: dict[str, Any]) -> dict[str, Any]:
-    """Return a secret-safe public view of an MCP server entry (never prints secret values)."""
+    """Return a secret-safe public view of an MCP server entry (never prints expanded secrets)."""
     out: dict[str, Any] = {
         "name": entry["name"],
         "source": entry["source"],
@@ -307,13 +323,13 @@ def public_mcp_view(entry: dict[str, Any]) -> dict[str, Any]:
     }
     if entry["transport"] == "stdio":
         out["command"] = entry["command"]
-        out["args"] = entry["args"]
+        out["args"] = entry.get("raw_args", entry["args"])
         out["resolved_bin"] = entry["resolved_bin"]
         if entry.get("cwd"):
             out["cwd"] = entry["cwd"]
         out["env_keys"] = sorted(entry.get("env", {}).keys())
     else:
-        out["url"] = entry["url"]
+        out["url"] = entry.get("raw_url", entry["url"])
         out["header_keys"] = sorted(entry.get("headers", {}).keys())
     if entry.get("missing_env_vars"):
         out["missing_env_vars"] = entry["missing_env_vars"]
@@ -380,7 +396,42 @@ def _mcp_stdio_session(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        start_new_session=True,
     )
+
+    msg_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+    stderr_chunks: list[bytes] = []
+
+    def _read_stdout_loop() -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                msg = _read_rpc_message(proc.stdout)
+                msg_q.put(msg)
+                if msg is None:
+                    break
+        except Exception:
+            msg_q.put(None)
+
+    def _drain_stderr_loop() -> None:
+        assert proc.stderr is not None
+        total = 0
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+                total += len(chunk)
+                while total > 16384 and len(stderr_chunks) > 1:
+                    total -= len(stderr_chunks.pop(0))
+        except OSError:
+            pass
+
+    t_out = threading.Thread(target=_read_stdout_loop, daemon=True)
+    t_err = threading.Thread(target=_drain_stderr_loop, daemon=True)
+    t_out.start()
+    t_err.start()
 
     def _send(msg: dict[str, Any]) -> None:
         assert proc.stdin is not None
@@ -388,19 +439,17 @@ def _mcp_stdio_session(
         proc.stdin.flush()
 
     def _await_id(target_id: int, deadline: float) -> dict[str, Any]:
-        import select
-
-        assert proc.stdout is not None
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"MCP server {entry['name']!r} timed out waiting for response id={target_id}")
-            ready, _, _ = select.select([proc.stdout], [], [], rem)
-            if not ready:
-                raise TimeoutError(f"MCP server {entry['name']!r} timed out waiting for response id={target_id}")
-            msg = _read_rpc_message(proc.stdout)
+            try:
+                msg = msg_q.get(timeout=rem)
+            except queue.Empty:
+                raise TimeoutError(f"MCP server {entry['name']!r} timed out waiting for response id={target_id}") from None
             if msg is None:
-                stderr = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+                t_err.join(timeout=0.5)
+                stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"MCP server {entry['name']!r} closed stdout prematurely: {stderr[-300:]}")
             if msg.get("id") == target_id:
                 if "error" in msg and msg["error"] is not None:
@@ -433,16 +482,28 @@ def _mcp_stdio_session(
         try:
             proc.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
-            proc.terminate()
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait(timeout=1.5)
         if proc.stdout:
-            proc.stdout.close()
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if proc.stderr:
-            proc.stderr.close()
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
 
 def _mcp_http_session(
@@ -480,12 +541,31 @@ def _mcp_http_session(
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = resp.read().decode("utf-8", errors="replace").strip()
         if "text/event-stream" in ctype:
+            target_id = payload.get("id")
             msg = None
+            data_lines: list[str] = []
+
+            def _flush_sse() -> None:
+                nonlocal msg
+                if not data_lines:
+                    return
+                joined = "\n".join(data_lines).strip()
+                data_lines.clear()
+                if not joined.startswith("{"):
+                    return
+                try:
+                    parsed = json.loads(joined)
+                except json.JSONDecodeError:
+                    return
+                if isinstance(parsed, dict) and (target_id is None or parsed.get("id") == target_id):
+                    msg = parsed
+
             for line in raw.splitlines():
-                if line.startswith("data:"):
-                    piece = line[5:].strip()
-                    if piece.startswith("{"):
-                        msg = json.loads(piece)
+                if not line.strip():
+                    _flush_sse()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+            _flush_sse()
             if not isinstance(msg, dict):
                 raise RuntimeError(f"HTTP MCP {entry['name']!r} returned empty SSE stream")
         else:
@@ -574,7 +654,6 @@ def usage() -> str:
 
 def main() -> int:
     root = krill_root()
-    load_env(root)
 
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):

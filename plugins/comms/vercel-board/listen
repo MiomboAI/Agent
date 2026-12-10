@@ -44,6 +44,7 @@ from vb_lib import (
 )
 
 MAX_SEEN_IDS = 1000
+MAX_BOT_HOPS = 6
 STREAM_EDIT_THROTTLE_SECS = 0.55
 
 
@@ -74,13 +75,20 @@ def main() -> int:
     state_lock = threading.Lock()
     seen_list, cursor = _load_state(state_path)
     seen_set = set(seen_list)
+    bot_hops_by_addr: dict[str, int] = {}
     backfill = os.environ.get("VERCEL_BOARD_BACKFILL", "").strip().lower() in ("1", "true", "yes")
 
     def _save_state_locked() -> None:
         nonlocal seen_list
         if len(seen_list) > MAX_SEEN_IDS:
             seen_list = seen_list[-MAX_SEEN_IDS:]
+            seen_set.clear()
+            seen_set.update(seen_list)
         atomic_write_json(state_path, {"seen": seen_list, "cursor": cursor})
+
+    def _is_seen(mid: str) -> bool:
+        with state_lock:
+            return mid in seen_set
 
     def _mark_seen(mid: str, new_cursor: str | None = None) -> bool:
         """Record `mid`; returns False if already seen."""
@@ -113,13 +121,34 @@ def main() -> int:
 
     def _handle_inbound_msg(msg: dict[str, Any], new_cursor: str | None = None) -> None:
         mid = str(msg.get("id") or "")
-        if not mid or not _mark_seen(mid, new_cursor=new_cursor):
+        if not mid or _is_seen(mid):
+            if new_cursor:
+                with state_lock:
+                    nonlocal cursor
+                    if new_cursor != cursor:
+                        cursor = new_cursor
+                        _save_state_locked()
             return
         event = route_inbound(cfg, msg)
-        if event is None:
-            return
-        push_inbox(root, event)
-        _fire_typing(msg.get("thread_id") or mid)
+        if event is not None:
+            addr = str(event["addr"])
+            # Prevent infinite agent-to-agent reply loops on hosted Vercel Board.
+            if event.get("from_bot"):
+                with state_lock:
+                    hops = bot_hops_by_addr.get(addr, 0) + 1
+                    bot_hops_by_addr[addr] = hops
+                    if len(bot_hops_by_addr) > 512:
+                        bot_hops_by_addr.pop(next(iter(bot_hops_by_addr)))
+                if hops > MAX_BOT_HOPS:
+                    _mark_seen(mid, new_cursor=new_cursor)
+                    return
+            else:
+                with state_lock:
+                    bot_hops_by_addr.pop(addr, None)
+            # Push to inbox BEFORE persisting seen/cursor so crashes never lose messages.
+            push_inbox(root, event)
+            _fire_typing(msg.get("thread_id") or mid)
+        _mark_seen(mid, new_cursor=new_cursor)
 
     def _on_stop(*_args: Any) -> None:
         stop_ev.set()
@@ -157,6 +186,7 @@ def main() -> int:
             abort_hooks.append(watcher.wakeup)
             while not stop_ev.is_set():
                 handled = False
+                had_error = False
                 for path, out in poll_outbox(root, "vercel-board"):
                     handled = True
                     addr = str(out.get("addr") or "")
@@ -223,9 +253,15 @@ def main() -> int:
                                 if pid:
                                     _mark_seen(pid)
                             path.unlink(missing_ok=True)
+                    except ValueError as exc:
+                        print(f"vercel-board: dropping invalid outbox ({path.name}): {exc}", file=sys.stderr, flush=True)
+                        path.unlink(missing_ok=True)
                     except Exception as exc:
                         print(f"vercel-board: outbox delivery failed ({path.name}): {exc}", file=sys.stderr, flush=True)
-                if not handled:
+                        had_error = True
+                if had_error:
+                    stop_ev.wait(1.0)
+                elif not handled:
                     watcher.wait(timeout=2.0)
 
     out_thread = threading.Thread(target=_outbox_loop, daemon=True)
@@ -243,13 +279,37 @@ def main() -> int:
     tail_unsupported = False
     while not stop_ev.is_set() and not tail_unsupported:
         proc: subprocess.Popen[str] | None = None
+        hook: Callable[[], None] | None = None
+        err_buf: list[str] = []
+        err_thread: threading.Thread | None = None
         got_valid_line = False
         try:
             with state_lock:
                 cur_after = cursor
             proc = spawn_vb_tail(cfg, channel=tail_channel, after=cur_after)
             p_ref = proc
-            abort_hooks.append(lambda: p_ref.terminate())
+            hook = lambda: p_ref.terminate()
+            abort_hooks.append(hook)
+
+            # Drain stderr on a daemon thread so verbose CLIs never deadlock at 64 KiB pipe buffer.
+            if proc.stderr is not None:
+                stderr_fh = proc.stderr
+
+                def _drain_vb_err() -> None:
+                    try:
+                        while True:
+                            chunk = stderr_fh.read(4096)
+                            if not chunk:
+                                break
+                            err_buf.append(chunk)
+                            if sum(len(x) for x in err_buf) > 16384:
+                                err_buf.pop(0)
+                    except OSError:
+                        pass
+
+                err_thread = threading.Thread(target=_drain_vb_err, daemon=True)
+                err_thread.start()
+
             assert proc.stdout is not None
             for line in proc.stdout:
                 if stop_ev.is_set():
@@ -275,24 +335,33 @@ def main() -> int:
                             cursor = ev_cur
                             _save_state_locked()
             rc = proc.wait(timeout=3)
-            err_txt = proc.stderr.read().strip() if proc.stderr else ""
-            if not stop_ev.is_set() and not got_valid_line and not tail_unsupported:
-                if "unknown command" in err_txt.lower() or "not found" in err_txt.lower():
+            if err_thread is not None:
+                err_thread.join(timeout=1.0)
+            err_txt = "".join(err_buf).strip()
+            if not stop_ev.is_set() and not tail_unsupported:
+                if not got_valid_line and ("unknown command" in err_txt.lower() or "not found" in err_txt.lower()):
                     tail_unsupported = True
                     break
-                print(
-                    f"vercel-board: vb tail exited rc={rc} ({err_txt[:200]}); reconnecting in {backoff:.1f}s",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                stop_ev.wait(backoff)
-                backoff = min(5.0, backoff * 2.0)
+                wait_s = 0.5 if got_valid_line else backoff
+                if not got_valid_line:
+                    print(
+                        f"vercel-board: vb tail exited rc={rc} ({err_txt[:200]}); reconnecting in {wait_s:.1f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    backoff = min(5.0, backoff * 2.0)
+                stop_ev.wait(wait_s)
         except Exception as exc:
             if not stop_ev.is_set():
                 print(f"vercel-board: tail stream error ({exc}); reconnecting in {backoff:.1f}s", file=sys.stderr, flush=True)
                 stop_ev.wait(backoff)
                 backoff = min(5.0, backoff * 2.0)
         finally:
+            if hook is not None:
+                try:
+                    abort_hooks.remove(hook)
+                except ValueError:
+                    pass
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()

@@ -51,7 +51,7 @@ plugins/comms/telegram/
     "id": "tg-123",
     "addr": "telegram:chat:98765",
     "kind": "message",
-    "sender": "derek",
+    "sender": "operator",
     "text": "Status?",
     "ts_ms": 1796516400000
   }

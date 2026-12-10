@@ -21,9 +21,28 @@ from typing import Any
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from krill_plugin import krill_root, atomic_write_json, atomic_write_text, ensure_private_dir, load_env, now_ms
+from krill_plugin import krill_root, atomic_write_json, atomic_write_text, ensure_private_dir, now_ms
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_CLONE_SCRUB_ENV = {
+    "KRILL_ENGINE",
+    "KRILL_MODEL",
+    "KRILL_EFFORT",
+    "KRILL_SERVICE_TIER",
+    "KRILL_API_KEY",
+    "KRILL_API_URL",
+    "KRILL_NAME",
+    "KRILL_ADDR",
+    "KRILL_SESSION_ID",
+    "KRILL_SESSION_PREFIX",
+    "KRILL_ENV_FILE",
+    "KRILL_PLUGINS_DIR",
+    "KRILL_COMMAND",
+    "KRILL_BOARD",
+    "KRILL_BOARD_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "SLACK_APP_TOKEN",
+}
 
 
 def usage() -> str:
@@ -49,15 +68,25 @@ def usage() -> str:
     )
 
 
-def _parse_dest(raw: str) -> tuple[str, str | None, str]:
+def _parse_dest(raw: str) -> tuple[str, str | None, int | None, str]:
     s = raw.strip()
     if s.startswith("ssh://"):
         u = urlparse(s)
-        if not u.hostname or not u.path:
-            raise ValueError(f"invalid ssh destination {raw!r} (expected ssh://[user@]host/abs/path)")
+        if not u.hostname or not u.path or u.hostname.startswith("-"):
+            raise ValueError(f"invalid ssh destination {raw!r} (expected ssh://[user@]host[:port]/abs/path)")
+        if u.username and u.username.startswith("-"):
+            raise ValueError(f"invalid ssh username in {raw!r}")
         target = f"{u.username}@{u.hostname}" if u.username else u.hostname
-        return "ssh", target, u.path
-    return "local", None, str(Path(s).expanduser().resolve())
+        return "ssh", target, u.port, u.path
+    return "local", None, None, str(Path(s).expanduser().resolve())
+
+
+def _clean_clone_env(dest: Path, *, copy_plugins: bool = False) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _CLONE_SCRUB_ENV}
+    env["KRILL_ROOT"] = str(dest)
+    if copy_plugins:
+        env["KRILL_PLUGINS_DIR"] = str(dest / "plugins")
+    return env
 
 
 def _resolve_source_binary(root: Path, explicit: str | None) -> Path:
@@ -164,11 +193,7 @@ def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any],
             continue
         atomic_write_text(dest / name, content)
 
-    check_env = os.environ.copy()
-    check_env["KRILL_ROOT"] = str(dest)
-    check_env.pop("KRILL_ENV_FILE", None)
-    if opts["copy_plugins"]:
-        check_env["KRILL_PLUGINS_DIR"] = str(dest / "plugins")
+    check_env = _clean_clone_env(dest, copy_plugins=bool(opts["copy_plugins"]))
     chk = subprocess.run([str(cur_link), "ctl", "check"], env=check_env, capture_output=True, text=True, timeout=30)
     if chk.returncode != 0:
         raise RuntimeError(f"cloned instance failed `ctl check`: {chk.stderr.strip()}")
@@ -181,7 +206,8 @@ def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any],
         boot_cmd = [str(cur_link), "boot"]
         if opts["mock"]:
             boot_cmd.append("--mock")
-        log_fh = (dest / "run" / "logs" / "boot.log").open("ab")
+        log_fd = os.open(str(dest / "run" / "logs" / "boot.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        log_fh = os.fdopen(log_fd, "ab")
         try:
             proc = subprocess.Popen(
                 boot_cmd,
@@ -224,10 +250,23 @@ def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any],
     }
 
 
-def _ssh_run(host: str, script: str, *, stdin_bytes: bytes | None = None, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+def _ssh_run(
+    host: str,
+    script: str,
+    *,
+    port: int | None = None,
+    stdin_bytes: bytes | None = None,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[bytes]:
+    if not host or host.startswith("-") or any(ch.isspace() for ch in host):
+        raise ValueError(f"invalid ssh host {host!r}")
     ssh_bin = os.environ.get("KRILL_CLONE_SSH_BIN", "ssh").strip() or "ssh"
+    argv = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if port is not None:
+        argv.extend(["-p", str(port)])
+    argv.extend([host, script])
     return subprocess.run(
-        [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, script],
+        argv,
         input=stdin_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -235,27 +274,35 @@ def _ssh_run(host: str, script: str, *, stdin_bytes: bytes | None = None, timeou
     )
 
 
-def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dict[str, Any], cfg_files: dict[str, str]) -> dict[str, Any]:
+def _create_ssh(
+    root: Path,
+    host: str,
+    port: int | None,
+    remote_path: str,
+    binary: Path,
+    opts: dict[str, Any],
+    cfg_files: dict[str, str],
+) -> dict[str, Any]:
     q = shlex.quote
     rel_name = f"krill-clone-{now_ms()}-{os.getpid()}"
     rel_bin = f"{remote_path.rstrip('/')}/bin/releases/{rel_name}"
     cur_bin = f"{remote_path.rstrip('/')}/bin/current"
 
     mkdir_cmd = (
-        f"mkdir -p {q(remote_path + '/bin/releases')} {q(remote_path + '/run/logs')} "
+        f"umask 077 && mkdir -p {q(remote_path + '/bin/releases')} {q(remote_path + '/run/logs')} "
         f"{q(remote_path + '/state/inbox')} {q(remote_path + '/state/outbox')} "
         f"{q(remote_path + '/state/threads')} {q(remote_path + '/state/sessions')} "
         f"{q(remote_path + '/state/timers')} {q(remote_path + '/state/memory')} && "
-        f"chmod 700 {q(remote_path)}"
+        f"chmod 700 {q(remote_path)} {q(remote_path + '/run')} {q(remote_path + '/state')}"
     )
-    res = _ssh_run(host, mkdir_cmd)
+    res = _ssh_run(host, mkdir_cmd, port=port)
     if res.returncode != 0:
         raise RuntimeError(f"ssh mkdir failed: {res.stderr.decode('utf-8', 'replace').strip()}")
 
     # Stream binary directly over SSH stdin (no scp dependency, atomic rename).
     bin_bytes = binary.read_bytes()
     upload_cmd = f"cat > {q(rel_bin + '.tmp')} && chmod 700 {q(rel_bin + '.tmp')} && mv {q(rel_bin + '.tmp')} {q(rel_bin)} && ln -sfn {q(rel_bin)} {q(cur_bin)}"
-    res = _ssh_run(host, upload_cmd, stdin_bytes=bin_bytes, timeout=60.0)
+    res = _ssh_run(host, upload_cmd, port=port, stdin_bytes=bin_bytes, timeout=60.0)
     if res.returncode != 0:
         raise RuntimeError(f"ssh binary upload failed: {res.stderr.decode('utf-8', 'replace').strip()}")
 
@@ -266,15 +313,27 @@ def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dic
 
         buf = io.BytesIO()
         bundled = Path(__file__).resolve().parents[1]
+        sources = [bundled]
+        local_plugins = root / "plugins"
+        if local_plugins.is_dir() and local_plugins.resolve() != bundled.resolve():
+            sources.append(local_plugins)
+        added_rel: set[str] = set()
+        # Instance plugins override bundled plugins (matching local `_copy_plugins_tree`).
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for item in bundled.rglob("*"):
-                if "__pycache__" in item.parts or item.suffix == ".pyc" or not item.is_file():
-                    continue
-                tf.add(item, arcname=str(item.relative_to(bundled)))
-                plugins_copied += 1
+            for base in reversed(sources):
+                for item in base.rglob("*"):
+                    if "__pycache__" in item.parts or item.suffix == ".pyc" or not item.is_file():
+                        continue
+                    rel_s = str(item.relative_to(base))
+                    if rel_s in added_rel:
+                        continue
+                    added_rel.add(rel_s)
+                    tf.add(item, arcname=rel_s)
+                    plugins_copied += 1
         res = _ssh_run(
             host,
-            f"mkdir -p {q(remote_path + '/plugins')} && tar -xzf - -C {q(remote_path + '/plugins')}",
+            f"umask 077 && mkdir -p {q(remote_path + '/plugins')} && tar -xzf - -C {q(remote_path + '/plugins')}",
+            port=port,
             stdin_bytes=buf.getvalue(),
             timeout=60.0,
         )
@@ -285,15 +344,15 @@ def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dic
     for name, content in cfg_files.items():
         dst_file = f"{remote_path.rstrip('/')}/{name}"
         if name == ".env":
-            write_cmd = f"if [ ! -f {q(dst_file)} ]; then cat > {q(dst_file)} && chmod 600 {q(dst_file)}; else cat >/dev/null; fi"
+            write_cmd = f"if [ ! -f {q(dst_file)} ]; then umask 077 && cat > {q(dst_file)} && chmod 600 {q(dst_file)}; else cat >/dev/null; fi"
         else:
-            write_cmd = f"cat > {q(dst_file + '.tmp')} && chmod 600 {q(dst_file + '.tmp')} && mv {q(dst_file + '.tmp')} {q(dst_file)}"
-        res = _ssh_run(host, write_cmd, stdin_bytes=content.encode("utf-8"))
+            write_cmd = f"umask 077 && cat > {q(dst_file + '.tmp')} && chmod 600 {q(dst_file + '.tmp')} && mv {q(dst_file + '.tmp')} {q(dst_file)}"
+        res = _ssh_run(host, write_cmd, port=port, stdin_bytes=content.encode("utf-8"))
         if res.returncode != 0:
             raise RuntimeError(f"ssh write {name} failed: {res.stderr.decode('utf-8', 'replace').strip()}")
 
     chk_cmd = f"KRILL_ROOT={q(remote_path)} {q(cur_bin)} ctl check"
-    res = _ssh_run(host, chk_cmd)
+    res = _ssh_run(host, chk_cmd, port=port)
     if res.returncode != 0:
         raise RuntimeError(f"remote `ctl check` failed: {res.stderr.decode('utf-8', 'replace').strip()}")
 
@@ -301,8 +360,8 @@ def _create_ssh(root: Path, host: str, remote_path: str, binary: Path, opts: dic
     if opts["start"]:
         mock_flag = " --mock" if opts["mock"] else ""
         boot_log = f"{remote_path.rstrip('/')}/run/logs/boot.log"
-        start_cmd = f"nohup env KRILL_ROOT={q(remote_path)} {q(cur_bin)} boot{mock_flag} >> {q(boot_log)} 2>&1 </dev/null &"
-        res = _ssh_run(host, start_cmd)
+        start_cmd = f"umask 077 && nohup env KRILL_ROOT={q(remote_path)} {q(cur_bin)} boot{mock_flag} >> {q(boot_log)} 2>&1 </dev/null &"
+        res = _ssh_run(host, start_cmd, port=port)
         if res.returncode != 0:
             raise RuntimeError(f"remote boot start failed: {res.stderr.decode('utf-8', 'replace').strip()}")
         started = True
@@ -372,10 +431,10 @@ def cmd_create(root: Path, args: list[str]) -> None:
     binary = _resolve_source_binary(root, opts["binary"])
     _verify_binary(binary)
     cfg_files = _build_config_files(opts)
-    kind, host, path = _parse_dest(dest_raw)
+    kind, host, port, path = _parse_dest(dest_raw)
     if kind == "ssh":
         assert host is not None
-        out = _create_ssh(root, host, path, binary, opts, cfg_files)
+        out = _create_ssh(root, host, port, path, binary, opts, cfg_files)
     else:
         out = _create_local(root, path, binary, opts, cfg_files)
     print(json.dumps(out, indent=2, ensure_ascii=False))
@@ -384,12 +443,12 @@ def cmd_create(root: Path, args: list[str]) -> None:
 def cmd_inspect(args: list[str]) -> None:
     if not args:
         raise ValueError("usage: krill ctl clone inspect <dest|ssh://host/path>")
-    kind, host, path = _parse_dest(args[0])
+    kind, host, port, path = _parse_dest(args[0])
     if kind == "ssh":
         assert host is not None
         q = shlex.quote
         cur_bin = f"{path.rstrip('/')}/bin/current"
-        res = _ssh_run(host, f"KRILL_ROOT={q(path)} {q(cur_bin)} ctl status")
+        res = _ssh_run(host, f"KRILL_ROOT={q(path)} {q(cur_bin)} ctl status", port=port)
         if res.returncode != 0:
             raise RuntimeError(f"remote inspect failed: {res.stderr.decode('utf-8', 'replace').strip()}")
         sys.stdout.write(res.stdout.decode("utf-8", "replace"))
@@ -398,9 +457,7 @@ def cmd_inspect(args: list[str]) -> None:
         cur_bin = dest / "bin" / "current"
         if not cur_bin.exists():
             raise ValueError(f"no cloned agent binary at {cur_bin}")
-        env = os.environ.copy()
-        env["KRILL_ROOT"] = str(dest)
-        env.pop("KRILL_ENV_FILE", None)
+        env = _clean_clone_env(dest)
         proc = subprocess.run([str(cur_bin), "ctl", "status"], env=env, capture_output=True, text=True, timeout=15)
         if proc.returncode != 0:
             raise RuntimeError(f"inspect failed: {proc.stderr.strip()}")
@@ -409,7 +466,6 @@ def cmd_inspect(args: list[str]) -> None:
 
 def main() -> int:
     root = krill_root()
-    load_env(root)
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(usage(), end="")

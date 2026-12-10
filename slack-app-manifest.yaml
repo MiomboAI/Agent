@@ -14,7 +14,7 @@
 # (threads). channels:history and im:history cover public channels and
 # DMs; groups:history and mpim:history cover private channels and group
 # DMs. Adding scopes to this file does not grant them to an installed
-# app: Derek must approve/reinstall the live Slack app before reads
+# app: the workspace owner must approve/reinstall the live Slack app before reads
 # requiring those scopes can work. For an app
 # created from an older manifest, enabling Interactivity and adding
 # files:write are a one-time change in the app's settings; until then

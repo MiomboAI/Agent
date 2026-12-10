@@ -23,6 +23,8 @@ Commands:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -32,7 +34,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from krill_plugin import (
@@ -94,6 +96,23 @@ def save_state(root: Path, state: dict[str, Any]) -> None:
     atomic_write_json(p, state)
 
 
+@contextmanager
+def _state_lock(root: Path) -> Iterator[None]:
+    """Serialize heartbeat state.json read-modify-write across daemon ticks and CLI commands."""
+    lock_path = state_path(root).parent / ".state.lock"
+    ensure_private_dir(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
 def idle_escalation_delay_ms(escalations: int, base_secs: int) -> int | None:
     """Return delay in ms before next idle escalation (base, 2*base, 4*base, then None)."""
     if escalations >= IDLE_MAX_ESCALATIONS or base_secs <= 0:
@@ -102,13 +121,18 @@ def idle_escalation_delay_ms(escalations: int, base_secs: int) -> int | None:
 
 
 def parse_checklist(text: str) -> tuple[list[dict[str, str]], list[str]]:
-    """Split `HEARTBEAT.md` into deterministic `(probes, prose_lines)` ignoring headings/comments/done items."""
+    """Split `HEARTBEAT.md` into deterministic `(probes, prose_lines)` ignoring headings, comments,
+    completed checkboxes, and fenced code blocks."""
     cleaned = _HTML_COMMENT_RE.sub("", text)
     probes: list[dict[str, str]] = []
     prose: list[str] = []
+    in_fence = False
     for raw in cleaned.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#") or _DONE_CHECKBOX_RE.match(line):
+        if line.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line or line.startswith("#") or _DONE_CHECKBOX_RE.match(line):
             continue
         m = _PROBE_RE.search(line)
         if m:
@@ -181,21 +205,79 @@ def _env_int(key: str, default: int) -> int:
 def _run_probe(root: Path, cmd: str) -> tuple[int, str]:
     import subprocess
 
+    proc: subprocess.Popen[str] | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             ["sh", "-c", cmd],
             cwd=str(root),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=PROBE_TIMEOUT_SECS,
+            start_new_session=True,
         )
-        return proc.returncode, (proc.stdout or "").strip()[:3000]
+        out, _ = proc.communicate(timeout=PROBE_TIMEOUT_SECS)
+        return proc.returncode or 0, (out or "").strip()[:3000]
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
         return 124, f"(probe timed out after {PROBE_TIMEOUT_SECS}s)"
     except OSError as exc:
         return 127, f"(probe failed: {exc})"
+
+
+def status_snapshot(root: Path, *, now: int | None = None, now_dt: datetime | None = None) -> dict[str, Any]:
+    """Read-only heartbeat status snapshot (never executes live shell probes or mutates state)."""
+    ts = now if now is not None else now_ms()
+    state = load_state(root)
+    idle_base_secs = _env_int("KRILL_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
+    checklist_secs = _env_int("KRILL_HEARTBEAT_SECS", DEFAULT_CHECKLIST_SECS)
+    quiet_spec = os.environ.get("KRILL_QUIET_HOURS", "").strip()
+    quiet = in_quiet_hours(quiet_spec, now_dt)
+    default_addr = resolve_default_addr(root)
+
+    hb_file = root / "HEARTBEAT.md"
+    configured_probes: list[dict[str, str]] = []
+    prose_count = 0
+    if state.get("paused"):
+        checklist_status = "paused"
+    elif quiet:
+        checklist_status = "quiet_hours"
+    elif hb_file.is_file():
+        body = hb_file.read_text(encoding="utf-8", errors="replace").strip()
+        configured_probes, prose = parse_checklist(body)
+        prose_count = len(prose)
+        checklist_status = "configured" if (configured_probes or prose) else "empty"
+    else:
+        checklist_status = "missing"
+
+    return {
+        "ts_ms": ts,
+        "paused": bool(state.get("paused")),
+        "quiet_hours": quiet_spec or None,
+        "in_quiet_hours": quiet,
+        "checklist_secs": checklist_secs,
+        "idle_escalation_base_secs": idle_base_secs,
+        "default_addr": default_addr,
+        "checklist_status": checklist_status,
+        "configured_probes": [{"key": p["key"], "kind": p["kind"], "line": p["line"]} for p in configured_probes],
+        "prose_items": prose_count,
+        "tracked_workers": state.get("workers", {}),
+        "probes": state.get("probes", {}),
+        "stats": {
+            "ticks_total": int(state.get("ticks_total") or 0),
+            "ticks_zero_llm": int(state.get("ticks_zero_llm") or 0),
+            "signals_emitted": int(state.get("signals_emitted") or 0),
+        },
+        "read_only": True,
+    }
 
 
 def evaluate_once(
@@ -207,6 +289,20 @@ def evaluate_once(
     force_checklist: bool = False,
 ) -> dict[str, Any]:
     """Run one zero-LLM-cost evaluation pass over active workers, probes, and `HEARTBEAT.md`."""
+    with _state_lock(root):
+        return _evaluate_once_locked(
+            root, now=now, now_dt=now_dt, dry_run=dry_run, force_checklist=force_checklist
+        )
+
+
+def _evaluate_once_locked(
+    root: Path,
+    *,
+    now: int | None = None,
+    now_dt: datetime | None = None,
+    dry_run: bool = False,
+    force_checklist: bool = False,
+) -> dict[str, Any]:
     ts = now if now is not None else now_ms()
     state = load_state(root)
     idle_base_secs = _env_int("KRILL_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
@@ -235,9 +331,49 @@ def evaluate_once(
                 continue
             name = str(meta.get("name") or entry.name)
             status = str(meta.get("status") or "")
-            if status in ("completed", "failed", "killed"):
+            if status in ("completed", "failed", "killed") or (entry / "killed").exists():
                 continue
-            if not is_pid_alive(meta.get("pid")):
+            pid = meta.get("pid")
+            if pid is None and (entry / "spawn.json").is_file():
+                try:
+                    pid = json.loads((entry / "spawn.json").read_text(encoding="utf-8")).get("pid")
+                except Exception:
+                    pass
+            target_addr = str(meta.get("notify_addr") or default_addr or "").strip()
+            prev = tracked.get(name)
+
+            if not is_pid_alive(pid):
+                # Worker died unexpectedly without finalizing meta.json (e.g. OOM/SIGKILL) —
+                # catch both previously-tracked workers and fast crashes before the first tick.
+                if pid is not None and status in ("running", "blocked", "starting"):
+                    seen_names.add(name)
+                    if prev is None:
+                        prev = {
+                            "status": "exited",
+                            "log_bytes": 0,
+                            "unchanged_since_ms": ts,
+                            "escalations": 0,
+                            "blocked_notified": False,
+                            "crashed_notified": False,
+                        }
+                        tracked[name] = prev
+                    if not prev.get("crashed_notified") and target_addr:
+                        prev["status"] = "exited"
+                        prev["crashed_notified"] = True
+                        emitted.append({"reason": "worker_crashed", "worker": name, "addr": target_addr})
+                        if not dry_run:
+                            push_signal(
+                                root,
+                                target_addr,
+                                f"hb-crash-{name}-{ts}",
+                                "heartbeat",
+                                (
+                                    f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) exited unexpectedly "
+                                    f"without finalizing (last status={status}, pid={pid}).\n"
+                                    f"Inspect with `krill ctl workers peek {name}`."
+                                ),
+                                ts_ms=ts,
+                            )
                 continue
 
             seen_names.add(name)
@@ -246,18 +382,19 @@ def evaluate_once(
                 log_bytes = log_path.stat().st_size
             except OSError:
                 log_bytes = 0
-            target_addr = str(meta.get("notify_addr") or default_addr or "").strip()
-            prev = tracked.get(name)
 
             if prev is None or prev.get("log_bytes") != log_bytes:
-                tracked[name] = {
+                prev = {
                     "status": status,
                     "log_bytes": log_bytes,
                     "unchanged_since_ms": ts,
                     "escalations": 0,
                     "blocked_notified": status == "blocked" and bool(prev and prev.get("blocked_notified")),
+                    "crashed_notified": False,
                 }
-                continue
+                tracked[name] = prev
+                if status != "blocked":
+                    continue
 
             prev["status"] = status
             if status == "blocked" and not prev.get("blocked_notified") and target_addr:
@@ -490,7 +627,7 @@ def main() -> int:
     if cmd == "_daemon":
         return run_daemon(root)
     if cmd == "status":
-        print(json.dumps(evaluate_once(root, dry_run=True), indent=2))
+        print(json.dumps(status_snapshot(root), indent=2))
         return 0
     if cmd == "check":
         dry = "--dry-run" in rest
@@ -498,9 +635,10 @@ def main() -> int:
         print(json.dumps(evaluate_once(root, dry_run=dry, force_checklist=force), indent=2))
         return 0
     if cmd in ("pause", "resume"):
-        st = load_state(root)
-        st["paused"] = cmd == "pause"
-        save_state(root, st)
+        with _state_lock(root):
+            st = load_state(root)
+            st["paused"] = cmd == "pause"
+            save_state(root, st)
         print(json.dumps({"paused": st["paused"]}, indent=2))
         return 0
     print(f"heartbeat: unknown subcommand: {cmd}", file=sys.stderr)

@@ -12,6 +12,7 @@
     "list",
     "peek",
     "read",
+    "wait",
     "send",
     "kill"
   ],

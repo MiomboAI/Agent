@@ -25,6 +25,7 @@ Workers that want to ping the coordinator mid-run simply call `krill ctl event -
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -34,11 +35,12 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent / "lib"))
 from krill_plugin import (
+    DirWatcher,
     krill_root,
     atomic_write_json,
     atomic_write_text,
@@ -126,6 +128,52 @@ def load_worker(root: Path, name: str) -> tuple[Path, Path, dict[str, Any]]:
     if not meta_path.is_file():
         raise ValueError(f"unknown worker: {name!r}")
     return wdir, meta_path, json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def _update_meta_locked(wdir: Path, mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any] | None:
+    """Serialize `meta.json` read-modify-write across concurrent processes using `flock`."""
+    meta_path = wdir / "meta.json"
+    lock_path = wdir / ".meta.lock"
+    ensure_private_dir(wdir)
+    fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not meta_path.is_file():
+            return None
+        cur = json.loads(meta_path.read_text(encoding="utf-8"))
+        mutator(cur)
+        atomic_write_json(meta_path, cur)
+        return cur
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _has_live_send_marker(wdir: Path) -> bool:
+    """True if any live `workers send` caller is currently awaiting synchronous output."""
+    active = False
+    for p in wdir.glob("send_active.*"):
+        suffix = p.name.split(".", 1)[1]
+        pid = int(suffix) if suffix.isdigit() else None
+        if pid is not None and is_pid_alive(pid):
+            active = True
+        else:
+            p.unlink(missing_ok=True)
+    legacy = wdir / "send_active"
+    if legacy.is_file():
+        try:
+            raw = legacy.read_text(encoding="utf-8").strip()
+            pid = int(raw) if raw.isdigit() else None
+            if pid is not None and is_pid_alive(pid):
+                active = True
+            else:
+                legacy.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return active
 
 
 def plugin_search_dirs(root: Path) -> list[Path]:
@@ -447,6 +495,10 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
     prompt = resolve_prompt(opts, prompt_parts, engine=engine)
     find_engine_command(root, engine)
 
+    cwd = str(Path(opts["cwd"] or os.getcwd()).resolve())
+    if not Path(cwd).is_dir():
+        raise ValueError(f"--cwd directory does not exist: {cwd}")
+
     name = opts["name"] or f"{engine}-{now_ms() % 100000:05d}-{secrets.token_hex(2)}"
     wdir = worker_dir(root, name)
     meta_path = wdir / "meta.json"
@@ -455,10 +507,6 @@ def cmd_spawn(root: Path, args: list[str]) -> None:
         os.mkdir(wdir, 0o700)
     except FileExistsError:
         raise ValueError(f"worker {name!r} already exists; pick a new --name or omit --name") from None
-
-    cwd = str(Path(opts["cwd"] or os.getcwd()).resolve())
-    if not Path(cwd).is_dir():
-        raise ValueError(f"--cwd directory does not exist: {cwd}")
 
     notify_addr = None if opts["no_notify"] else (opts["addr"] or os.environ.get("KRILL_ADDR", "").strip() or None)
     idle_alert = opts["idle_alert"]
@@ -556,9 +604,19 @@ def cmd_internal_run(args: list[str]) -> None:
     name = positional[0]
     root = root_override or krill_root()
     wdir, meta_path, meta = load_worker(root, name)
-    meta["pid"], meta["pgid"] = os.getpid(), os.getpgrp()
-    meta["proc_start_ticks"] = _read_proc_start_ticks(os.getpid())
-    atomic_write_json(meta_path, meta)
+    my_pid, my_pgid = os.getpid(), os.getpgrp()
+    my_ticks = _read_proc_start_ticks(my_pid)
+
+    def _init_meta(cur: dict[str, Any]) -> None:
+        cur["pid"] = my_pid
+        cur["pgid"] = my_pgid
+        cur["proc_start_ticks"] = my_ticks
+
+    updated = _update_meta_locked(wdir, _init_meta)
+    if updated is not None:
+        meta = updated
+    if (wdir / "killed").exists() or meta.get("status") == "killed":
+        sys.exit(143)
 
     prompt = (wdir / "prompt.txt").read_text(encoding="utf-8")
     log_path = wdir / "output.log"
@@ -574,11 +632,28 @@ def cmd_internal_run(args: list[str]) -> None:
     runner = _load_runner()
     atomic_write_text(
         log_path,
-        f"[worker {name}] engine={engine} pid={os.getpid()} cwd={cwd} started={meta.get('started_iso')}\n",
+        f"[worker {name}] engine={engine} pid={my_pid} cwd={cwd} started={meta.get('started_iso')}\n",
     )
 
     state_lock = threading.Lock()
     live_state = {"last_activity": "running", "last_activity_ms": now_ms(), "step_count": 0, "last_flush": 0.0}
+
+    def _on_child_start(child_pid: int) -> None:
+        child_ticks = _read_proc_start_ticks(child_pid)
+        atomic_write_json(
+            wdir / "child.json",
+            {"child_pid": child_pid, "child_pgid": child_pid, "child_start_ticks": child_ticks},
+        )
+
+        def _rec_child(cur: dict[str, Any]) -> None:
+            cur["child_pid"] = child_pid
+            cur["child_pgid"] = child_pid
+            cur["child_start_ticks"] = child_ticks
+
+        try:
+            _update_meta_locked(wdir, _rec_child)
+        except Exception:
+            pass
 
     def _on_activity(line: str) -> None:
         now_mono = time.monotonic()
@@ -591,13 +666,14 @@ def cmd_internal_run(args: list[str]) -> None:
                 live_state["last_flush"] = now_mono
                 snap = dict(live_state)
         if should_flush:
-            try:
-                cur = json.loads(meta_path.read_text(encoding="utf-8"))
-                if cur.get("status") in ("running", "blocked"):
+            def _flush(cur: dict[str, Any]) -> None:
+                if not (wdir / "killed").exists() and cur.get("status") in ("running", "blocked"):
                     cur["last_activity"] = snap["last_activity"]
                     cur["last_activity_ms"] = snap["last_activity_ms"]
                     cur["step_count"] = snap["step_count"]
-                    atomic_write_json(meta_path, cur)
+
+            try:
+                _update_meta_locked(wdir, _flush)
             except Exception:
                 pass
 
@@ -630,6 +706,8 @@ def cmd_internal_run(args: list[str]) -> None:
                 root=root,
                 name=name,
                 on_activity=_on_activity,
+                on_child_start=_on_child_start,
+                update_meta=lambda fn: _update_meta_locked(wdir, fn),
             )
         else:
             rc, parsed, stderr_text = runner.execute_engine(
@@ -640,6 +718,7 @@ def cmd_internal_run(args: list[str]) -> None:
                 timeout_secs=int(timeout_secs) if timeout_secs else None,
                 log_path=log_path,
                 on_activity=_on_activity,
+                on_child_start=_on_child_start,
             )
     except Exception as exc:
         stderr_text = str(exc)
@@ -649,32 +728,39 @@ def cmd_internal_run(args: list[str]) -> None:
     duration_ms = int((time.monotonic() - t0) * 1000)
     ok = rc == 0
 
-    try:
-        was_killed = json.loads(meta_path.read_text(encoding="utf-8")).get("status") == "killed"
-    except Exception:
-        was_killed = False
-
     with state_lock:
-        meta["last_activity"] = live_state["last_activity"]
-        meta["last_activity_ms"] = live_state["last_activity_ms"]
-        meta["step_count"] = live_state["step_count"]
+        final_activity = live_state["last_activity"]
+        final_activity_ms = live_state["last_activity_ms"]
+        final_steps = live_state["step_count"]
 
-    meta.update({
-        "finished_ms": finished_ms,
-        "finished_iso": iso_utc(finished_ms),
-        "duration_ms": duration_ms,
-        "exit_code": rc,
-        "blocked_reason": None,
-        "session_id": parsed.get("session_id") or meta.get("session_id"),
-        "served_model": parsed.get("served_model") or meta.get("model"),
-        "usage": parsed.get("usage"),
-        "status": "killed" if was_killed else ("completed" if ok else "failed"),
-        "error": None
-        if (was_killed or ok)
-        else (stderr_text[-1000:] if stderr_text else f"engine exited with status {rc}"),
-    })
+    was_killed_box = [False]
+
+    def _finalize(cur: dict[str, Any]) -> None:
+        was_killed = (wdir / "killed").exists() or cur.get("status") == "killed"
+        was_killed_box[0] = was_killed
+        cur.update({
+            "last_activity": final_activity,
+            "last_activity_ms": final_activity_ms,
+            "step_count": final_steps,
+            "finished_ms": finished_ms,
+            "finished_iso": iso_utc(finished_ms),
+            "duration_ms": duration_ms,
+            "exit_code": rc,
+            "blocked_reason": None,
+            "session_id": parsed.get("session_id") or cur.get("session_id"),
+            "served_model": parsed.get("served_model") or cur.get("model"),
+            "usage": parsed.get("usage"),
+            "status": "killed" if was_killed else ("completed" if ok else "failed"),
+            "error": None
+            if (was_killed or ok)
+            else (stderr_text[-1000:] if stderr_text else f"engine exited with status {rc}"),
+        })
+
     atomic_write_json(wdir / "result.json", parsed)
-    atomic_write_json(meta_path, meta)
+    final_meta = _update_meta_locked(wdir, _finalize)
+    if final_meta is not None:
+        meta = final_meta
+    was_killed = was_killed_box[0]
 
     response_text = str(parsed.get("response") or "")
     footer = (
@@ -685,14 +771,15 @@ def cmd_internal_run(args: list[str]) -> None:
         footer += response_text.rstrip() + "\n"
     elif meta.get("error"):
         footer += f"error: {meta['error']}\n"
-    with open(log_path, "a", encoding="utf-8") as f:
+    fd_log = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd_log, "a", encoding="utf-8") as f:
         f.write(footer)
 
     if (
         notify_addr
         and not was_killed
         and not (wdir / "notify_consumed").exists()
-        and not (wdir / "send_active").exists()
+        and not _has_live_send_marker(wdir)
     ):
         preview = (response_text if ok else (meta.get("error") or "(no error output)")).strip()
         if len(preview) > MAX_NOTIFY_PREVIEW_CHARS:
@@ -775,10 +862,22 @@ def cmd_run(root: Path, args: list[str]) -> None:
     })
 
 
-def _enrich_live_meta(meta: dict[str, Any]) -> dict[str, Any]:
+def _enrich_live_meta(meta: dict[str, Any], wdir: Path | None = None) -> dict[str, Any]:
     now = now_ms()
-    alive = is_pid_alive(meta.get("pid"))
+    pid = meta.get("pid")
+    if pid is None and wdir is not None and (wdir / "spawn.json").is_file():
+        try:
+            sp = json.loads((wdir / "spawn.json").read_text(encoding="utf-8"))
+            pid = sp.get("pid")
+            if pid is not None:
+                meta["pid"] = pid
+                meta.setdefault("pgid", sp.get("pgid") or pid)
+        except Exception:
+            pass
+    alive = is_pid_alive(pid)
     raw_status = str(meta.get("status") or "unknown")
+    if wdir is not None and (wdir / "killed").exists():
+        raw_status = "killed"
     started = int(meta.get("started_ms") or now)
     end_ref = now if alive else int(meta.get("finished_ms") or now)
     idle_secs = round(max(0, now - int(meta.get("last_activity_ms") or started)) / 1000.0, 1) if alive else 0.0
@@ -809,7 +908,7 @@ def cmd_list(root: Path, args: list[str]) -> None:
         if not entry.is_dir() or not meta_path.is_file():
             continue
         try:
-            meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")))
+            meta = _enrich_live_meta(json.loads(meta_path.read_text(encoding="utf-8")), wdir=entry)
         except Exception:
             continue
         st = meta["state"]
@@ -822,7 +921,7 @@ def cmd_list(root: Path, args: list[str]) -> None:
     emit_json({
         "counts": counts,
         "workers": workers,
-        "available_engines": discover_engine_names(root) + ["shell", "pty"],
+        "available_engines": discover_engine_names(root) + list(NATIVE_ENGINES) + ["shell", "pty"],
     })
 
 
@@ -842,7 +941,7 @@ def cmd_peek(root: Path, args: list[str]) -> None:
         raise ValueError("usage: krill ctl workers peek <name> [--lines N] [--raw]")
     name = positional[0]
     wdir, _, raw_meta = load_worker(root, name)
-    meta = _enrich_live_meta(raw_meta)
+    meta = _enrich_live_meta(raw_meta, wdir=wdir)
     log_path = wdir / "output.log"
     content = ""
     if log_path.is_file():
@@ -867,7 +966,7 @@ def cmd_read(root: Path, args: list[str]) -> None:
     if not args:
         raise ValueError("usage: krill ctl workers read <name>")
     wdir, _, raw_meta = load_worker(root, args[0])
-    meta = _enrich_live_meta(raw_meta)
+    meta = _enrich_live_meta(raw_meta, wdir=wdir)
     if not meta["alive"]:
         _consume_worker_notify(root, wdir, args[0])
     result_path, prompt_path = wdir / "result.json", wdir / "prompt.txt"
@@ -948,7 +1047,7 @@ def cmd_send(root: Path, args: list[str]) -> None:
             i += 1
 
     wdir, _, raw_meta = load_worker(root, name)
-    meta = _enrich_live_meta(raw_meta)
+    meta = _enrich_live_meta(raw_meta, wdir=wdir)
     if meta.get("engine") != "pty":
         raise ValueError(f"worker {name!r} is engine={meta.get('engine')!r}; `send` requires a `pty` worker")
     if not meta["alive"]:
@@ -969,15 +1068,15 @@ def cmd_send(root: Path, args: list[str]) -> None:
     in_dir = wdir / "in"
     ensure_private_dir(in_dir)
     ts = now_ms()
-    send_marker = wdir / "send_active"
+    send_marker = wdir / f"send_active.{os.getpid()}"
     payload: dict[str, Any] = {"sent": True, "name": name, "bytes": len(data.encode("utf-8"))}
     try:
         if not no_wait:
-            send_marker.write_text(str(os.getpid()), encoding="utf-8")
+            atomic_write_text(send_marker, str(os.getpid()))
         atomic_write_json(in_dir / f"{ts:013d}-{os.getpid()}-{secrets.token_hex(4)}.json", {"data": data, "ts_ms": ts})
         if not no_wait:
             payload["output"] = _wait_pty_delta(wdir, start_offset, max_wait_s=1.5, settle_s=0.18)
-            latest = _enrich_live_meta(load_worker(root, name)[2])
+            latest = _enrich_live_meta(load_worker(root, name)[2], wdir=wdir)
             payload["alive"] = latest["alive"]
             payload["state"] = latest["state"]
             if not latest["alive"]:
@@ -990,13 +1089,15 @@ def cmd_send(root: Path, args: list[str]) -> None:
 def _consume_worker_notify(root: Path, wdir: Path, name: str) -> None:
     """Suppress redundant async completion wake-ups once a caller synchronously receives the result."""
     try:
-        (wdir / "notify_consumed").write_text("1", encoding="utf-8")
+        atomic_write_text(wdir / "notify_consumed", "1")
     except OSError:
         pass
     inbox = root / "state" / "inbox"
     if inbox.is_dir():
-        for p in inbox.glob(f"*-wrk-{name}-*.json"):
-            p.unlink(missing_ok=True)
+        exact_re = re.compile(rf"^\d+(?:-\d+)?-\d+-wrk-{re.escape(name)}-\d+\.json$")
+        for p in inbox.iterdir():
+            if exact_re.match(p.name):
+                p.unlink(missing_ok=True)
 
 
 def _read_proc_start_ticks(pid: int | None) -> int | None:
@@ -1019,11 +1120,21 @@ def _read_proc_start_ticks(pid: int | None) -> int | None:
         return None
 
 
+def _is_same_proc(pid: int | None, expected_ticks: int | None) -> bool:
+    if not is_pid_alive(pid):
+        return False
+    if expected_ticks is not None:
+        live_ticks = _read_proc_start_ticks(pid)
+        if live_ticks is not None and live_ticks != expected_ticks:
+            return False
+    return True
+
+
 def cmd_kill(root: Path, args: list[str]) -> None:
     if not args:
         raise ValueError("usage: krill ctl workers kill <name>")
     name = args[0]
-    wdir, meta_path, meta = load_worker(root, name)
+    wdir, _, meta = load_worker(root, name)
     pid = meta.get("pid")
     pgid = meta.get("pgid") or pid
     if pid is None and (wdir / "spawn.json").is_file():
@@ -1033,35 +1144,56 @@ def cmd_kill(root: Path, args: list[str]) -> None:
             pgid = sp.get("pgid") or pid
         except Exception:
             pass
-    was_live = is_pid_alive(pid)
-    expected_ticks = meta.get("proc_start_ticks")
-    if was_live and expected_ticks is not None:
-        live_ticks = _read_proc_start_ticks(pid)
-        if live_ticks is not None and live_ticks != expected_ticks:
-            # PID has been recycled by the OS; never signal an unrelated process group!
-            was_live = False
-
-    if meta.get("status") in ("running", "blocked", "idle"):
-        ts = now_ms()
-        meta.update({"status": "killed", "blocked_reason": None, "finished_ms": ts, "finished_iso": iso_utc(ts)})
-        atomic_write_json(meta_path, meta)
-
-    if was_live and pgid:
+    child_pid = meta.get("child_pid")
+    child_pgid = meta.get("child_pgid") or child_pid
+    child_ticks = meta.get("child_start_ticks")
+    if child_pid is None and (wdir / "child.json").is_file():
         try:
-            os.killpg(int(pgid), signal.SIGTERM)
+            cp = json.loads((wdir / "child.json").read_text(encoding="utf-8"))
+            child_pid = cp.get("child_pid")
+            child_pgid = cp.get("child_pgid") or child_pid
+            child_ticks = cp.get("child_start_ticks")
+        except Exception:
+            pass
+
+    was_live = _is_same_proc(pid, meta.get("proc_start_ticks"))
+    child_live = _is_same_proc(child_pid, child_ticks)
+
+    # Write durable `killed` sentinel + locked meta update BEFORE signaling so runner cannot overwrite.
+    atomic_write_text(wdir / "killed", str(now_ms()))
+
+    def _mark_killed(cur: dict[str, Any]) -> None:
+        if cur.get("status") in ("running", "blocked", "idle"):
+            ts = now_ms()
+            cur.update({"status": "killed", "blocked_reason": None, "finished_ms": ts, "finished_iso": iso_utc(ts)})
+
+    _update_meta_locked(wdir, _mark_killed)
+
+    target_pgids: list[int] = []
+    if child_live and child_pgid:
+        target_pgids.append(int(child_pgid))
+    if was_live and pgid and int(pgid) not in target_pgids:
+        target_pgids.append(int(pgid))
+
+    for g in target_pgids:
+        try:
+            os.killpg(g, signal.SIGTERM)
         except ProcessLookupError:
             pass
+    if target_pgids:
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and is_pid_alive(pid):
+        while time.monotonic() < deadline and (
+            (was_live and is_pid_alive(pid)) or (child_live and is_pid_alive(child_pid))
+        ):
             time.sleep(0.05)
-        if is_pid_alive(pid):
+        for g in target_pgids:
             try:
-                os.killpg(int(pgid), signal.SIGKILL)
+                os.killpg(g, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            time.sleep(0.05)
+        time.sleep(0.05)
 
-    emit_json({"killed": True, "was_live": was_live, "name": name, "pid": pid})
+    emit_json({"killed": True, "was_live": was_live or child_live, "name": name, "pid": pid})
 
 
 def cmd_wait(root: Path, args: list[str]) -> None:
@@ -1079,27 +1211,30 @@ def cmd_wait(root: Path, args: list[str]) -> None:
             i += 1
     if not names:
         raise ValueError("usage: krill ctl workers wait <name...> [--timeout SECS]")
-    for n in names:
-        wdir, _, _ = load_worker(root, n)
-        _consume_worker_notify(root, wdir, n)
+    wdirs = [load_worker(root, n)[0] for n in names]
 
     deadline = time.monotonic() + float(timeout_secs)
     terminal = {"completed", "failed", "killed", "exited"}
     states: dict[str, dict[str, Any]] = {}
-    while True:
-        all_done = True
-        for n in names:
-            wdir, _, raw_meta = load_worker(root, n)
-            meta = _enrich_live_meta(raw_meta)
-            states[n] = {"meta": meta, "wdir": wdir}
-            if meta.get("state") not in terminal and meta.get("status") not in terminal:
-                all_done = False
-        if all_done or time.monotonic() >= deadline:
-            break
-        time.sleep(0.1)
+    with DirWatcher(wdirs) as watcher:
+        while True:
+            all_done = True
+            for n in names:
+                wdir, _, raw_meta = load_worker(root, n)
+                meta = _enrich_live_meta(raw_meta, wdir=wdir)
+                states[n] = {"meta": meta, "wdir": wdir}
+                if meta.get("state") not in terminal and meta.get("status") not in terminal:
+                    all_done = False
+            if all_done or time.monotonic() >= deadline:
+                break
+            rem = max(0.01, min(0.25, deadline - time.monotonic()))
+            watcher.wait(timeout=rem)
 
+    # Only consume completion notifications for workers that ACTUALLY reached a terminal state!
     for n in names:
-        _consume_worker_notify(root, states[n]["wdir"], n)
+        meta = states[n]["meta"]
+        if meta.get("state") in terminal or meta.get("status") in terminal:
+            _consume_worker_notify(root, states[n]["wdir"], n)
 
     results: list[dict[str, Any]] = []
     for n in names:

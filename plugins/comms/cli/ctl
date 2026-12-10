@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -20,7 +21,7 @@ def main() -> None:
     if cmd == "send" and len(rest) >= 2:
         addr, text = rest[0], " ".join(rest[1:])
         ts = now_ms()
-        out = root / "state" / "outbox" / "cli" / f"{ts:013d}-ctl.json"
+        out = root / "state" / "outbox" / "cli" / f"{ts:013d}-{os.getpid()}-ctl.json"
         atomic_write_json(out, {"id": f"cli-{ts}", "addr": addr, "text": text, "ts_ms": ts})
         print(json.dumps({"delivered": True, "addr": addr}))
     elif cmd == "who":

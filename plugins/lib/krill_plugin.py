@@ -9,17 +9,20 @@ Provides:
 
 from __future__ import annotations
 
+import collections
 import ctypes
 import json
 import os
 import re
 import select
+import selectors
 import sys
 import time
 from pathlib import Path
 from typing import Any, Iterator
 
 _SEQ = 0
+MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
 
 
 def now_ms() -> int:
@@ -31,26 +34,37 @@ def krill_root() -> Path:
     return Path(raw) if raw else Path.cwd()
 
 
-def load_env(root: Path | None = None) -> None:
-    """Load key=value lines from `.env` without overriding existing environment variables."""
-    root = root or krill_root()
-    env_file = Path(os.environ.get("KRILL_ENV_FILE") or (root / ".env"))
+def parse_env_file(env_file: Path) -> dict[str, str]:
+    """Parse key=value lines from a `.env` file into a dict without mutating `os.environ`."""
+    out: dict[str, str] = {}
     if not env_file.is_file():
-        return
+        return out
     for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
             continue
         key, val = line.split("=", 1)
         key = key.strip()
         if not key or not all(c.isupper() or c.isdigit() or c == "_" for c in key):
             continue
-        if key in os.environ:
-            continue
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
-        os.environ[key] = val
+        out[key] = val
+    return out
+
+
+def load_env(root: Path | None = None) -> None:
+    """Load key=value lines from `.env` without overriding existing environment variables."""
+    root = root or krill_root()
+    env_file = Path(os.environ.get("KRILL_ENV_FILE") or (root / ".env"))
+    for key, val in parse_env_file(env_file).items():
+        if key not in os.environ:
+            os.environ[key] = val
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -128,10 +142,11 @@ def push_inbox(root: Path, event: dict[str, Any]) -> Path:
     inbox = root / "state" / "inbox"
     ts_ms = int(event.get("ts_ms") or now_ms())
     event.setdefault("ts_ms", ts_ms)
-    raw_id = str(event.get("id") or f"evt-{ts_ms}-{os.getpid()}-{_SEQ}")
+    pid = os.getpid()
+    raw_id = str(event.get("id") or f"evt-{ts_ms}-{pid}-{_SEQ}")
     event["id"] = raw_id
     stem = "".join(c for c in raw_id if c.isalnum() or c in "-_")[:48]
-    path = inbox / f"{ts_ms:013d}-{_SEQ:06d}-{stem}.json"
+    path = inbox / f"{ts_ms:013d}-{pid}-{_SEQ:06d}-{stem}.json"
     atomic_write_json(path, event)
     return path
 
@@ -162,7 +177,11 @@ def push_signal(
 
 
 def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, Any]]]:
-    """Yield `(path, outbound_dict)` chronologically from `state/outbox/<plugin_name>/`."""
+    """Yield `(path, outbound_dict)` chronologically from `state/outbox/<plugin_name>/`.
+
+    Quarantines persistently corrupt files (>0.5s old) into `.corrupt/` so malformed JSON never
+    triggers an endless stderr spin-loop.
+    """
     outbox = root / "state" / "outbox" / plugin_name
     if not outbox.is_dir():
         return
@@ -175,7 +194,26 @@ def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, 
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
-            print(f"{plugin_name}: skipping corrupt outbox {path.name}: {exc}", file=sys.stderr)
+            try:
+                age = time.time() - path.stat().st_mtime
+            except OSError:
+                age = 1.0
+            if age >= 0.5:
+                print(f"{plugin_name}: quarantining corrupt outbox {path.name}: {exc}", file=sys.stderr, flush=True)
+                corrupt_dir = outbox / ".corrupt"
+                try:
+                    ensure_private_dir(corrupt_dir)
+                    os.replace(path, corrupt_dir / path.name)
+                except OSError:
+                    path.unlink(missing_ok=True)
+            continue
+        if not isinstance(data, dict):
+            corrupt_dir = outbox / ".corrupt"
+            try:
+                ensure_private_dir(corrupt_dir)
+                os.replace(path, corrupt_dir / path.name)
+            except OSError:
+                path.unlink(missing_ok=True)
             continue
         yield path, data
 
@@ -183,23 +221,27 @@ def poll_outbox(root: Path, plugin_name: str) -> Iterator[tuple[Path, dict[str, 
 class DirWatcher:
     """Zero-polling kernel filesystem watcher (`inotify` on Linux, `kqueue` on macOS/BSD).
 
-    Supports explicit `wakeup()` via a self-pipe so signal handlers or sibling threads can
-    unblock `wait()` in sub-millisecond latency without busy loops.
+    Tracks `(dev, ino)` per watched path so recreated files (e.g. SQLite WAL checkpoints or
+    atomic renames) re-attach cleanly without missing events, and uses `selectors.DefaultSelector`
+    instead of `select.select` so file descriptors >= 1024 never busy-spin.
     """
 
     _IN_NONBLOCK = 0o0004000
     _IN_CLOEXEC = 0o2000000
-    _IN_MASK = 0x00000002 | 0x00000008 | 0x00000080 | 0x00000100  # MODIFY|CLOSE_WRITE|MOVED_TO|CREATE
+    _IN_MASK = 0x00000002 | 0x00000008 | 0x00000080 | 0x00000100 | 0x00000400 | 0x00000800  # MODIFY|CLOSE_WRITE|MOVED_TO|CREATE|DELETE_SELF|MOVE_SELF
 
     def __init__(self, paths: list[Path] | None = None) -> None:
         self._closed = False
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
         os.set_blocking(self._wake_w, False)
-        self._watched: dict[Path, int] = {}
+        # path -> (wd_or_fd, st_dev, st_ino)
+        self._watched: dict[Path, tuple[int, int, int]] = {}
+        self._desired: list[Path] = []
         self._inotify_fd: int | None = None
         self._libc: Any = None
         self._kq: Any = None
+        self._sel: selectors.BaseSelector | None = None
         self.backend = "fallback"
 
         if sys.platform.startswith("linux"):
@@ -209,10 +251,15 @@ class DirWatcher:
                 libc.inotify_init1.restype = ctypes.c_int
                 libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
                 libc.inotify_add_watch.restype = ctypes.c_int
+                libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+                libc.inotify_rm_watch.restype = ctypes.c_int
                 fd = libc.inotify_init1(self._IN_NONBLOCK | self._IN_CLOEXEC)
                 if fd >= 0:
                     self._libc = libc
                     self._inotify_fd = fd
+                    self._sel = selectors.DefaultSelector()
+                    self._sel.register(self._inotify_fd, selectors.EVENT_READ)
+                    self._sel.register(self._wake_r, selectors.EVENT_READ)
                     self.backend = "inotify"
             except Exception:
                 pass
@@ -227,20 +274,55 @@ class DirWatcher:
             except Exception:
                 self._kq = None
 
+        if self._sel is None and self._kq is None:
+            self._sel = selectors.DefaultSelector()
+            self._sel.register(self._wake_r, selectors.EVENT_READ)
+
         for p in paths or []:
             self.add(p)
 
+    def _remove_watch(self, path: Path) -> None:
+        prev = self._watched.pop(path, None)
+        if prev is None:
+            return
+        handle, _, _ = prev
+        if self._inotify_fd is not None and self._libc is not None:
+            try:
+                self._libc.inotify_rm_watch(self._inotify_fd, handle)
+            except Exception:
+                pass
+        elif self._kq is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+
+    def _refresh_watches(self) -> None:
+        """Re-attach watches for any registered path that was recreated or replaced (new inode)."""
+        for p in self._desired:
+            self.add(p)
+
     def add(self, path: Path) -> bool:
-        """Register an existing file or directory for kernel change notifications."""
+        """Register (or refresh on inode change) an existing file or directory for kernel notifications."""
         if self._closed:
             return False
         resolved = Path(path)
-        if resolved in self._watched or not resolved.exists():
-            return resolved in self._watched
+        if resolved not in self._desired:
+            self._desired.append(resolved)
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            self._remove_watch(resolved)
+            return False
+        prev = self._watched.get(resolved)
+        if prev is not None and prev[1] == st.st_dev and prev[2] == st.st_ino:
+            return True
+        if prev is not None:
+            self._remove_watch(resolved)
         if self._inotify_fd is not None and self._libc is not None:
             wd = self._libc.inotify_add_watch(self._inotify_fd, os.fsencode(str(resolved)), self._IN_MASK)
             if wd >= 0:
-                self._watched[resolved] = wd
+                self._watched[resolved] = (wd, st.st_dev, st.st_ino)
                 return True
         elif self._kq is not None:
             o_flags = getattr(os, "O_EVTONLY", os.O_RDONLY)
@@ -264,7 +346,7 @@ class DirWatcher:
                     ],
                     0,
                 )
-                self._watched[resolved] = fd
+                self._watched[resolved] = (fd, st.st_dev, st.st_ino)
                 return True
             except OSError:
                 pass
@@ -291,17 +373,7 @@ class DirWatcher:
         """Block until a watched path changes or `wakeup()` fires; returns False on timeout."""
         if self._closed:
             return False
-        if self._inotify_fd is not None:
-            rlist = [self._inotify_fd, self._wake_r]
-            try:
-                ready, _, _ = select.select(rlist, [], [], timeout)
-            except (InterruptedError, ValueError, OSError):
-                return True
-            if not ready:
-                return False
-            for fd in ready:
-                self._drain_fd(fd)
-            return True
+        self._refresh_watches()
         if self._kq is not None:
             try:
                 events = self._kq.control(None, 32, timeout)
@@ -310,15 +382,19 @@ class DirWatcher:
             if not events:
                 return False
             self._drain_fd(self._wake_r)
+            self._refresh_watches()
             return True
-        # Non-Linux/non-BSD fallback
-        step = 0.25 if timeout is None else min(timeout, 0.25)
-        try:
-            ready, _, _ = select.select([self._wake_r], [], [], step)
-        except (InterruptedError, ValueError, OSError):
-            return True
-        if ready:
-            self._drain_fd(self._wake_r)
+        if self._sel is not None:
+            wait_t = timeout if self._inotify_fd is not None else (0.25 if timeout is None else min(timeout, 0.25))
+            try:
+                events = self._sel.select(timeout=wait_t)
+            except (InterruptedError, ValueError, OSError):
+                return True
+            if not events:
+                return False
+            for key, _ in events:
+                self._drain_fd(int(key.fileobj))
+            self._refresh_watches()
             return True
         return False
 
@@ -326,6 +402,12 @@ class DirWatcher:
         if self._closed:
             return
         self._closed = True
+        if self._sel is not None:
+            try:
+                self._sel.close()
+            except OSError:
+                pass
+            self._sel = None
         for fd in (self._wake_r, self._wake_w):
             try:
                 os.close(fd)
@@ -338,9 +420,9 @@ class DirWatcher:
                 pass
             self._inotify_fd = None
         if self._kq is not None:
-            for fd in self._watched.values():
+            for handle, _, _ in self._watched.values():
                 try:
-                    os.close(fd)
+                    os.close(handle)
                 except OSError:
                     pass
             try:
@@ -665,8 +747,18 @@ class CliStreamError(RuntimeError):
         self.stdout_tail = stdout_tail
 
 
-def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator[dict[str, Any]]:
-    """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time."""
+def run_cli_stream(
+    argv: list[str],
+    *,
+    capture_stderr: bool = False,
+    stdin_text: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time.
+
+    When `stdin_text` is provided, pipes it cleanly on a background writer thread (avoiding argv
+    exposure and 128 KiB `E2BIG` limits). Always drains stderr to EOF in a bounded 64 KiB tail
+    so verbose CLIs never hit `SIGPIPE`, and terminates children cleanly on early generator exit.
+    """
     import subprocess
     import threading
 
@@ -674,18 +766,43 @@ def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator
     proc = subprocess.Popen(
         argv,
         cwd=workdir,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE if capture_stderr else None,
         text=True,
         bufsize=1,
     )
-    err_chunks: list[str] = []
+    in_thread = None
+    if stdin_text is not None and proc.stdin is not None:
+        def _feed_stdin() -> None:
+            try:
+                proc.stdin.write(stdin_text)  # type: ignore[union-attr]
+                proc.stdin.flush()  # type: ignore[union-attr]
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+
+        in_thread = threading.Thread(target=_feed_stdin, daemon=True)
+        in_thread.start()
+
+    err_tail: collections.deque[str] = collections.deque()
+    err_bytes = [0]
     err_thread = None
     if capture_stderr and proc.stderr is not None:
         def _drain_err() -> None:
             try:
-                err_chunks.append(proc.stderr.read(65536))  # type: ignore[union-attr]
+                while True:
+                    chunk = proc.stderr.read(4096)  # type: ignore[union-attr]
+                    if not chunk:
+                        break
+                    err_tail.append(chunk)
+                    err_bytes[0] += len(chunk)
+                    while err_bytes[0] > 65536 and len(err_tail) > 1:
+                        err_bytes[0] -= len(err_tail.popleft())
             except OSError:
                 pass
             finally:
@@ -699,6 +816,7 @@ def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator
 
     tail_lines: list[str] = []
     last_error: str | None = None
+    completed_stream = False
     assert proc.stdout is not None
     try:
         for raw_line in proc.stdout:
@@ -717,26 +835,50 @@ def run_cli_stream(argv: list[str], *, capture_stderr: bool = False) -> Iterator
             if isinstance(obj, dict):
                 last_error = extract_error_message(obj) or last_error
                 yield obj
+        completed_stream = True
     finally:
-        proc.stdout.close()
-        rc = proc.wait()
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if not completed_stream and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            rc = proc.returncode if proc.returncode is not None else -1
+        else:
+            rc = proc.wait()
+        if in_thread is not None:
+            in_thread.join(timeout=1.0)
         if err_thread is not None:
             err_thread.join(timeout=1.0)
-    if rc != 0:
+    if completed_stream and rc != 0:
         tail = "\n".join(tail_lines)[-500:]
         if capture_stderr:
-            raise CliStreamError(rc or 1, "".join(err_chunks).strip(), tail)
+            raise CliStreamError(rc or 1, "".join(err_tail)[-65536:].strip(), tail)
         _report_cli_failure(argv, rc, last_error, tail)
         sys.exit(rc or 1)
 
 
-def run_messages_stream(argv: list[str], engine: str, stream: "StreamEmitter") -> tuple[str, str | None, str | None, dict[str, Any] | None]:
+def run_messages_stream(
+    argv: list[str],
+    engine: str,
+    stream: "StreamEmitter",
+    *,
+    stdin_text: str | None = None,
+) -> tuple[str, str | None, str | None, dict[str, Any] | None]:
     """Run a CLI that emits Anthropic-Messages-style NDJSON (claude `stream-json`, grok
     `streaming-messages-json`): relay text deltas to `stream`, surface tool progress, and return
     `(reply_text, session_id, served_model, usage)` from the final `result` event."""
     sid: str | None = None
     result_ev: dict[str, Any] | None = None
-    for ev in run_cli_stream(argv):
+    for ev in run_cli_stream(argv, stdin_text=stdin_text):
         if isinstance(ev.get("session_id"), str):
             sid = ev["session_id"]
         etype = ev.get("type")
@@ -779,15 +921,16 @@ def run_messages_stream(argv: list[str], engine: str, stream: "StreamEmitter") -
     return text, (result_ev.get("session_id") or sid), served, (usage or None)
 
 
-def run_cli(argv: list[str]) -> str:
-    """Run an engine CLI with /dev/null stdin, streaming stderr live to the caller."""
+def run_cli(argv: list[str], *, stdin_text: str | None = None) -> str:
+    """Run an engine CLI (optional stdin text), streaming stderr live to the caller."""
     import subprocess
 
     workdir = os.environ.get("KRILL_WORKDIR") or os.getcwd()
     proc = subprocess.run(
         argv,
         cwd=workdir,
-        stdin=subprocess.DEVNULL,
+        input=stdin_text,
+        stdin=None if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -799,12 +942,22 @@ def run_cli(argv: list[str]) -> str:
 
 
 def first_json_object(text: str, engine: str) -> dict[str, Any]:
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        sys.stderr.write(f"no JSON object in {engine} output\n")
-        sys.exit(1)
-    return json.loads(text[start : end + 1])
+    """Decode the first valid JSON object in `text` (tolerant of leading/trailing logs)."""
+    dec = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start < 0:
+            break
+        try:
+            obj, _ = dec.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
+    sys.stderr.write(f"no JSON object in {engine} output\n")
+    sys.exit(1)
 
 
 def json_lines(text: str) -> Iterator[dict[str, Any]]:
@@ -858,9 +1011,16 @@ class WebSocketClient:
 
         raw = socket.create_connection((host, port), timeout=timeout)
         sock: socket.socket = raw
-        if parsed.scheme == "wss":
-            ctx = ssl.create_default_context()
-            sock = ctx.wrap_socket(raw, server_hostname=host)
+        try:
+            if parsed.scheme == "wss":
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw, server_hostname=host)
+        except Exception:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
 
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
         host_hdr = host if port in (80, 443) else f"{host}:{port}"
@@ -872,12 +1032,16 @@ class WebSocketClient:
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n\r\n"
         ).encode("ascii")
-        sock.sendall(req)
-
         client = cls(sock)
-        header_bytes = client._read_until(b"\r\n\r\n", max_bytes=32768)
+        try:
+            sock.sendall(req)
+            header_bytes = client._read_until(b"\r\n\r\n", max_bytes=32768)
+        except Exception:
+            client.close()
+            raise
         lines = header_bytes.decode("iso-8859-1").split("\r\n")
-        if not lines or "101" not in lines[0]:
+        status_parts = lines[0].split(None, 2) if lines else []
+        if len(status_parts) < 2 or not status_parts[0].startswith("HTTP/") or status_parts[1] != "101":
             client.close()
             raise WebSocketError(f"websocket upgrade rejected: {lines[0] if lines else 'empty'}")
         headers: dict[str, str] = {}
@@ -916,38 +1080,97 @@ class WebSocketClient:
             pass
 
     def recv(self) -> tuple[str, str | bytes] | None:
-        """Read one frame: returns `('text', str)`, `('ping', bytes)`, `('pong', bytes)`,
-        `('close', bytes)`, or `None` on socket timeout."""
+        """Read one logical message (reassembling RFC 6455 fragmented frames) or control frame:
+        returns `('text', str)`, `('binary', bytes)`, `('ping', bytes)`, `('pong', bytes)`,
+        `('close', bytes)`, or `None` on idle socket timeout."""
         import socket
         import struct
 
-        try:
-            head = self._read_exact(2)
-        except socket.timeout:
-            return None
-        b0, b1 = head[0], head[1]
-        opcode = b0 & 0x0F
-        masked = bool(b1 & 0x80)
-        length = b1 & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self._read_exact(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self._read_exact(8))[0]
-        mask_key = self._read_exact(4) if masked else b""
-        payload = bytearray(self._read_exact(length))
-        if masked:
-            for i in range(length):
-                payload[i] ^= mask_key[i & 3]
-        raw = bytes(payload)
-        if opcode == 0x1:
-            return ("text", raw.decode("utf-8", errors="replace"))
-        if opcode == 0x8:
-            return ("close", raw)
-        if opcode == 0x9:
-            return ("ping", raw)
-        if opcode == 0xA:
-            return ("pong", raw)
-        return ("binary", raw)
+        frag_opcode: int | None = None
+        frag_buf = bytearray()
+
+        while True:
+            idle_start = len(self._buf) == 0 and frag_opcode is None
+            try:
+                head = self._read_exact(2, allow_idle_timeout=idle_start)
+            except socket.timeout:
+                if idle_start:
+                    return None
+                raise WebSocketError("websocket timed out mid-frame") from None
+            if head is None:
+                return None
+            b0, b1 = head[0], head[1]
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                ext = self._read_exact(2)
+                assert ext is not None
+                length = struct.unpack("!H", ext)[0]
+            elif length == 127:
+                ext = self._read_exact(8)
+                assert ext is not None
+                length = struct.unpack("!Q", ext)[0]
+            if length > MAX_WS_FRAME_BYTES:
+                raise WebSocketError(f"websocket frame exceeded {MAX_WS_FRAME_BYTES} byte cap")
+            mask_key = self._read_exact(4) if masked else b""
+            assert mask_key is not None
+            body = self._read_exact(length)
+            assert body is not None
+            if masked:
+                payload = bytearray(body)
+                for i in range(length):
+                    payload[i] ^= mask_key[i & 3]
+                raw = bytes(payload)
+            else:
+                raw = body
+
+            # Control frames (close=0x8, ping=0x9, pong=0xA) may arrive interleaved inside fragments.
+            if opcode == 0x8:
+                return ("close", raw)
+            if opcode == 0x9:
+                if frag_opcode is not None:
+                    try:
+                        self.send_pong(raw)
+                    except OSError:
+                        pass
+                    continue
+                return ("ping", raw)
+            if opcode == 0xA:
+                if frag_opcode is not None:
+                    continue
+                return ("pong", raw)
+
+            if opcode in (0x1, 0x2):
+                if fin and frag_opcode is None:
+                    if opcode == 0x1:
+                        return ("text", raw.decode("utf-8", errors="replace"))
+                    return ("binary", raw)
+                frag_opcode = opcode
+                frag_buf.clear()
+                frag_buf.extend(raw)
+                if len(frag_buf) > MAX_WS_FRAME_BYTES:
+                    raise WebSocketError("fragmented websocket message exceeded size cap")
+                continue
+
+            if opcode == 0x0:
+                if frag_opcode is None:
+                    raise WebSocketError("unexpected websocket continuation frame")
+                frag_buf.extend(raw)
+                if len(frag_buf) > MAX_WS_FRAME_BYTES:
+                    raise WebSocketError("fragmented websocket message exceeded size cap")
+                if fin:
+                    done_op = frag_opcode
+                    data = bytes(frag_buf)
+                    frag_opcode = None
+                    frag_buf.clear()
+                    if done_op == 0x1:
+                        return ("text", data.decode("utf-8", errors="replace"))
+                    return ("binary", data)
+                continue
+
+            raise WebSocketError(f"unsupported websocket opcode: {opcode}")
 
     def _send_frame(self, opcode: int, data: bytes) -> None:
         import secrets
@@ -983,9 +1206,16 @@ class WebSocketClient:
                 raise WebSocketError("EOF during websocket handshake")
             self._buf.extend(chunk)
 
-    def _read_exact(self, n: int) -> bytes:
+    def _read_exact(self, n: int, *, allow_idle_timeout: bool = False) -> bytes | None:
+        import socket
+
         while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except socket.timeout:
+                if allow_idle_timeout and len(self._buf) == 0:
+                    return None
+                raise WebSocketError("websocket timed out mid-frame") from None
             if not chunk:
                 raise WebSocketError("websocket closed unexpectedly")
             self._buf.extend(chunk)
