@@ -205,6 +205,7 @@ def route_slack_event(
         "addr": addr,
         "kind": "message",
         "sender": user,
+        "sender_id": user,
         "text": clean_text,
         "ts_ms": int(time.time() * 1000),
         "from_bot": from_bot,
@@ -452,12 +453,16 @@ class SlackApi:
         headers = {"Authorization": f"Bearer {self.bot_token}"}
         return self._request(method, lambda: urllib.request.Request(url, headers=headers, method="GET"))
 
-    def auth_user_id(self) -> str:
+    def auth_info(self) -> tuple[str, str | None]:
         data = self.post("auth.test", {})
         uid = data.get("user_id")
         if not isinstance(uid, str) or not uid:
             raise RuntimeError("auth.test: missing user_id")
-        return uid
+        tid = data.get("team_id")
+        return uid, (tid if isinstance(tid, str) and tid else None)
+
+    def auth_user_id(self) -> str:
+        return self.auth_info()[0]
 
     def open_socket_url(self, app_token: str) -> str:
         data = self.post("apps.connections.open", {}, token=app_token)
@@ -742,6 +747,62 @@ class SlackApi:
         self.post("assistant.threads.setStatus", body)
         return {"ok": True, "channel": channel, "thread_ts": thread_ts, "status": status}
 
+    def start_stream(
+        self,
+        target: SlackTarget,
+        *,
+        chunks: list[dict[str, Any]],
+        task_display_mode: str = "plan",
+        recipient_user_id: str | None = None,
+        recipient_team_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a native Slack streaming message (`chat.startStream`) with typed `chunks`."""
+        body: dict[str, Any] = {
+            "channel": target.channel,
+            "task_display_mode": task_display_mode,
+            "chunks": chunks,
+        }
+        if target.thread_ts:
+            body["thread_ts"] = target.thread_ts
+        if recipient_user_id:
+            body["recipient_user_id"] = recipient_user_id
+        if recipient_team_id:
+            body["recipient_team_id"] = recipient_team_id
+        data = self.post("chat.startStream", body)
+        return {
+            "started": True,
+            "ts": str(data.get("ts") or ""),
+            "channel": str(data.get("channel") or target.channel),
+        }
+
+    def append_stream(
+        self,
+        channel: str,
+        ts: str,
+        *,
+        chunks: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Append typed `chunks` (`plan_update`, `task_update`, `markdown_text`) to an active stream."""
+        data = self.post("chat.appendStream", {"channel": channel, "ts": ts, "chunks": chunks})
+        return {"appended": True, "ts": str(data.get("ts") or ts), "channel": channel}
+
+    def stop_stream(
+        self,
+        channel: str,
+        ts: str,
+        *,
+        chunks: list[dict[str, Any]] | None = None,
+        blocks: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Finalize an active native Slack stream (`chat.stopStream`)."""
+        body: dict[str, Any] = {"channel": channel, "ts": ts}
+        if chunks:
+            body["chunks"] = chunks
+        if blocks:
+            body["blocks"] = blocks
+        data = self.post("chat.stopStream", body)
+        return {"stopped": True, "ts": str(data.get("ts") or ts), "channel": channel}
+
     def send_rendered(self, target: SlackTarget, text: str) -> dict[str, Any]:
         if is_silence_text(text):
             return {"posted": False}
@@ -915,6 +976,489 @@ class SlackApi:
             for msg in self.scheduled_messages(channel)
             if str(msg.get("id") or "").strip()
         ]
+
+
+MAX_STREAM_MARKDOWN_CHARS = 11_500
+MAX_STREAM_TASKS = 50
+MAX_STREAM_DURATION_SECS = 540.0
+_VALID_TASK_STATUSES = frozenset({"pending", "in_progress", "complete", "error"})
+_STREAM_FALLBACK_ERRORS = frozenset({
+    "invalid_thread_ts",
+    "channel_type_not_supported",
+    "missing_recipient_user_id",
+    "missing_recipient_team_id",
+    "unknown_method",
+    "missing_scope",
+    "not_allowed_token_type",
+    "invalid_chunks",
+    "message_not_in_streaming_state",
+    "streaming_mode_mismatch",
+    "cannot_provide_both_markdown_text_and_chunks",
+    "msg_too_long",
+    "enterprise_is_restricted",
+    "invalid_arguments",
+})
+
+
+def _normalize_progress(progress: dict[str, Any] | None) -> tuple[str | None, list[dict[str, str]]]:
+    """Validate and bound a `TurnProgress` payload into `(title, tasks)` ready for Slack."""
+    if not isinstance(progress, dict):
+        return None, []
+    raw_tasks = progress.get("tasks")
+    tasks: list[dict[str, str]] = []
+    if isinstance(raw_tasks, list):
+        overflow = 0
+        seen: set[str] = set()
+        for idx, item in enumerate(raw_tasks):
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or f"task_{idx + 1}").strip()[:64]
+            title = " ".join(str(item.get("title") or "").split())[:150]
+            if not tid or not title or tid in seen:
+                continue
+            status = str(item.get("status") or "in_progress").strip().lower()
+            if status not in _VALID_TASK_STATUSES:
+                status = "in_progress"
+            if len(tasks) >= MAX_STREAM_TASKS - 1 and len(raw_tasks) > MAX_STREAM_TASKS:
+                overflow += 1
+                continue
+            seen.add(tid)
+            entry: dict[str, str] = {"id": tid, "title": title, "status": status}
+            for opt in ("details", "output"):
+                val = item.get(opt)
+                if isinstance(val, str) and val.strip():
+                    entry[opt] = val.strip()[:2000]
+            tasks.append(entry)
+        if overflow > 0:
+            tasks.append({
+                "id": "krill_more",
+                "title": f"+{overflow} more step{'s' if overflow != 1 else ''}",
+                "status": "complete" if all(t["status"] == "complete" for t in tasks) else "in_progress",
+            })
+    raw_title = progress.get("title")
+    title_str = " ".join(str(raw_title).split())[:150] if isinstance(raw_title, str) and raw_title.strip() else None
+    if not title_str and tasks:
+        done = sum(1 for t in tasks if t["status"] == "complete")
+        title_str = f"{done}/{len(tasks)} complete"
+    return title_str, tasks
+
+
+def build_plan_block(progress: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Build a static Slack Block Kit `plan` block (used outside native threads, e.g. top-level DMs)."""
+    title, tasks = _normalize_progress(progress)
+    if not tasks:
+        return None
+    return {
+        "type": "plan",
+        "title": title or f"{sum(1 for t in tasks if t['status'] == 'complete')}/{len(tasks)} complete",
+        "tasks": [
+            {"task_id": t["id"], "title": t["title"], "status": t["status"]}
+            for t in tasks[:MAX_STREAM_TASKS]
+        ],
+    }
+
+
+class SlackStreamSession:
+    """Delivers one turn's progressive updates to Slack using native `chat.*Stream` plan cards.
+
+    Automatically reconciles append-only deltas (`plan_update`, `task_update`, `markdown_text`),
+    guards Slack's 10-minute / 12k-char / 50-task stream limits, and falls back seamlessly to
+    `chat.postMessage`/`chat.update` (with static `plan` blocks where supported) for top-level
+    DMs, oversized file attachments, or workspaces/channels where streaming is unavailable.
+    """
+
+    def __init__(
+        self,
+        api: SlackApi,
+        target: SlackTarget,
+        *,
+        recipient_user_id: str | None = None,
+        recipient_team_id: str | None = None,
+        native_enabled: bool = True,
+    ) -> None:
+        self.api = api
+        self.target = target
+        self.recipient_user_id = recipient_user_id if (recipient_user_id or "").startswith(("U", "W")) else None
+        self.recipient_team_id = recipient_team_id or None
+        is_dm = target.channel.startswith("D")
+        can_native = (
+            native_enabled
+            and bool(target.thread_ts)
+            and (is_dm or (bool(self.recipient_user_id) and bool(self.recipient_team_id)))
+        )
+        self.mode: str = "native" if can_native else "draft"
+        self.ts: str | None = None
+        self._started_at: float = 0.0
+        self._plan_title: str | None = None
+        self._tasks: dict[str, dict[str, str]] = {}
+        self._last_source_text: str = ""
+        self._md_sent: int = 0
+        self._last_draft_sig: str = ""
+        self._plan_blocks_supported: bool = True
+
+    def _stage_progress_chunks(
+        self,
+        progress: dict[str, Any] | None,
+        *,
+        finalize: bool = False,
+        failed: bool = False,
+    ) -> tuple[list[dict[str, Any]], str | None, dict[str, dict[str, str]]]:
+        """Compute minimal delta `plan_update` + `task_update` chunks without mutating self."""
+        next_title = self._plan_title
+        next_tasks = {k: dict(v) for k, v in self._tasks.items()}
+        chunks: list[dict[str, Any]] = []
+        terminal = "error" if failed else "complete"
+
+        in_title, in_tasks = _normalize_progress(progress)
+        if in_tasks:
+            seen_ids: set[str] = set()
+            for task in in_tasks:
+                tid = task["id"]
+                seen_ids.add(tid)
+                prev = next_tasks.get(tid)
+                status = terminal if (finalize and task["status"] in ("pending", "in_progress")) else task["status"]
+                upd: dict[str, Any] = {
+                    "type": "task_update",
+                    "id": tid,
+                    "title": task["title"],
+                    "status": status,
+                }
+                field_changed = False
+                next_row: dict[str, str] = {
+                    "title": task["title"],
+                    "status": status,
+                    "details": prev["details"] if prev else "",
+                    "output": prev["output"] if prev else "",
+                }
+                for opt in ("details", "output"):
+                    inc = task.get(opt, "")
+                    prev_val = next_row[opt]
+                    if inc and inc != prev_val:
+                        delta = inc[len(prev_val):] if inc.startswith(prev_val) else (f" · {inc}" if prev_val else inc)
+                        if delta:
+                            upd[opt] = delta
+                            next_row[opt] = (prev_val + delta) if not inc.startswith(prev_val) else inc
+                            field_changed = True
+                if prev is None or prev["title"] != task["title"] or prev["status"] != status or field_changed:
+                    chunks.append(upd)
+                next_tasks[tid] = next_row
+
+            # Close out any previously emitted row omitted from the latest snapshot.
+            for old_id, old_row in list(next_tasks.items()):
+                if old_id not in seen_ids and old_row["status"] in ("pending", "in_progress"):
+                    old_row["status"] = terminal
+                    chunks.append({
+                        "type": "task_update",
+                        "id": old_id,
+                        "title": old_row["title"],
+                        "status": terminal,
+                    })
+
+        if finalize and next_tasks:
+            for tid, row in next_tasks.items():
+                if row["status"] in ("pending", "in_progress"):
+                    row["status"] = terminal
+                    chunks.append({
+                        "type": "task_update",
+                        "id": tid,
+                        "title": row["title"],
+                        "status": terminal,
+                    })
+
+        desired_title: str | None = None
+        if finalize and next_tasks:
+            done = sum(1 for r in next_tasks.values() if r["status"] == "complete")
+            desired_title = "Failed" if failed else f"{done}/{len(next_tasks)} complete"
+        elif in_title:
+            desired_title = in_title
+        if desired_title and desired_title != next_title:
+            chunks.insert(0, {"type": "plan_update", "title": desired_title})
+            next_title = desired_title
+
+        return chunks, next_title, next_tasks
+
+    def _stage_text_delta(self, text: str) -> tuple[str, bool, str, int]:
+        """Return `(delta, overflowed, next_source_text, next_md_sent)` for append-only `markdown_text`."""
+        if not text or is_silence_text(text):
+            return "", False, self._last_source_text, self._md_sent
+        if self._md_sent == 0:
+            delta = text
+        elif text.startswith(self._last_source_text):
+            delta = text[len(self._last_source_text):]
+        else:
+            delta = "\n\n" + text
+        if not delta:
+            return "", False, text, self._md_sent
+        if self._md_sent + len(delta) > MAX_STREAM_MARKDOWN_CHARS:
+            return "", True, self._last_source_text, self._md_sent
+        return delta, False, text, self._md_sent + len(delta)
+
+    def _commit(
+        self,
+        title: str | None,
+        tasks: dict[str, dict[str, str]],
+        source_text: str,
+        md_sent: int,
+    ) -> None:
+        self._plan_title = title
+        self._tasks = tasks
+        self._last_source_text = source_text
+        self._md_sent = md_sent
+
+    def _abort_open_message(self) -> None:
+        if not self.ts:
+            return
+        ts = self.ts
+        self.ts = None
+        if self.mode == "native":
+            try:
+                self.api.stop_stream(self.target.channel, ts)
+            except Exception:
+                pass
+        try:
+            self.api.delete_message(self.target.channel, ts)
+        except Exception:
+            pass
+
+    def _deliver_draft(
+        self,
+        text: str,
+        progress: dict[str, Any] | None,
+        *,
+        partial: bool,
+        failed: bool = False,
+    ) -> None:
+        if is_silence_text(text) and not partial:
+            self._abort_open_message()
+            return
+        plan_blk = build_plan_block(progress) if self._plan_blocks_supported else None
+        if plan_blk is not None and not partial:
+            for t in plan_blk["tasks"]:
+                if t["status"] in ("pending", "in_progress"):
+                    t["status"] = "error" if failed else "complete"
+            done = sum(1 for t in plan_blk["tasks"] if t["status"] == "complete")
+            plan_blk["title"] = "Failed" if failed else f"{done}/{len(plan_blk['tasks'])} complete"
+
+        has_text = bool(text) and not is_silence_text(text)
+        post_plan = plan_post(text) if has_text else {"kind": "empty"}
+        is_file_attach = post_plan["kind"] == "file_attach"
+        sig = json.dumps({"p": plan_blk, "t": text if has_text else "", "partial": partial}, sort_keys=True)
+        if partial and sig == self._last_draft_sig:
+            return
+
+        if plan_blk is not None and not is_file_attach and (not has_text or len(text) <= MAX_STREAM_MARKDOWN_CHARS):
+            blocks: list[dict[str, Any]] = [plan_blk]
+            if has_text:
+                md_text = text if not partial else (text[: MAX_SLACK_TEXT - 4].rstrip() + " …" if len(text) > MAX_SLACK_TEXT - 4 else text)
+                blocks.append({"type": "markdown", "text": md_text})
+            fallback = to_slack_mrkdwn(text)[:MAX_SLACK_TEXT] if has_text else plan_blk["title"]
+            try:
+                if self.ts:
+                    self.api.update_message(self.target.channel, self.ts, fallback, blocks=blocks)
+                else:
+                    res = self.api.post_rich(self.target, fallback, blocks=blocks)
+                    if res.get("ts"):
+                        self.ts = str(res["ts"])
+                self._last_draft_sig = sig
+                if not partial:
+                    self.ts = None
+                return
+            except SlackApiError as exc:
+                if exc.code in ("invalid_blocks", "invalid_blocks_format"):
+                    self._plan_blocks_supported = False
+                elif exc.code in ("message_not_found", "cant_update_message") and not partial:
+                    self.ts = None
+                    self.api.send_rendered(self.target, text)
+                    return
+                else:
+                    raise
+
+        if plan_blk is not None and is_file_attach and not partial:
+            # Finalize the plan card with a concise lead, then attach the full markdown file.
+            lead = str(post_plan.get("lead") or "Full output attached:")
+            blocks = [plan_blk, {"type": "markdown", "text": lead[:MAX_SLACK_TEXT]}]
+            try:
+                if self.ts:
+                    self.api.update_message(self.target.channel, self.ts, lead, blocks=blocks)
+                    self.ts = None
+                else:
+                    self.api.post_rich(self.target, lead, blocks=blocks)
+                stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d-%H-%M-%S")
+                self.api.upload_text_file(
+                    self.target.channel,
+                    self.target.thread_ts,
+                    f"reply-{stamp}.md",
+                    str(post_plan.get("full") or text),
+                    "Full output attached:",
+                )
+                return
+            except SlackApiError as exc:
+                if exc.code in ("invalid_blocks", "invalid_blocks_format"):
+                    self._plan_blocks_supported = False
+                else:
+                    raise
+
+        # Classic mrkdwn / chunk / file-attach path
+        if partial:
+            if not has_text:
+                return
+            if self.ts:
+                self.api.update_rendered(self.target, self.ts, text, partial=True)
+            else:
+                res = self.api.send_partial_rendered(self.target, text)
+                if res.get("ts"):
+                    self.ts = str(res["ts"])
+            self._last_draft_sig = sig
+        else:
+            if self.ts:
+                try:
+                    self.api.update_rendered(self.target, self.ts, text, partial=False)
+                except SlackApiError as exc:
+                    if exc.code in ("message_not_found", "cant_update_message"):
+                        self.api.send_rendered(self.target, text)
+                    else:
+                        raise
+                self.ts = None
+            else:
+                self.api.send_rendered(self.target, text)
+
+    def push(
+        self,
+        text: str,
+        progress: dict[str, Any] | None = None,
+        *,
+        partial: bool,
+        failed: bool = False,
+    ) -> None:
+        """Process one streamed partial or final outbox message for this turn."""
+        if self.mode != "native":
+            self._deliver_draft(text, progress, partial=partial, failed=failed)
+            return
+
+        if partial:
+            # Close before Slack's 10-minute stream cap so tasks never auto-error.
+            if self.ts and (time.monotonic() - self._started_at) >= MAX_STREAM_DURATION_SECS:
+                fin_chunks, next_title, next_tasks = self._stage_progress_chunks(progress, finalize=True, failed=False)
+                try:
+                    self.api.stop_stream(self.target.channel, self.ts, chunks=fin_chunks or None)
+                except Exception:
+                    pass
+                self._commit(next_title, next_tasks, self._last_source_text, self._md_sent)
+                self.ts = None
+                self.mode = "draft"
+                return
+
+            prog_chunks, next_title, next_tasks = self._stage_progress_chunks(progress, finalize=False)
+            delta, overflowed, next_src, next_sent = self._stage_text_delta(text)
+            chunks = list(prog_chunks)
+            if delta and not overflowed:
+                chunks.append({"type": "markdown_text", "text": delta})
+            if not chunks:
+                return
+            if self.ts is None:
+                try:
+                    res = self.api.start_stream(
+                        self.target,
+                        chunks=chunks,
+                        task_display_mode="plan",
+                        recipient_user_id=self.recipient_user_id,
+                        recipient_team_id=self.recipient_team_id,
+                    )
+                except SlackApiError as exc:
+                    if exc.code in _STREAM_FALLBACK_ERRORS:
+                        self.mode = "draft"
+                        self._deliver_draft(text, progress, partial=True, failed=failed)
+                        return
+                    raise
+                if res.get("ts"):
+                    self.ts = str(res["ts"])
+                    self._started_at = time.monotonic()
+                    self._commit(next_title, next_tasks, next_src, next_sent)
+            else:
+                try:
+                    self.api.append_stream(self.target.channel, self.ts, chunks=chunks)
+                    self._commit(next_title, next_tasks, next_src, next_sent)
+                except SlackApiError as exc:
+                    if exc.code in _STREAM_FALLBACK_ERRORS:
+                        self.ts = None
+                        self.mode = "draft"
+                    else:
+                        raise
+            return
+
+        # Final delivery (`partial=False`) in native mode
+        if is_silence_text(text):
+            self._abort_open_message()
+            return
+
+        post_plan = plan_post(text)
+        is_file_attach = post_plan["kind"] == "file_attach"
+        prog_chunks, next_title, next_tasks = self._stage_progress_chunks(
+            progress, finalize=True, failed=failed
+        )
+        delta, overflowed, next_src, next_sent = self._stage_text_delta(text)
+
+        if self.ts is not None:
+            ts = self.ts
+            if is_file_attach or overflowed:
+                try:
+                    self.api.stop_stream(self.target.channel, ts, chunks=prog_chunks or None)
+                except SlackApiError as exc:
+                    if exc.code not in _STREAM_FALLBACK_ERRORS:
+                        raise
+                self.ts = None
+                self.api.send_rendered(self.target, text)
+                return
+            final_chunks = list(prog_chunks)
+            if delta:
+                final_chunks.append({"type": "markdown_text", "text": delta})
+            try:
+                self.api.stop_stream(self.target.channel, ts, chunks=final_chunks or None)
+                self._commit(next_title, next_tasks, next_src, next_sent)
+                self.ts = None
+                return
+            except SlackApiError as exc:
+                if exc.code in _STREAM_FALLBACK_ERRORS:
+                    self.ts = None
+                    if delta or self._md_sent == 0:
+                        self.api.send_rendered(self.target, text)
+                    return
+                raise
+
+        # No stream was opened yet (fast turn): open+stop native stream if we have progress tasks!
+        if next_tasks and not is_file_attach and not overflowed:
+            chunks = list(prog_chunks)
+            if delta:
+                chunks.append({"type": "markdown_text", "text": delta})
+            try:
+                res = self.api.start_stream(
+                    self.target,
+                    chunks=chunks,
+                    task_display_mode="plan",
+                    recipient_user_id=self.recipient_user_id,
+                    recipient_team_id=self.recipient_team_id,
+                )
+            except SlackApiError as exc:
+                if exc.code in _STREAM_FALLBACK_ERRORS:
+                    self.mode = "draft"
+                    self._deliver_draft(text, progress, partial=False, failed=failed)
+                    return
+                raise
+            started_ts = str(res.get("ts") or "")
+            self._commit(next_title, next_tasks, next_src, next_sent)
+            if started_ts:
+                try:
+                    self.api.stop_stream(self.target.channel, started_ts)
+                except SlackApiError as exc:
+                    if exc.code not in _STREAM_FALLBACK_ERRORS:
+                        raise
+            return
+
+        if next_tasks:
+            self.mode = "draft"
+            self._deliver_draft(text, progress, partial=False, failed=failed)
+        else:
+            self.api.send_rendered(self.target, text)
 
 
 class Lease:

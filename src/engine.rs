@@ -6,7 +6,7 @@
 
 use crate::api_engine::{ApiEngine, ApiProtocol};
 use crate::error::{Error, Result};
-use crate::store::{find_plugin, signal_pgid, Layout, PluginKind};
+use crate::store::{find_plugin, signal_pgid, Layout, PluginKind, TurnProgress};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fmt;
@@ -27,6 +27,9 @@ const TIMEOUT_STDERR_GRACE: Duration = Duration::from_millis(120);
 
 /// Callback invoked with cumulative visible text while an engine streams a reply.
 pub type StreamCallback<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// Callback invoked with structured task/plan progress snapshots during a turn.
+pub type ProgressCallback<'a> = &'a (dyn Fn(&TurnProgress) + Send + Sync);
 
 /// Asynchronous mid-turn control signal polled between tool-loop steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +66,8 @@ pub struct TurnRequest<'a> {
     pub env: &'a [(String, String)],
     /// Optional progressive streaming callback for cumulative visible text deltas.
     pub on_delta: Option<StreamCallback<'a>>,
+    /// Optional structured progress callback for live task/plan snapshots.
+    pub on_progress: Option<ProgressCallback<'a>>,
     /// Optional mid-turn interrupt callback polled between tool-loop steps.
     pub poll_interrupt: Option<InterruptCallback<'a>>,
 }
@@ -75,6 +80,7 @@ impl fmt::Debug for TurnRequest<'_> {
             .field("session_id", &self.session_id)
             .field("workdir", &self.workdir)
             .field("streaming", &self.on_delta.is_some())
+            .field("progress", &self.on_progress.is_some())
             .field("interruptible", &self.poll_interrupt.is_some())
             .finish()
     }
@@ -249,7 +255,7 @@ impl Engine for PluginEngine {
         if let Some(sid) = req.session_id {
             env.push(("KRILL_SESSION_ID".into(), sid.to_string()));
         }
-        if req.on_delta.is_some() {
+        if req.on_delta.is_some() || req.on_progress.is_some() {
             env.push(("KRILL_STREAM".into(), "1".into()));
         }
         let stdin_owned = match req.system {
@@ -452,7 +458,7 @@ fn terminate_process_group(child: &mut std::process::Child) {
 }
 
 /// Spawn one engine plugin turn in `req.workdir`, honoring `req.poll_interrupt` (cancel) and relaying
-/// streamed `{"partial": ...}` stdout lines to `req.on_delta` when present.
+/// streamed `{"partial": ...}` and `{"progress": ...}` stdout lines to `req.on_delta` / `req.on_progress`.
 fn run_subprocess(
     program: &Path,
     args: &[String],
@@ -461,7 +467,12 @@ fn run_subprocess(
     timeout: Duration,
     req: &TurnRequest<'_>,
 ) -> Result<String> {
-    let (workdir, poll_interrupt, on_partial) = (req.workdir, req.poll_interrupt, req.on_delta);
+    let (workdir, poll_interrupt, on_partial, on_progress) = (
+        req.workdir,
+        req.poll_interrupt,
+        req.on_delta,
+        req.on_progress,
+    );
     std::fs::create_dir_all(workdir)
         .map_err(|err| Error::io(format!("creating workdir {}", workdir.display()), err))?;
 
@@ -484,17 +495,17 @@ fn run_subprocess(
 
     let out_buf = Arc::new(Mutex::new(VecDeque::new()));
     let err_buf = Arc::new(Mutex::new(VecDeque::new()));
-    let (partial_tx, partial_rx) = mpsc::channel::<String>();
+    let (stream_tx, stream_rx) = mpsc::channel::<PluginStreamEvent>();
     let stdout_pipe = child.stdout.take().expect("stdout piped");
-    let out_handle = if on_partial.is_some() {
+    let out_handle = if on_partial.is_some() || on_progress.is_some() {
         drain_lines_with_partials(
             stdout_pipe,
             STDOUT_CAP_BYTES,
             Arc::clone(&out_buf),
-            partial_tx,
+            stream_tx,
         )
     } else {
-        drop(partial_tx);
+        drop(stream_tx);
         drain_capped(stdout_pipe, STDOUT_CAP_BYTES, Arc::clone(&out_buf))
     };
     let err_handle = drain_capped(
@@ -502,18 +513,27 @@ fn run_subprocess(
         STDERR_CAP_BYTES,
         Arc::clone(&err_buf),
     );
-    let forward_partials = || {
-        if let Some(cb) = on_partial {
-            if let Some(latest) = partial_rx.try_iter().last() {
-                cb(&latest);
+    let forward_stream = || {
+        let mut latest_partial: Option<String> = None;
+        let mut latest_progress: Option<TurnProgress> = None;
+        for ev in stream_rx.try_iter() {
+            match ev {
+                PluginStreamEvent::Partial(text) => latest_partial = Some(text),
+                PluginStreamEvent::Progress(prog) => latest_progress = Some(prog),
             }
+        }
+        if let (Some(cb), Some(prog)) = (on_progress, latest_progress) {
+            cb(&prog);
+        }
+        if let (Some(cb), Some(text)) = (on_partial, latest_partial) {
+            cb(&text);
         }
     };
 
     let deadline = Instant::now() + timeout;
     let mut poll_ms = 1u64;
     let status = loop {
-        forward_partials();
+        forward_stream();
         match child
             .try_wait()
             .map_err(|err| Error::msg(format!("waiting on {}: {err}", program.display())))?
@@ -553,6 +573,7 @@ fn run_subprocess(
     if err_handle.is_finished() {
         let _ = err_handle.join();
     }
+    forward_stream();
 
     let stdout = read_ring(&out_buf);
     let stderr = read_ring(&err_buf);
@@ -613,14 +634,20 @@ fn drain_capped<R: Read + Send + 'static>(
     })
 }
 
-/// Line-oriented stdout drain for streaming plugins: `{"partial": "..."}` lines (without a
-/// `"response"` field) are forwarded through `partials` (and kept out of the final output buffer);
-/// every other line is buffered in O(1) amortized ring storage with a hard line-length bound.
+enum PluginStreamEvent {
+    Partial(String),
+    Progress(TurnProgress),
+}
+
+/// Line-oriented stdout drain for streaming plugins: `{"partial": "..."}` and
+/// `{"progress": {...}}` lines (without a `"response"` field) are forwarded through `events`
+/// (and kept out of the final output buffer); every other line is buffered in O(1) amortized
+/// ring storage with a hard line-length bound.
 fn drain_lines_with_partials<R: Read + Send + 'static>(
     reader: R,
     cap: usize,
     sink: Arc<Mutex<VecDeque<u8>>>,
-    partials: mpsc::Sender<String>,
+    events: mpsc::Sender<PluginStreamEvent>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
@@ -637,16 +664,28 @@ fn drain_lines_with_partials<R: Read + Send + 'static>(
                         .iter()
                         .position(|b| !b.is_ascii_whitespace())
                         .map_or(&line[..], |i| &line[i..]);
-                    if trimmed_start.starts_with(b"{")
-                        && trimmed_start
+                    let maybe_stream_json = trimmed_start.starts_with(b"{")
+                        && (trimmed_start
                             .windows(b"\"partial\"".len())
                             .any(|w| w == b"\"partial\"")
-                    {
+                            || trimmed_start
+                                .windows(b"\"progress\"".len())
+                                .any(|w| w == b"\"progress\""));
+                    if maybe_stream_json {
                         if let Ok(v) = serde_json::from_slice::<Value>(trimmed_start) {
                             if v.get("response").is_none() {
                                 if let Some(text) = v.get("partial").and_then(Value::as_str) {
-                                    let _ = partials.send(text.to_string());
+                                    let _ =
+                                        events.send(PluginStreamEvent::Partial(text.to_string()));
                                     continue;
+                                }
+                                if let Some(prog_val) = v.get("progress") {
+                                    if let Ok(prog) =
+                                        serde_json::from_value::<TurnProgress>(prog_val.clone())
+                                    {
+                                        let _ = events.send(PluginStreamEvent::Progress(prog));
+                                        continue;
+                                    }
                                 }
                             }
                         }

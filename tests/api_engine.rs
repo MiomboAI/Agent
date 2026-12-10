@@ -256,6 +256,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
             workdir: &dir,
             env: &[("KRILL_ADDR".into(), "sim:dm:D1".into())],
             on_delta: Some(&cb as StreamCallback<'_>),
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("turn 1");
@@ -280,6 +281,7 @@ fn openai_sse_runs_parallel_bash_and_in_process_ctl_fast_path_and_resumes() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("turn 2");
@@ -402,6 +404,7 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
             workdir: &dir,
             env: &[],
             on_delta: Some(&cb as StreamCallback<'_>),
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("anthropic turn");
@@ -533,6 +536,7 @@ fn sse_tools_malformed_json_retry_and_stream_error_handling() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("turn with 429 retry + malformed json recovery");
@@ -547,6 +551,7 @@ fn sse_tools_malformed_json_retry_and_stream_error_handling() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect_err("inline SSE error must return Err");
@@ -675,6 +680,7 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: Some(&steer_cb as InterruptCallback<'_>),
         })
         .expect("steered turn");
@@ -711,6 +717,7 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: Some(&cancel_cb as InterruptCallback<'_>),
         })
         .expect("cancelled turn");
@@ -980,6 +987,7 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: Some(&entry_steer as InterruptCallback<'_>),
         })
         .expect("graceful budget stop must succeed");
@@ -1007,6 +1015,7 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("turn 2 recovers from premature EOF");
@@ -1082,6 +1091,7 @@ fn cancel_interrupts_running_bash_promptly_and_low_water_trim_archives_old_turns
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: Some(&cancel_after as InterruptCallback<'_>),
         })
         .expect("cancelled turn");
@@ -1114,6 +1124,7 @@ fn cancel_interrupts_running_bash_promptly_and_low_water_trim_archives_old_turns
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("trimmed turn");
@@ -1257,6 +1268,7 @@ fn max_tokens_reasoning_recovery_and_reactive_context_overflow_trim() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("max_tokens recovery must succeed");
@@ -1291,6 +1303,7 @@ fn max_tokens_reasoning_recovery_and_reactive_context_overflow_trim() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("reactive overflow trim must succeed");
@@ -1416,6 +1429,7 @@ fn view_image_multimodal_openai_anthropic_and_vision_fallback() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("openai view_image + fallback");
@@ -1506,6 +1520,7 @@ fn view_image_multimodal_openai_anthropic_and_vision_fallback() {
             workdir: &adir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("anthropic view_image");
@@ -1597,6 +1612,7 @@ fn resource_budget_clock_appended_only_on_longer_turns() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("budget clock turn");
@@ -1785,6 +1801,7 @@ fn view_image_auto_downscales_oversized_png_over_4mb() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("oversized view_image turn");
@@ -1883,6 +1900,7 @@ fn openai_chunked_sse_reuses_keepalive_tcp_connection() {
                 workdir: &dir,
                 env: &[],
                 on_delta: None,
+                on_progress: None,
                 poll_interrupt: None,
             })
             .expect("keepalive turn");
@@ -1946,6 +1964,7 @@ fn max_tokens_text_continuation_preserves_prefix_and_streams_seamlessly() {
             workdir: &dir,
             env: &[],
             on_delta: Some(&cb as StreamCallback<'_>),
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("max_tokens continuation");
@@ -2082,6 +2101,7 @@ fn anthropic_thinking_blocks_is_error_and_max_tokens_tail_handoff() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("anthropic thinking turn");
@@ -2162,6 +2182,7 @@ fn multi_image_400_evicts_older_images_without_disabling_vision() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("multi-image recovery");
@@ -2248,6 +2269,7 @@ fn openai_compat_negotiates_max_completion_tokens_effort_and_tool_choice_fallbac
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("compat turn");
@@ -2324,6 +2346,7 @@ fn mid_stream_chunked_drop_retries_and_cancel_aborts_sse_mid_stream() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("mid-stream chunk drop must retry cleanly");
@@ -2345,6 +2368,7 @@ fn mid_stream_chunked_drop_retries_and_cancel_aborts_sse_mid_stream() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: Some(&cancel_after as InterruptCallback<'_>),
         })
         .expect("cancelled mid-SSE turn");
@@ -2425,6 +2449,7 @@ fn sse_streaming_only_polls_cancel_mask_and_never_drops_buffered_trailing_steer(
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: Some(&cb as InterruptCallback<'_>),
         })
         .expect("turn succeeds");
@@ -2526,6 +2551,7 @@ fn mid_sse_turn_deadline_routes_to_graceful_wrap_up() {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         })
         .expect("deadline must wrap up cleanly, not return Err(cancelled)");
@@ -2533,5 +2559,98 @@ fn mid_sse_turn_deadline_routes_to_graceful_wrap_up() {
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 
     server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_engine_emits_structured_tool_progress_and_redacts_secrets() {
+    use krill::engine::ProgressCallback;
+    use krill::store::{TaskStatus, TurnProgress};
+
+    let dir = temp_dir("progress");
+    let layout = Layout::new(dir.clone());
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let (base_url, _recorded, server) = spawn_mock_http(
+        2,
+        Box::new(move |_path, _headers, _body| {
+            let n = step_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                MockReply::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": r#"{"command":"API_KEY=supersecret123 echo hi"}"#
+                                    }
+                                },
+                                {
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": r#"{"command":"echo ok"}"#
+                                    }
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                }))
+            } else {
+                MockReply::Json(json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "Done tracing."},
+                        "finish_reason": "stop"
+                    }]
+                }))
+            }
+        }),
+    );
+
+    let cfg = ApiConfig::new(ApiProtocol::OpenAi, base_url, "k", "m", layout);
+    let engine = ApiEngine::new(cfg);
+    let snapshots = Arc::new(Mutex::new(Vec::<TurnProgress>::new()));
+    let snaps_cb = Arc::clone(&snapshots);
+    let prog_cb = move |p: &TurnProgress| {
+        snaps_cb.lock().expect("lock").push(p.clone());
+    };
+
+    let res = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Run checks",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            on_progress: Some(&prog_cb as ProgressCallback<'_>),
+            poll_interrupt: None,
+        })
+        .expect("turn ok");
+    assert_eq!(res.response, "Done tracing.");
+    server.join().expect("server");
+
+    let snaps = snapshots.lock().expect("lock");
+    assert_eq!(snaps.len(), 2, "expected pre-tool and post-tool snapshots");
+    assert_eq!(snaps[0].tasks.len(), 2);
+    assert_eq!(snaps[0].tasks[0].status, TaskStatus::InProgress);
+    assert!(
+        !snaps[0].tasks[0].title.contains("supersecret123"),
+        "secret must not appear in progress title: {}",
+        snaps[0].tasks[0].title
+    );
+    assert_eq!(snaps[1].title.as_deref(), Some("2/2 complete"));
+    assert!(snaps[1]
+        .tasks
+        .iter()
+        .all(|t| t.status == TaskStatus::Complete));
+
     let _ = fs::remove_dir_all(&dir);
 }

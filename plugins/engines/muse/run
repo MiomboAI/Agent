@@ -4,6 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 from krill_plugin import (
+    ProgressTracker,
     StreamEmitter,
     emit_progress,
     emit_turn,
@@ -29,6 +30,8 @@ completed = False
 last_error = None
 usage_acc: dict = {}
 live = StreamEmitter()
+tracker = ProgressTracker(enabled=live.enabled)
+last_tool_id: str | None = None
 with prompt_file(prompt) as pfile:
     argv = [cfg["binary"], "exec", "--json", "--yolo", "--model", model]
     if effort:
@@ -55,6 +58,12 @@ with prompt_file(prompt) as pfile:
         elif ptype == "tool.call.started" and payload.get("name"):
             live.reset()
             emit_progress(f"tool: {payload['name']}")
+            tid = payload.get("id") or payload.get("call_id") or payload.get("tool_call_id")
+            args = payload.get("arguments") or payload.get("input") or payload.get("args")
+            last_tool_id = tracker.start_tool(str(tid) if tid else None, str(payload["name"]), args)
+        elif ptype in ("tool.call.completed", "tool.call.finished", "tool.call.succeeded", "tool.call.failed"):
+            tid = payload.get("id") or payload.get("call_id") or payload.get("tool_call_id")
+            tracker.finish_tool(str(tid) if tid else last_tool_id)
         elif ptype == "run.output.delta":
             live.append(str(payload.get("text") or ""))
         elif ptype == "run.usage":

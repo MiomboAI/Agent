@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from krill_plugin import StreamEmitter, emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
+from krill_plugin import ProgressTracker, StreamEmitter, emit_progress, emit_turn, engine_config, extract_usage, merge_usage, read_prompt, run_cli_stream
 
 cfg = engine_config(__file__)
 prompt = read_prompt()
@@ -41,6 +41,8 @@ served = None
 last_error = None
 usage_acc: dict = {}
 stream = StreamEmitter()
+tracker = ProgressTracker(enabled=stream.enabled)
+last_tool_id: str | None = None
 for ev in run_cli_stream(argv):
     t = ev.get("type")
     if t == "message_start" and (ev.get("message") or {}).get("role") == "assistant":
@@ -57,6 +59,9 @@ for ev in run_cli_stream(argv):
         args = ev.get("args")
         detail = (args.get("command") or args.get("path") or "") if isinstance(args, dict) else ""
         emit_progress(f"{tname}: {detail}")
+        last_tool_id = tracker.start_tool(ev.get("toolCallId") or ev.get("id"), str(tname), args)
+    elif t == "tool_execution_end":
+        tracker.finish_tool(ev.get("toolCallId") or ev.get("id") or last_tool_id)
     elif t == "message_end":
         msg = ev.get("message") or {}
         if msg.get("role") == "assistant":

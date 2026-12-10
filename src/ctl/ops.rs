@@ -154,6 +154,7 @@ pub(super) fn event_value(
         addr,
         kind,
         sender,
+        sender_id: None,
         trust,
         text,
         ts_ms: now_ms(),

@@ -6,11 +6,11 @@ use super::reply::{
     is_transient_rate_limit, strip_think_blocks,
 };
 use super::usage::merge_thread_usage;
-use crate::engine::{Engine, InterruptMask, TurnInterrupt, TurnRequest};
+use crate::engine::{Engine, InterruptMask, ProgressCallback, TurnInterrupt, TurnRequest};
 use crate::store::{
     iso_utc, next_id, now_ms, write_json_atomic_ephemeral, write_private_atomic, Address, Event,
     EventKind, EventLog, InboxSpool, Layout, LogDirection, NewMemoryEntry, Outbound, OutboxSpool,
-    SpooledEvent, ThreadRecord, ThreadStore, TimerStore, TrustTier,
+    SpooledEvent, TaskStatus, ThreadRecord, ThreadStore, TimerStore, TrustTier, TurnProgress,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 const STREAM_INITIAL_DELAY: Duration = Duration::from_millis(300);
 const STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(600);
+const PROGRESS_INITIAL_DELAY: Duration = Duration::from_millis(200);
+const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(700);
 const STREAM_MIN_CHARS: usize = 40;
 const FAILURE_NOTICE_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_TRACKED_FAILURE_NOTICES: usize = 512;
@@ -372,6 +374,7 @@ impl KernelCore {
                             &spooled.event,
                             "(event quarantined after repeated crashes/interruptions; check kernel logs)",
                             None,
+                            None,
                         );
                     }
                 } else {
@@ -398,6 +401,7 @@ impl KernelCore {
                                     self.deliver_failure_notice(
                                         &spooled.event,
                                         "(turn panicked repeatedly and was quarantined; check kernel logs)",
+                                        None,
                                         None,
                                     );
                                 }
@@ -536,9 +540,20 @@ impl KernelCore {
             ("KRILL_BIN".into(), self.current_exe.clone()),
             ("PATH".into(), self.path_with_shim.clone()),
         ];
+        struct StreamState {
+            started: Instant,
+            last_text_emit: Option<Instant>,
+            last_progress_emit: Option<Instant>,
+            latest_progress: Option<TurnProgress>,
+        }
         let stream_id = next_id("str");
         let stream_emitted = AtomicBool::new(false);
-        let stream_state = Mutex::new((Instant::now(), Option::<Instant>::None));
+        let stream_state = Mutex::new(StreamState {
+            started: Instant::now(),
+            last_text_emit: None,
+            last_progress_emit: None,
+            latest_progress: None,
+        });
         let stream_cb = |cumulative: &str| {
             let visible = strip_think_blocks(cumulative);
             let trimmed = visible.trim();
@@ -546,15 +561,48 @@ impl KernelCore {
                 return;
             }
             let now = Instant::now();
+            let progress_snap = {
+                let mut guard = stream_state.lock().expect("stream state lock poisoned");
+                let due = match guard.last_text_emit {
+                    None => now.duration_since(guard.started) >= STREAM_INITIAL_DELAY,
+                    Some(prev) => now.duration_since(prev) >= STREAM_UPDATE_INTERVAL,
+                };
+                if !due {
+                    return;
+                }
+                guard.last_text_emit = Some(now);
+                guard.latest_progress.clone()
+            };
+            stream_emitted.store(true, Ordering::Relaxed);
+            let _ = self.outbox.push(&Outbound {
+                id: next_id("out"),
+                addr: event.addr.clone(),
+                text: trimmed.to_string(),
+                ts_ms: now_ms(),
+                reply_to_bot: event.from_bot,
+                stream_id: Some(stream_id.clone()),
+                partial: true,
+                recipient_id: event.sender_id.clone(),
+                progress: progress_snap,
+            });
+        };
+        let progress_cb = |progress: &TurnProgress| {
+            if progress.is_empty() {
+                return;
+            }
+            let now = Instant::now();
             let should_emit = {
                 let mut guard = stream_state.lock().expect("stream state lock poisoned");
-                match guard.1 {
-                    None if now.duration_since(guard.0) >= STREAM_INITIAL_DELAY => {
-                        guard.1 = Some(now);
+                guard.latest_progress = Some(progress.clone());
+                match guard.last_progress_emit {
+                    None if now.duration_since(guard.started) >= PROGRESS_INITIAL_DELAY
+                        || progress.tasks.len() >= 2 =>
+                    {
+                        guard.last_progress_emit = Some(now);
                         true
                     }
-                    Some(prev) if now.duration_since(prev) >= STREAM_UPDATE_INTERVAL => {
-                        guard.1 = Some(now);
+                    Some(prev) if now.duration_since(prev) >= PROGRESS_UPDATE_INTERVAL => {
+                        guard.last_progress_emit = Some(now);
                         true
                     }
                     _ => false,
@@ -565,11 +613,13 @@ impl KernelCore {
                 let _ = self.outbox.push(&Outbound {
                     id: next_id("out"),
                     addr: event.addr.clone(),
-                    text: trimmed.to_string(),
+                    text: String::new(),
                     ts_ms: now_ms(),
                     reply_to_bot: event.from_bot,
                     stream_id: Some(stream_id.clone()),
                     partial: true,
+                    recipient_id: event.sender_id.clone(),
+                    progress: Some(progress.clone()),
                 });
             }
         };
@@ -605,6 +655,7 @@ impl KernelCore {
             workdir: &workdir,
             env: &env,
             on_delta: can_stream.then_some(&stream_cb as crate::engine::StreamCallback<'_>),
+            on_progress: can_stream.then_some(&progress_cb as ProgressCallback<'_>),
             poll_interrupt: Some(&interrupt_cb as crate::engine::InterruptCallback<'_>),
         };
 
@@ -662,6 +713,12 @@ impl KernelCore {
             .and_then(Value::as_str)
             .map(str::to_string);
         let used_stream_id = stream_emitted.load(Ordering::Relaxed).then_some(stream_id);
+        let mut final_progress = stream_state
+            .lock()
+            .expect("stream state lock poisoned")
+            .latest_progress
+            .take()
+            .filter(|p| !p.is_empty());
         match outcome {
             Ok(turn) => {
                 // Complete deferred steered inbox files now that the turn absorbed them.
@@ -739,16 +796,27 @@ impl KernelCore {
                 let visible_reply = strip_think_blocks(&turn.response);
                 let trimmed_reply = visible_reply.trim();
                 if is_provider_error_reply(trimmed_reply) {
+                    if let Some(ref mut prog) = final_progress {
+                        prog.finalize(TaskStatus::Error);
+                    }
                     if (event.kind == EventKind::Message && !event.ambient)
                         || used_stream_id.is_some()
                     {
-                        self.deliver_failure_notice(event, trimmed_reply, used_stream_id);
+                        self.deliver_failure_notice(
+                            event,
+                            trimmed_reply,
+                            used_stream_id,
+                            final_progress,
+                        );
                     }
                 } else {
+                    if let Some(ref mut prog) = final_progress {
+                        prog.finalize(TaskStatus::Complete);
+                    }
                     if !is_silence_reply(trimmed_reply) {
                         self.clear_failure_notice(&event.addr);
                     }
-                    self.deliver_reply(event, &turn.response, used_stream_id);
+                    self.deliver_reply(event, &turn.response, used_stream_id, final_progress);
                 }
             }
             Err(err) => {
@@ -768,9 +836,12 @@ impl KernelCore {
                     existing.as_ref().and_then(|r| r.last_model.as_deref()),
                     &failure,
                 );
+                if let Some(ref mut prog) = final_progress {
+                    prog.finalize(TaskStatus::Error);
+                }
                 if (event.kind == EventKind::Message && !event.ambient) || used_stream_id.is_some()
                 {
-                    self.deliver_failure_notice(event, &failure, used_stream_id);
+                    self.deliver_failure_notice(event, &failure, used_stream_id, final_progress);
                 }
             }
         }
@@ -810,7 +881,7 @@ impl KernelCore {
             }
             let msg = "Only an owner or lead can reset this conversation.";
             self.log_outbound(event, session_id, None, msg);
-            self.deliver_reply(event, msg, None);
+            self.deliver_reply(event, msg, None, None);
             return;
         }
         let msg = match self.threads.reset_session(&event.addr) {
@@ -821,7 +892,7 @@ impl KernelCore {
             }
         };
         self.log_outbound(event, session_id, None, &msg);
-        self.deliver_reply(event, &msg, None);
+        self.deliver_reply(event, &msg, None, None);
     }
 
     fn build_turn_prompts(
@@ -895,7 +966,13 @@ impl KernelCore {
             .remove(addr);
     }
 
-    fn deliver_failure_notice(&self, event: &Event, text: &str, stream_id: Option<String>) {
+    fn deliver_failure_notice(
+        &self,
+        event: &Event,
+        text: &str,
+        stream_id: Option<String>,
+        progress: Option<TurnProgress>,
+    ) {
         if stream_id.is_none() {
             let sig = failure_notice_signature(text);
             let now = Instant::now();
@@ -917,10 +994,16 @@ impl KernelCore {
             }
             notices.insert(event.addr.clone(), (sig, now));
         }
-        self.deliver_reply(event, text, stream_id);
+        self.deliver_reply(event, text, stream_id, progress);
     }
 
-    fn deliver_reply(&self, event: &Event, raw_reply: &str, stream_id: Option<String>) {
+    fn deliver_reply(
+        &self,
+        event: &Event,
+        raw_reply: &str,
+        stream_id: Option<String>,
+        progress: Option<TurnProgress>,
+    ) {
         let visible = strip_think_blocks(raw_reply);
         let trimmed = visible.trim();
         if is_silence_reply(trimmed) {
@@ -934,6 +1017,8 @@ impl KernelCore {
                     reply_to_bot: event.from_bot,
                     stream_id: Some(sid),
                     partial: false,
+                    recipient_id: event.sender_id.clone(),
+                    progress: None,
                 });
             }
             return;
@@ -956,6 +1041,8 @@ impl KernelCore {
             reply_to_bot: event.from_bot,
             stream_id,
             partial: false,
+            recipient_id: event.sender_id.clone(),
+            progress,
         };
         if let Err(err) = self.outbox.push(&out) {
             eprintln!(
