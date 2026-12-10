@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <strong>Minimal, self-modifiable personal agent harness — designed for the model of the future.</strong><br>
-  2.3 MB Rust binary (5 crates, zero Tokio) &middot; filesystem bus &middot; $0-ingest memory &middot; stdlib Python plugins
+  <strong>Bare-metal, self-modifiable personal agent harness — designed for the model of the future.</strong><br>
+  1.7–2.3 MB native Rust binary (5 crates, zero Tokio) &middot; 2.6 ms boot &middot; 0.00% idle CPU &middot; ~4 MB RAM
 </p>
 
 <p align="center">
@@ -18,12 +18,12 @@
 
 ## Design
 
+- **Bare-metal performance:** single native Rust binary (`1.7 MB` arm64 / `2.3 MB` x86_64, `5` crates, zero Tokio, zero interpreter in the hot loop). Boots in `2.6 ms`, idles at `0.00%` CPU on OS `inotify`/`kqueue`, runs at `~4 MB` RAM (`7–8×` less than Python harnesses), executes tool batches in parallel, dispatches `krill ctl` in-process (`1.2 ms`), and reuses persistent TLS keep-alive sockets across chunked SSE turns.
 - **Built for smarter models:** thin, unopinionated primitives that get out of the model's way ([The Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html), [Unhobbling Agent Harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)).
 - **Coding CLIs & subscriptions:** run **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Pi**, **Kimi**, **Grok**, or **Muse** as the primary engine or as detached workers — offloading heavy work to flat-rate subscriptions to minimize metered API spend.
 - **Filesystem bus & open comms:** atomic `0600` files in `state/inbox/` and `state/outbox/` (no sockets, no lost messages on reload) — designed to work natively with **Slack**, **Vercel Board**, self-hosted **Board**, **CLI**, or any integration following the [plugin protocol](PLUGINS.md).
 - **3-tier memory ($0 ingest):** verbatim `events.jsonl` (L2), on-demand SQLite FTS5/SQL (L1), optional `memory.md` (L0) — no lossy extractors ([MemoryTax](https://arxiv.org/abs/2610.29823), [The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)).
-- **Safe self-modification:** `krill boot` supervises kernel + daemons, validates via `krill ctl check`, live-reloads, and auto-rolls back on crash.
-- **Tiny core + plugins:** native Rust `openai`/`anthropic` engine (`0.00%` idle CPU, ~4–32 MB RSS) + zero-dependency Python 3 plugins (`memory`, `workers`, `capabilities`, `heartbeat`, `clone`).
+- **Safe self-modification & zero-dep plugins:** `krill boot` supervises kernel + daemons, validates via `krill ctl check`, live-reloads, and auto-rolls back on crash; extensible with stdlib-only Python 3 plugins (`memory`, `workers`, `capabilities`, `heartbeat`, `clone`).
 
 ## Install
 
@@ -62,7 +62,9 @@ All runs use **DeepSeek Direct (`deepseek-reasoner`)** in isolated sandboxes/con
 
 <sub>†Freehand hit 15 container SSL errors on full TB2; `0` Freehand-only passes across all 71 tasks. Sealed holdout input tokens: Krill `70.2k` vs OpenClaw `182.6k` (`2.6×`).</sub>
 
-### Runtime & Memory vs Freehand (Localhost SSE)
+### Bare-Metal Performance vs Freehand (Localhost SSE)
+
+Zero interpreter overhead, zero async runtime, direct OS `inotify`/`kqueue` and POSIX process-group control — measured head-to-head via [`eval/bench_local.py`](eval/bench_local.py):
 
 | Metric | Krill (Rust) | Freehand (Python) | Delta |
 | :--- | :---: | :---: | :---: |
