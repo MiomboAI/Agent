@@ -28,19 +28,37 @@ See [INSTALL.md](INSTALL.md).
 
 ## Benchmarks
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.png">
-    <img alt="Krill Benchmarks vs Goose, Hermes, OpenClaw, and Microsoft Freehand across Terminal-Bench 2.0 and local holdouts" src="assets/benchmarks-light.png" width="100%">
-  </picture>
-</p>
+All runs use **DeepSeek Direct (`deepseek-reasoner`)** in isolated sandboxes/containers.
+
+### Terminal-Bench 2.0 — 4-Way BYOC Showdown (15 tasks, 60 trials)
+
+| Agent | Clean Pass | Median Wall | Median Input |
+| :--- | :---: | :---: | :---: |
+| **Krill** | **14/15 (93.3%)** | **51.6s** | **78.9k** |
+| Goose (`1.62.0`) | 12/15 (80.0%)\* | 73.8s | 163.8k |
+| Hermes (Nous) | 12/15 (80.0%) | 121.0s | 181.8k |
+| OpenClaw | 12/15 (80.0%) | 122.0s | 273.1k |
+
+<sub>Medians across the 9 all-pass tasks. *Goose hit Harbor's 900s timeout on 1 extra task with passing code on disk (`13/15` raw); Hermes failed 2 headless container installs (`libXi.so.6`).</sub>
+
+### Head-to-Head vs Freehand & OpenClaw
+
+| Benchmark | Krill | Freehand | OpenClaw |
+| :--- | :---: | :---: | :---: |
+| **Terminal-Bench 2.0** (71 tasks) | **61/71 (85.9%)** | 42/71 (59.2%)† | — |
+| **Terminal-Bench 2.0** (56 connected) | **49/56 (87.5%)** | 42/56 (75.0%) | — |
+| **Sealed holdouts** (14 tasks) | **13/14** (16.6s) | 12/14 (18.5s) | 9/14 (57.9s) |
+| **Production frustration** (6 × 2r) | **12/12** (16.98s) | 12/12 (18.09s) | 5/6 (33.60s) |
+| **Base wire prompt** | **2.45 KB** | 3.11 KB | — |
+| **Turn cancel latency** | **32 ms** | — | 393 ms |
+
+<sub>†Freehand hit 15 container SSL errors on full TB2; `0` Freehand-only passes across all 71 tasks. Sealed holdout input tokens: Krill `70.2k` vs OpenClaw `182.6k` (`2.6×`).</sub>
 
 ## Design
 
-- **Built for smarter models:** thin, unopinionated primitives that get out of the model's way as frontier models improve.
+- **Built for smarter models:** thin, unopinionated primitives that get out of the model's way ([The Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html), [Unhobbling Agent Harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)).
 - **Filesystem bus:** atomic `0600` files in `state/inbox/` and `state/outbox/` — no sockets, no lost messages on reload.
-- **3-tier memory ($0 ingest):** verbatim `events.jsonl` (L2), on-demand SQLite FTS5/SQL (L1), optional `memory.md` (L0).
+- **3-tier memory ($0 ingest):** verbatim `events.jsonl` (L2), on-demand SQLite FTS5/SQL (L1), optional `memory.md` (L0) — no lossy extractors ([MemoryTax](https://arxiv.org/abs/2610.29823), [The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)).
 - **Safe self-modification:** `krill boot` supervises kernel + daemons, validates via `krill ctl check`, live-reloads, and auto-rolls back on crash.
 - **Tiny core + plugins:** native Rust `openai`/`anthropic` engine (`0.00%` idle CPU, ~4–32 MB RSS) + zero-dependency Python 3 plugins (`slack`, `board`, `vercel-board`, `cli`, `memory`, `workers`, `capabilities`, `heartbeat`, `clone`, plus CLI engines `agy`, `claude`, `codex`, `pi`, `kimi`, `grok`, `muse`).
 
