@@ -1,7 +1,11 @@
 //! Protocol codecs for OpenAI Chat Completions and Anthropic Messages (SSE & JSON).
 //!
 //! Normalizes both wire protocols into a single [`StepOutput`] stream event contract:
-//! - Captures OpenAI `reasoning_content` / `reasoning` for turn-scoped interleaved thinking
+//! - Captures OpenAI `reasoning_content` / `reasoning` and Anthropic `thinking` / `redacted_thinking`
+//!   blocks for turn-scoped interleaved thinking
+//! - Shared bounded WHATWG-compliant SSE reader (handles `\r`/`\n`/`\r\n`, multi-line `data:`,
+//!   inline `event: error`, mid-stream cancel checks, and full body drain after `[DONE]` so
+//!   `ureq` returns HTTP/1.1 keep-alive sockets to its connection pool)
 //! - Rejects premature SSE EOF (`StopReason::PrematureEof`) instead of accepting truncated replies
 //! - Tracks explicit `finish_reason` / `stop_reason` (`MaxTokens`, `Refusal`, `ToolUse`, `EndTurn`)
 //! - Preserves exact provider token-accounting semantics ([`TokenAccounting::Inclusive`] vs
@@ -15,8 +19,14 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::OnceLock;
+
+/// Maximum single SSE line length (4 MiB) to guard against runaway/malformed server frames.
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum trailing bytes drained after a terminal marker (`[DONE]` / `message_stop`) to let
+/// `ureq`'s `PoolReturnRead` hit EOF and return the socket to the keep-alive pool.
+const MAX_TRAILING_DRAIN_BYTES: usize = 8 * 1024;
 
 /// Whether a provider's reported `input_tokens` already includes `cache_read_tokens`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +62,18 @@ pub(super) enum StopReason {
     Refusal,
     /// Stream reached EOF without a protocol terminal marker (`[DONE]`, `finish_reason`, or `message_stop`).
     PrematureEof,
+}
+
+/// How tools are advertised on a model request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolMode {
+    /// Tools enabled with provider auto-choice.
+    Auto,
+    /// Keep tool schema in prompt prefix (preserving KV cache and tool history validity) while
+    /// disabling tool execution via `tool_choice: "none"` / `{"type": "none"}`.
+    DisabledKeepSchema,
+    /// Omit `tools` entirely (fallback for endpoints that reject `tool_choice: none`).
+    OmitTools,
 }
 
 /// Parsed tool invocation emitted by either OpenAI or Anthropic.
@@ -154,8 +176,13 @@ impl StepUsage {
 /// Normalized output of one model step across both OpenAI Chat and Anthropic Messages.
 pub(super) struct StepOutput {
     pub(super) text: String,
+    /// Captured chain-of-thought text (OpenAI `reasoning_content` or Anthropic `thinking`) for
+    /// `MaxTokens` thought-tail handoff even when truncated before a signature arrives.
+    pub(super) thinking: String,
     pub(super) tool_calls: Vec<ToolCall>,
     pub(super) assistant_message: Value,
+    /// True when `assistant_message` holds non-empty text, tool calls, or preserved thinking blocks.
+    pub(super) has_assistant_content: bool,
     pub(super) served_model: Option<String>,
     pub(super) usage: StepUsage,
     pub(super) stop_reason: StopReason,
@@ -170,13 +197,13 @@ struct ToolSpec {
 const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "bash",
-        description: "Run a bash -c command in the workspace (also runs `krill ctl`). Detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
+        description: "Run a bash -c command in the workspace (stateless cwd per call; also runs `krill ctl`). Multiple calls run in parallel. Detach long background jobs with `nohup CMD > LOG 2>&1 </dev/null &`.",
         parameters: || {
             json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command" },
-                    "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (default 60)" }
+                    "timeout_secs": { "type": "integer", "minimum": 1, "description": "Optional timeout in seconds (default 60)" }
                 },
                 "required": ["command"]
             })
@@ -184,7 +211,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "view_image",
-        description: "Inspect a local image file (PNG, JPEG, WebP, GIF; auto-downscales >4 MiB up to 50 MiB).",
+        description: "Inspect a local image file (PNG, JPEG, WebP, GIF; auto-downscales >4 MiB or >4096px up to 50 MiB).",
         parameters: || {
             json!({
                 "type": "object",
@@ -247,14 +274,18 @@ pub(super) fn anthropic_tools_schema() -> &'static Value {
 /// Request build flags for [`build_request_body`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RequestOptions {
-    pub(super) allow_tools: bool,
+    pub(super) tool_mode: ToolMode,
     pub(super) include_stream_usage: bool,
     /// Index in `messages` where the current user turn starts.
     pub(super) active_turn_start: usize,
-    /// Echo `reasoning_content` for assistant messages in the active turn (auto-downgraded on HTTP 400).
+    /// Echo `reasoning_content` for assistant messages in the active turn (auto-downgraded on HTTP 400/422).
     pub(super) send_active_reasoning: bool,
-    /// Include multimodal image blocks (auto-downgraded to text stubs on HTTP 400).
+    /// Include multimodal image blocks (auto-downgraded to text stubs on HTTP 400/422).
     pub(super) send_images: bool,
+    /// Use `max_completion_tokens` instead of `max_tokens` on OpenAI reasoning models (auto-upgraded on 400/422).
+    pub(super) use_max_completion_tokens: bool,
+    /// Include configured reasoning effort (`reasoning_effort` / `output_config.effort`).
+    pub(super) send_effort: bool,
 }
 
 /// Build the wire JSON body for either OpenAI Chat Completions or Anthropic Messages.
@@ -286,37 +317,58 @@ pub(super) fn build_request_body(
             });
             if let Some(obj) = body.as_object_mut() {
                 if let Some(max_tok) = cfg.max_tokens {
-                    obj.insert("max_tokens".into(), json!(max_tok));
+                    let key = if opts.use_max_completion_tokens {
+                        "max_completion_tokens"
+                    } else {
+                        "max_tokens"
+                    };
+                    obj.insert(key.into(), json!(max_tok));
                 }
-                if opts.allow_tools {
-                    obj.insert("tools".into(), openai_tools_schema().clone());
-                    obj.insert("tool_choice".into(), json!("auto"));
+                match opts.tool_mode {
+                    ToolMode::Auto => {
+                        obj.insert("tools".into(), openai_tools_schema().clone());
+                        obj.insert("tool_choice".into(), json!("auto"));
+                    }
+                    ToolMode::DisabledKeepSchema => {
+                        obj.insert("tools".into(), openai_tools_schema().clone());
+                        obj.insert("tool_choice".into(), json!("none"));
+                    }
+                    ToolMode::OmitTools => {}
                 }
                 if opts.include_stream_usage {
                     obj.insert("stream_options".into(), json!({ "include_usage": true }));
                 }
-                if let Some(ref eff) = cfg.effort {
-                    obj.insert("reasoning_effort".into(), json!(eff));
+                if opts.send_effort {
+                    if let Some(ref eff) = cfg.effort {
+                        obj.insert("reasoning_effort".into(), json!(eff));
+                    }
                 }
             }
             body
         }
         ApiProtocol::Anthropic => {
-            let wire_messages: Vec<Value> = if opts.send_images {
+            let mut wire_messages: Vec<Value> = if opts.send_images {
                 messages.to_vec()
             } else {
                 messages.iter().map(strip_images_in_value).collect()
             };
-            let cached_messages = with_anthropic_cache_breakpoint(&wire_messages);
+            apply_anthropic_cache_breakpoint(&mut wire_messages);
             let mut body = json!({
                 "model": cfg.model,
                 "max_tokens": cfg.max_tokens.unwrap_or(super::DEFAULT_ANTHROPIC_MAX_TOKENS),
-                "messages": cached_messages,
+                "messages": wire_messages,
                 "stream": true,
             });
             if let Some(obj) = body.as_object_mut() {
-                if opts.allow_tools {
-                    obj.insert("tools".into(), anthropic_tools_schema().clone());
+                match opts.tool_mode {
+                    ToolMode::Auto => {
+                        obj.insert("tools".into(), anthropic_tools_schema().clone());
+                    }
+                    ToolMode::DisabledKeepSchema => {
+                        obj.insert("tools".into(), anthropic_tools_schema().clone());
+                        obj.insert("tool_choice".into(), json!({ "type": "none" }));
+                    }
+                    ToolMode::OmitTools => {}
                 }
                 if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
                     obj.insert(
@@ -328,8 +380,10 @@ pub(super) fn build_request_body(
                         }]),
                     );
                 }
-                if let Some(ref eff) = cfg.effort {
-                    obj.insert("output_config".into(), json!({ "effort": eff }));
+                if opts.send_effort {
+                    if let Some(ref eff) = cfg.effort {
+                        obj.insert("output_config".into(), json!({ "effort": eff }));
+                    }
                 }
             }
             body
@@ -339,19 +393,93 @@ pub(super) fn build_request_body(
 
 /// True when any message in `messages` contains a multimodal image block (`image_url` or `image`).
 pub(super) fn messages_contain_images(messages: &[Value]) -> bool {
-    messages.iter().any(value_contains_image)
+    count_images_in_messages(messages) > 0
 }
 
-fn value_contains_image(val: &Value) -> bool {
+/// Count inline multimodal image blocks (`image_url` or `image`) across `messages`.
+pub(super) fn count_images_in_messages(messages: &[Value]) -> usize {
+    messages.iter().map(count_images_in_value).sum()
+}
+
+fn count_images_in_value(val: &Value) -> usize {
     match val {
         Value::Object(map) => {
-            matches!(
+            if matches!(
                 map.get("type").and_then(Value::as_str),
                 Some("image_url" | "image")
-            ) || map.values().any(value_contains_image)
+            ) {
+                1
+            } else {
+                map.values().map(count_images_in_value).sum()
+            }
         }
-        Value::Array(arr) => arr.iter().any(value_contains_image),
-        _ => false,
+        Value::Array(arr) => arr.iter().map(count_images_in_value).sum(),
+        _ => 0,
+    }
+}
+
+/// Evict the oldest inline base64 image blocks in `messages`, keeping at most `keep_newest` most
+/// recent images intact. Replaced blocks become compact text pointers so history stays valid and
+/// lightweight. Returns the number of image blocks evicted.
+pub(super) fn evict_oldest_images_in_messages(
+    messages: &mut [Value],
+    keep_newest: usize,
+    reason: &str,
+) -> usize {
+    let total = count_images_in_messages(messages);
+    if total <= keep_newest {
+        return 0;
+    }
+    let mut to_evict = total - keep_newest;
+    let mut evicted = 0usize;
+    for msg in messages.iter_mut() {
+        if to_evict == 0 {
+            break;
+        }
+        evict_images_in_value(msg, &mut to_evict, &mut evicted, reason);
+    }
+    evicted
+}
+
+fn evict_images_in_value(
+    val: &mut Value,
+    remaining: &mut usize,
+    evicted: &mut usize,
+    reason: &str,
+) {
+    if *remaining == 0 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("image_url" | "image")
+            ) {
+                *val = json!({
+                    "type": "text",
+                    "text": reason,
+                });
+                *remaining -= 1;
+                *evicted += 1;
+                return;
+            }
+            for child in map.values_mut() {
+                if *remaining == 0 {
+                    break;
+                }
+                evict_images_in_value(child, remaining, evicted, reason);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                if *remaining == 0 {
+                    break;
+                }
+                evict_images_in_value(item, remaining, evicted, reason);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -399,14 +527,29 @@ fn prepare_openai_wire_message(msg: &Value, keep_reasoning: bool) -> Value {
     Value::Object(out)
 }
 
-/// Encode a plain user message in protocol-native format.
-pub(super) fn encode_user_message(protocol: ApiProtocol, text: &str) -> Value {
+/// Append a user message in protocol-native format, merging consecutive `user` messages on
+/// Anthropic so strict `user`/`assistant` alternation is never broken (and avoiding empty text
+/// blocks which Anthropic rejects with HTTP 400).
+pub(super) fn push_user_message(protocol: ApiProtocol, messages: &mut Vec<Value>, text: &str) {
     match protocol {
-        ApiProtocol::OpenAi => json!({ "role": "user", "content": text }),
-        ApiProtocol::Anthropic => json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": text }],
-        }),
+        ApiProtocol::OpenAi => {
+            messages.push(json!({ "role": "user", "content": text }));
+        }
+        ApiProtocol::Anthropic => {
+            let safe_text = if text.is_empty() { "(empty)" } else { text };
+            if let Some(last) = messages.last_mut() {
+                if last.get("role").and_then(Value::as_str) == Some("user") {
+                    if let Some(blocks) = last.get_mut("content").and_then(Value::as_array_mut) {
+                        blocks.push(json!({ "type": "text", "text": safe_text }));
+                        return;
+                    }
+                }
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": safe_text }],
+            }));
+        }
     }
 }
 
@@ -467,7 +610,7 @@ pub(super) fn append_tool_results(
                 .map(|(call, output)| {
                     let content = match output.image {
                         Some(img) => json!([
-                            { "type": "text", "text": output.text },
+                            { "type": "text", "text": if output.text.is_empty() { "(image)" } else { &output.text } },
                             {
                                 "type": "image",
                                 "source": {
@@ -479,17 +622,23 @@ pub(super) fn append_tool_results(
                         ]),
                         None => Value::String(output.text),
                     };
-                    json!({
+                    let mut block = json!({
                         "type": "tool_result",
                         "tool_use_id": call.id,
                         "content": content,
-                    })
+                    });
+                    if output.is_error {
+                        if let Some(map) = block.as_object_mut() {
+                            map.insert("is_error".into(), json!(true));
+                        }
+                    }
+                    block
                 })
                 .collect();
-            if let Some(n) = note {
+            if let Some(n) = note.filter(|s| !s.is_empty()) {
                 result_blocks.push(json!({ "type": "text", "text": n }));
             }
-            if let Some(s) = steer {
+            if let Some(s) = steer.filter(|s| !s.is_empty()) {
                 result_blocks.push(json!({ "type": "text", "text": s }));
             }
             messages.push(json!({
@@ -500,35 +649,65 @@ pub(super) fn append_tool_results(
     }
 }
 
-/// Append a steer message when no tool results are being attached (e.g. at step entry).
+/// Append a steer or harness notice when no tool results are being attached (e.g. at step entry).
 pub(super) fn append_steer_message(protocol: ApiProtocol, messages: &mut Vec<Value>, steer: &str) {
+    if steer.is_empty() {
+        return;
+    }
+    push_user_message(protocol, messages, steer);
+}
+
+/// Remove a trailing synthetic `[harness] previous step hit max_tokens...` steer message/block
+/// before adding a refreshed one, handling both OpenAI string and Anthropic array user content.
+pub(super) fn remove_trailing_harness_note(
+    protocol: ApiProtocol,
+    messages: &mut Vec<Value>,
+    prefix: &str,
+) {
     match protocol {
         ApiProtocol::OpenAi => {
-            messages.push(json!({ "role": "user", "content": steer }));
+            if messages.last().is_some_and(|m| {
+                m.get("role").and_then(Value::as_str) == Some("user")
+                    && m.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with(prefix))
+            }) {
+                messages.pop();
+            }
         }
         ApiProtocol::Anthropic => {
-            // Merge into trailing user message if present to keep strict user/assistant alternation.
-            if let Some(last) = messages.last_mut() {
+            let pop_whole = if let Some(last) = messages.last_mut() {
                 if last.get("role").and_then(Value::as_str) == Some("user") {
-                    if let Some(blocks) = last.get_mut("content").and_then(Value::as_array_mut) {
-                        blocks.push(json!({ "type": "text", "text": steer }));
-                        return;
+                    if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+                        if arr.last().is_some_and(|b| {
+                            b.get("type").and_then(Value::as_str) == Some("text")
+                                && b.get("text")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s.starts_with(prefix))
+                        }) {
+                            arr.pop();
+                        }
+                        arr.is_empty()
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if pop_whole {
+                messages.pop();
             }
-            messages.push(json!({
-                "role": "user",
-                "content": [{ "type": "text", "text": steer }],
-            }));
         }
     }
 }
 
-/// Attach an ephemeral prompt-cache breakpoint to the last block of the latest user message
-/// so Anthropic caches the full growing multi-turn & tool-loop prefix (without mutating stored history).
-pub(super) fn with_anthropic_cache_breakpoint(messages: &[Value]) -> Vec<Value> {
-    let mut out = messages.to_vec();
-    for msg in out.iter_mut().rev() {
+/// Attach an ephemeral prompt-cache breakpoint in-place to the last block of the latest user
+/// message so Anthropic caches the full growing multi-turn & tool-loop prefix with zero extra copy.
+pub(super) fn apply_anthropic_cache_breakpoint(messages: &mut [Value]) {
+    for msg in messages.iter_mut().rev() {
         if msg.get("role").and_then(Value::as_str) != Some("user") {
             continue;
         }
@@ -539,6 +718,12 @@ pub(super) fn with_anthropic_cache_breakpoint(messages: &[Value]) -> Vec<Value> 
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn with_anthropic_cache_breakpoint(messages: &[Value]) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    apply_anthropic_cache_breakpoint(&mut out);
     out
 }
 
@@ -547,10 +732,11 @@ pub(super) fn read_step_response(
     protocol: ApiProtocol,
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
+    cancel_check: &dyn Fn() -> bool,
 ) -> Result<StepOutput> {
     match protocol {
-        ApiProtocol::OpenAi => read_openai_response(resp, on_delta),
-        ApiProtocol::Anthropic => read_anthropic_response(resp, on_delta),
+        ApiProtocol::OpenAi => read_openai_response(resp, on_delta, cancel_check),
+        ApiProtocol::Anthropic => read_anthropic_response(resp, on_delta, cancel_check),
     }
 }
 
@@ -558,6 +744,125 @@ fn is_sse_response(resp: &ureq::Response) -> bool {
     resp.content_type()
         .to_ascii_lowercase()
         .contains("text/event-stream")
+}
+
+/// Parsed Server-Sent Event frame (WHATWG SSE spec).
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+/// Bounded WHATWG-compliant SSE frame reader supporting `\r\n`, `\n`, bare `\r`, comments,
+/// `event:` fields, and multi-line `data:` concatenation.
+struct SseReader<R: Read> {
+    reader: BufReader<R>,
+    line_buf: Vec<u8>,
+}
+
+impl<R: Read> SseReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            reader: BufReader::with_capacity(16 * 1024, inner),
+            line_buf: Vec::with_capacity(512),
+        }
+    }
+
+    /// Read one physical line terminated by `\n`, `\r\n`, or bare `\r` up to `MAX_SSE_LINE_BYTES`.
+    /// Returns `Ok(None)` on clean EOF.
+    fn read_line(&mut self) -> std::io::Result<Option<String>> {
+        self.line_buf.clear();
+        loop {
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                if self.line_buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n' || b == b'\r') {
+                let delim = available[pos];
+                let take = pos;
+                if self.line_buf.len() + take > MAX_SSE_LINE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "SSE line exceeded maximum allowed size",
+                    ));
+                }
+                self.line_buf.extend_from_slice(&available[..take]);
+                self.reader.consume(pos + 1);
+                if delim == b'\r' {
+                    // Consume paired '\n' of a CRLF sequence if immediately buffered/available.
+                    if let Ok(next) = self.reader.fill_buf() {
+                        if next.first() == Some(&b'\n') {
+                            self.reader.consume(1);
+                        }
+                    }
+                }
+                break;
+            }
+            let avail_len = available.len();
+            if self.line_buf.len() + avail_len > MAX_SSE_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "SSE line exceeded maximum allowed size",
+                ));
+            }
+            self.line_buf.extend_from_slice(available);
+            self.reader.consume(avail_len);
+        }
+        Ok(Some(String::from_utf8_lossy(&self.line_buf).into_owned()))
+    }
+
+    /// Read the next complete SSE event. Returns `Ok(None)` at clean EOF.
+    fn next_event(&mut self) -> std::io::Result<Option<SseEvent>> {
+        let mut event_name: Option<String> = None;
+        let mut data_lines: Vec<String> = Vec::new();
+        while let Some(line) = self.read_line()? {
+            if line.is_empty() {
+                if !data_lines.is_empty() {
+                    return Ok(Some(SseEvent {
+                        event: event_name,
+                        data: data_lines.join("\n"),
+                    }));
+                }
+                event_name = None;
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            let (field, raw_val) = match line.split_once(':') {
+                Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+                None => (line.as_str(), ""),
+            };
+            match field {
+                "event" => event_name = Some(raw_val.to_string()),
+                "data" => data_lines.push(raw_val.to_string()),
+                _ => {}
+            }
+        }
+        if !data_lines.is_empty() {
+            Ok(Some(SseEvent {
+                event: event_name,
+                data: data_lines.join("\n"),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Drain up to `MAX_TRAILING_DRAIN_BYTES` until EOF so `ureq::PoolReturnRead` observes `Ok(0)`
+    /// (including chunked `0\r\n\r\n`) and returns the keep-alive connection to the pool.
+    fn drain_to_eof_for_keepalive(&mut self) {
+        let mut drained = 0usize;
+        let mut scratch = [0u8; 512];
+        while drained < MAX_TRAILING_DRAIN_BYTES {
+            match self.reader.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    }
 }
 
 fn parse_tool_json_args(raw: &str) -> (Value, Option<String>) {
@@ -589,12 +894,19 @@ fn build_openai_assistant_message(text: &str, reasoning: &str, tool_calls: &[Too
         let raw_tool_calls: Vec<Value> = tool_calls
             .iter()
             .map(|c| {
+                // Keep stored function arguments valid JSON so strict OpenAI-compatible endpoints
+                // do not reject subsequent steps after a malformed-JSON tool error recovery.
+                let safe_args = if c.parse_error.is_some() {
+                    "{}"
+                } else {
+                    c.raw_arguments.as_str()
+                };
                 json!({
                     "id": c.id,
                     "type": "function",
                     "function": {
                         "name": c.name,
-                        "arguments": c.raw_arguments,
+                        "arguments": safe_args,
                     }
                 })
             })
@@ -630,6 +942,7 @@ fn classify_openai_stop(
 fn read_openai_response(
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
+    cancel_check: &dyn Fn() -> bool,
 ) -> Result<StepOutput> {
     if !is_sse_response(&resp) {
         let text = resp
@@ -639,7 +952,7 @@ fn read_openai_response(
         return parse_openai_json(&val, on_delta);
     }
 
-    let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
+    let mut sse = SseReader::new(resp.into_reader());
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut served_model: Option<String> = None;
@@ -652,26 +965,31 @@ fn read_openai_response(
     let mut refused = false;
     // Map tool call stream index -> (id, name, arguments_buf)
     let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|err| Error::io("reading OpenAI SSE stream", err))?;
-        if n == 0 {
-            break;
+        if cancel_check() {
+            return Err(Error::cancelled("turn cancelled during OpenAI SSE stream"));
         }
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            continue;
+        let Some(ev) = sse
+            .next_event()
+            .map_err(|err| Error::io("reading OpenAI SSE stream", err))?
+        else {
+            break;
         };
-        let data = data.trim();
+        let data = ev.data.trim();
         if data.is_empty() {
             continue;
         }
+        if ev.event.as_deref() == Some("error") {
+            return Err(Error::msg(format!(
+                "OpenAI stream error: {}",
+                truncate_chars(data, 320)
+            )));
+        }
         if data == "[DONE]" {
             saw_done = true;
+            // Drain chunked terminator / remaining zero-length EOF so ureq reuses the TCP+TLS socket!
+            sse.drain_to_eof_for_keepalive();
             break;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
@@ -781,12 +1099,15 @@ fn read_openai_response(
         refused,
         !tool_calls.is_empty(),
     );
+    let has_assistant_content = !text.is_empty() || !tool_calls.is_empty();
     let assistant_message = build_openai_assistant_message(&text, &reasoning, &tool_calls);
 
     Ok(StepOutput {
         text,
+        thinking: reasoning,
         tool_calls,
         assistant_message,
+        has_assistant_content,
         served_model,
         usage,
         stop_reason,
@@ -846,11 +1167,14 @@ fn parse_openai_json(resp: &Value, on_delta: Option<StreamCallback<'_>>) -> Resu
         usage.merge_openai(u);
     }
     let stop_reason = classify_openai_stop(true, finish_reason, refused, !tool_calls.is_empty());
+    let has_assistant_content = !text.is_empty() || !tool_calls.is_empty();
     let assistant_message = build_openai_assistant_message(&text, &reasoning, &tool_calls);
     Ok(StepOutput {
         text,
+        thinking: reasoning,
         tool_calls,
         assistant_message,
+        has_assistant_content,
         served_model,
         usage,
         stop_reason,
@@ -882,6 +1206,7 @@ fn classify_anthropic_stop(
 fn read_anthropic_response(
     resp: ureq::Response,
     on_delta: Option<StreamCallback<'_>>,
+    cancel_check: &dyn Fn() -> bool,
 ) -> Result<StepOutput> {
     if !is_sse_response(&resp) {
         let text = resp
@@ -893,6 +1218,11 @@ fn read_anthropic_response(
 
     enum BlockAcc {
         Text(String),
+        Thinking {
+            thinking: String,
+            signature: String,
+        },
+        RedactedThinking(String),
         Tool {
             id: String,
             name: String,
@@ -901,7 +1231,7 @@ fn read_anthropic_response(
         Ignored,
     }
 
-    let mut reader = BufReader::with_capacity(16 * 1024, resp.into_reader());
+    let mut sse = SseReader::new(resp.into_reader());
     let mut served_model: Option<String> = None;
     let mut usage = StepUsage {
         accounting: TokenAccounting::Exclusive,
@@ -912,28 +1242,37 @@ fn read_anthropic_response(
     let mut saw_tool = false;
     let mut saw_message_stop = false;
     let mut stop_reason_raw: Option<String> = None;
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|err| Error::io("reading Anthropic SSE stream", err))?;
-        if n == 0 {
-            break;
+        if cancel_check() {
+            return Err(Error::cancelled(
+                "turn cancelled during Anthropic SSE stream",
+            ));
         }
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            continue;
+        let Some(frame) = sse
+            .next_event()
+            .map_err(|err| Error::io("reading Anthropic SSE stream", err))?
+        else {
+            break;
         };
-        let data = data.trim();
+        let data = frame.data.trim();
         if data.is_empty() {
             continue;
         }
         let Ok(ev) = serde_json::from_str::<Value>(data) else {
+            if frame.event.as_deref() == Some("error") {
+                return Err(Error::msg(format!(
+                    "Anthropic stream error: {}",
+                    truncate_chars(data, 320)
+                )));
+            }
             continue;
         };
-        match ev.get("type").and_then(Value::as_str) {
+        let ev_type = ev
+            .get("type")
+            .and_then(Value::as_str)
+            .or(frame.event.as_deref());
+        match ev_type {
             Some("error") => {
                 let detail = ev.get("error").unwrap_or(&ev).to_string();
                 return Err(Error::msg(format!(
@@ -965,6 +1304,8 @@ fn read_anthropic_response(
             }
             Some("message_stop") => {
                 saw_message_stop = true;
+                sse.drain_to_eof_for_keepalive();
+                break;
             }
             Some("content_block_start") => {
                 let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -986,13 +1327,38 @@ fn read_anthropic_response(
                         }
                         BlockAcc::Text(init)
                     }
+                    Some("thinking") => {
+                        let thinking = cb
+                            .and_then(|b| b.get("thinking"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let signature = cb
+                            .and_then(|b| b.get("signature"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        BlockAcc::Thinking {
+                            thinking,
+                            signature,
+                        }
+                    }
+                    Some("redacted_thinking") => {
+                        let data = cb
+                            .and_then(|b| b.get("data"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        BlockAcc::RedactedThinking(data)
+                    }
                     Some("tool_use") => {
                         saw_tool = true;
                         let id = cb
                             .and_then(|b| b.get("id"))
                             .and_then(Value::as_str)
-                            .unwrap_or("toolu")
-                            .to_string();
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("toolu_{idx}"));
                         let name = cb
                             .and_then(|b| b.get("name"))
                             .and_then(Value::as_str)
@@ -1026,6 +1392,16 @@ fn read_anthropic_response(
                                 }
                             }
                         }
+                        (BlockAcc::Thinking { thinking, .. }, Some("thinking_delta")) => {
+                            if let Some(piece) = delta.get("thinking").and_then(Value::as_str) {
+                                thinking.push_str(piece);
+                            }
+                        }
+                        (BlockAcc::Thinking { signature, .. }, Some("signature_delta")) => {
+                            if let Some(piece) = delta.get("signature").and_then(Value::as_str) {
+                                signature.push_str(piece);
+                            }
+                        }
                         (BlockAcc::Tool { json_buf, .. }, Some("input_json_delta")) => {
                             if let Some(piece) = delta.get("partial_json").and_then(Value::as_str) {
                                 json_buf.push_str(piece);
@@ -1041,11 +1417,37 @@ fn read_anthropic_response(
 
     let mut assistant_blocks = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut thinking_parts = Vec::new();
     for (_, acc) in blocks {
         match acc {
             BlockAcc::Text(t) => {
                 if !t.is_empty() {
                     assistant_blocks.push(json!({ "type": "text", "text": t }));
+                }
+            }
+            BlockAcc::Thinking {
+                thinking,
+                signature,
+            } => {
+                if !thinking.is_empty() {
+                    thinking_parts.push(thinking.clone());
+                }
+                // Anthropic requires a valid signature on replayed thinking blocks; omit unsigned
+                // truncated blocks from history while preserving `thinking` for MaxTokens handoff.
+                if !signature.is_empty() {
+                    assistant_blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": signature,
+                    }));
+                }
+            }
+            BlockAcc::RedactedThinking(data) => {
+                if !data.is_empty() {
+                    assistant_blocks.push(json!({
+                        "type": "redacted_thinking",
+                        "data": data,
+                    }));
                 }
             }
             BlockAcc::Tool { id, name, json_buf } => {
@@ -1073,16 +1475,15 @@ fn read_anthropic_response(
         stop_reason_raw.as_deref(),
         !tool_calls.is_empty(),
     );
-    let assistant_message = if assistant_blocks.is_empty() {
-        json!({ "role": "assistant", "content": [{ "type": "text", "text": cumulative_text }] })
-    } else {
-        json!({ "role": "assistant", "content": assistant_blocks })
-    };
+    let has_assistant_content = !assistant_blocks.is_empty();
+    let assistant_message = json!({ "role": "assistant", "content": assistant_blocks });
 
     Ok(StepOutput {
         text: cumulative_text,
+        thinking: thinking_parts.join("\n"),
         tool_calls,
         assistant_message,
+        has_assistant_content,
         served_model,
         usage,
         stop_reason,
@@ -1111,9 +1512,10 @@ fn parse_anthropic_json(resp: &Value, on_delta: Option<StreamCallback<'_>>) -> R
             ))
         })?;
     let mut text_parts = Vec::new();
+    let mut thinking_parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut assistant_blocks = Vec::new();
-    for blk in blocks {
+    for (idx, blk) in blocks.iter().enumerate() {
         match blk.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(t) = blk.get("text").and_then(Value::as_str) {
@@ -1123,12 +1525,36 @@ fn parse_anthropic_json(resp: &Value, on_delta: Option<StreamCallback<'_>>) -> R
                     }
                 }
             }
+            Some("thinking") => {
+                if let Some(t) = blk.get("thinking").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        thinking_parts.push(t);
+                    }
+                }
+                if blk
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    assistant_blocks.push(blk.clone());
+                }
+            }
+            Some("redacted_thinking") => {
+                if blk
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    assistant_blocks.push(blk.clone());
+                }
+            }
             Some("tool_use") => {
                 let id = blk
                     .get("id")
                     .and_then(Value::as_str)
-                    .unwrap_or("tool-call")
-                    .to_string();
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("toolu_{idx}"));
                 let name = blk
                     .get("name")
                     .and_then(Value::as_str)
@@ -1163,15 +1589,14 @@ fn parse_anthropic_json(resp: &Value, on_delta: Option<StreamCallback<'_>>) -> R
     }
     let stop_reason_raw = resp.get("stop_reason").and_then(Value::as_str);
     let stop_reason = classify_anthropic_stop(true, stop_reason_raw, !tool_calls.is_empty());
-    let assistant_message = if assistant_blocks.is_empty() {
-        json!({ "role": "assistant", "content": [{ "type": "text", "text": text }] })
-    } else {
-        json!({ "role": "assistant", "content": assistant_blocks })
-    };
+    let has_assistant_content = !assistant_blocks.is_empty();
+    let assistant_message = json!({ "role": "assistant", "content": assistant_blocks });
     Ok(StepOutput {
         text,
+        thinking: thinking_parts.join("\n"),
         tool_calls,
         assistant_message,
+        has_assistant_content,
         served_model,
         usage,
         stop_reason,
@@ -1201,12 +1626,14 @@ fn parse_openai_tool_calls(val: Option<&Value>) -> Vec<ToolCall> {
         return Vec::new();
     };
     arr.iter()
-        .filter_map(|item| {
+        .enumerate()
+        .filter_map(|(idx, item)| {
             let id = item
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or("call")
-                .to_string();
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{idx}"));
             let func = item.get("function")?;
             let name = func.get("name").and_then(Value::as_str)?.to_string();
             let raw_args = func.get("arguments");

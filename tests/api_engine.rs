@@ -564,6 +564,10 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
     let layout = Layout::new(dir.clone());
     layout.ensure_dirs().expect("dirs");
 
+    let cancel_flag = dir.join("cancel_ready.flag");
+    let cancel_flag_cmd = format!("touch '{}' && echo cancelling", cancel_flag.display());
+    let cancel_flag_json =
+        serde_json::to_string(&json!({"command": cancel_flag_cmd})).expect("json");
     let step_idx = Arc::new(AtomicUsize::new(0));
     let step_idx_bg = Arc::clone(&step_idx);
     let sse = |v: Value| format!("data: {v}\n\n");
@@ -630,7 +634,7 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
                     sse(json!({
                         "type": "content_block_delta",
                         "index": 0,
-                        "delta": { "type": "input_json_delta", "partial_json": r#"{"command":"echo cancelling"}"# }
+                        "delta": { "type": "input_json_delta", "partial_json": cancel_flag_json }
                     })),
                     sse(json!({ "type": "content_block_stop", "index": 0 })),
                     sse(json!({ "type": "message_delta", "usage": { "output_tokens": 20 } })),
@@ -690,9 +694,8 @@ fn sse_usage_telemetry_mid_turn_steer_cancel_and_session_surgery() {
     drop(reqs);
 
     // 2) Mid-turn cancel: poll_interrupt cancels right after tool execution, preserving valid history!
-    let cancel_polls = AtomicUsize::new(0);
     let cancel_cb = || {
-        if cancel_polls.fetch_add(1, Ordering::SeqCst) == 1 {
+        if cancel_flag.exists() {
             Some(TurnInterrupt::Cancel)
         } else {
             None
@@ -865,14 +868,14 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
                         "data: [DONE]\n\n".into(),
                     ])
                 }
-                // Call 2: max_tool_steps=1 hit -> graceful tool-less wrap-up call!
-                // Default active-turn interleaved thinking preserves `reasoning_content` within the
-                // active turn; simulate a strict endpoint rejecting `reasoning_content` with HTTP 400
-                // so we verify automatic downgrade + retry!
+                // Call 2: max_tool_steps=1 hit -> graceful wrap-up call (keeps tools schema for KV
+                // cache with `tool_choice: "none"`). Default active-turn interleaved thinking
+                // preserves `reasoning_content` within the active turn; simulate a strict endpoint
+                // rejecting `reasoning_content` with HTTP 400 so we verify auto-downgrade + retry!
                 2 => {
-                    assert!(
-                        body.get("tools").is_none(),
-                        "wrap-up call must disable tools"
+                    assert_eq!(
+                        body["tool_choice"], "none",
+                        "wrap-up call must disable tools via tool_choice=none while preserving schema"
                     );
                     let msgs = body["messages"].as_array().expect("messages");
                     let asst = msgs
@@ -891,9 +894,9 @@ fn step_entry_steer_graceful_budget_wrapup_reasoning_scoping_and_stream_options_
                 }
                 // Call 3: retried after auto-downgrade -> `reasoning_content` stripped cleanly!
                 3 => {
-                    assert!(
-                        body.get("tools").is_none(),
-                        "wrap-up call must disable tools"
+                    assert_eq!(
+                        body["tool_choice"], "none",
+                        "wrap-up call must disable tools via tool_choice=none"
                     );
                     let msgs = body["messages"].as_array().expect("messages");
                     let asst = msgs
@@ -1791,5 +1794,565 @@ fn view_image_auto_downscales_oversized_png_over_4mb() {
     );
     server.join().expect("server");
     assert_eq!(recorded.lock().expect("rec").len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openai_chunked_sse_reuses_keepalive_tcp_connection() {
+    let dir = temp_dir("chunked-keepalive");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let tcp_accepts_bg = Arc::clone(&tcp_accepts);
+
+    let server = thread::spawn(move || {
+        let mut handled = 0usize;
+        while handled < 3 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            tcp_accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            while handled < 3 {
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let t = line.trim();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = t.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 && reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                let payload = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "model": "keepalive-m",
+                        "choices": [{"delta": {"content": format!("TURN_{handled}")}, "finish_reason": "stop"}]
+                    })
+                );
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+                let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", payload.len(), payload);
+                if writer.write_all(head.as_bytes()).is_err()
+                    || writer.write_all(chunk.as_bytes()).is_err()
+                    || writer.flush().is_err()
+                {
+                    break;
+                }
+                handled += 1;
+            }
+        }
+    });
+
+    let cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        format!("http://{addr}/v1"),
+        "k",
+        "keepalive-m",
+        layout,
+    );
+    let engine = ApiEngine::new(cfg);
+    let mut sid: Option<String> = None;
+    for i in 0..3 {
+        let r = engine
+            .run_turn(&TurnRequest {
+                system: Some("Sys"),
+                prompt: "ping",
+                session_id: sid.as_deref(),
+                workdir: &dir,
+                env: &[],
+                on_delta: None,
+                poll_interrupt: None,
+            })
+            .expect("keepalive turn");
+        assert_eq!(r.response, format!("TURN_{i}"));
+        sid = r.session_id;
+    }
+    server.join().expect("server");
+    assert_eq!(
+        tcp_accepts.load(Ordering::SeqCst),
+        1,
+        "chunked OpenAI SSE must drain 0\\r\\n\\r\\n after [DONE] so ureq reuses 1 TCP socket"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn max_tokens_text_continuation_preserves_prefix_and_streams_seamlessly() {
+    let dir = temp_dir("maxtok-prefix");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, _recorded, server) = spawn_mock_http(
+        2,
+        Box::new(
+            move |_path, _headers, _body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                0 => MockReply::Sse(vec![
+                    sse(json!({"model": "m", "choices": [{"delta": {"content": "PART_ONE_"}}]})),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "length"}]})),
+                    "data: [DONE]\n\n".into(),
+                ]),
+                _ => MockReply::Sse(vec![
+                    sse(json!({"model": "m", "choices": [{"delta": {"content": "PART_TWO"}}]})),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                    "data: [DONE]\n\n".into(),
+                ]),
+            },
+        ),
+    );
+
+    let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deltas_cb = Arc::clone(&deltas);
+    let cb = move |s: &str| {
+        deltas_cb.lock().expect("deltas").push(s.to_string());
+    };
+
+    let engine = ApiEngine::new(ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "k",
+        "m",
+        layout,
+    ));
+    let r = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Write two parts",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: Some(&cb as StreamCallback<'_>),
+            poll_interrupt: None,
+        })
+        .expect("max_tokens continuation");
+    assert_eq!(r.response, "PART_ONE_PART_TWO");
+    assert_eq!(
+        *deltas.lock().expect("deltas"),
+        vec!["PART_ONE_".to_string(), "PART_ONE_PART_TWO".to_string()]
+    );
+    server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn anthropic_thinking_blocks_is_error_and_max_tokens_tail_handoff() {
+    let dir = temp_dir("ant-thinking");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |ev: &str, v: Value| format!("event: {ev}\ndata: {v}\n\n");
+    let (base_url, _recorded, server) = spawn_mock_http(
+        3,
+        Box::new(
+            move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                // Step 0: unsigned thinking truncated at max_tokens -> hand off tail without poisoning history!
+                0 => MockReply::Sse(vec![
+                    sse(
+                        "message_start",
+                        json!({"type":"message_start","message":{"model":"claude-think","usage":{"input_tokens":50}}}),
+                    ),
+                    sse(
+                        "content_block_start",
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                    ),
+                    sse(
+                        "content_block_delta",
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"LONG_THINK_TAIL_MARKER"}}),
+                    ),
+                    sse(
+                        "message_delta",
+                        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":40}}),
+                    ),
+                    sse("message_stop", json!({"type":"message_stop"})),
+                ]),
+                // Step 1: verify thought tail handed off + no empty assistant message, emit signed thinking + failing bash tool
+                1 => {
+                    let msgs = body["messages"].as_array().expect("msgs");
+                    assert_eq!(
+                        msgs.len(),
+                        1,
+                        "merged into single user msg preserving alternation"
+                    );
+                    let joined = msgs[0].to_string();
+                    assert!(joined.contains("LONG_THINK_TAIL_MARKER"), "got {joined}");
+                    MockReply::Sse(vec![
+                        sse(
+                            "message_start",
+                            json!({"type":"message_start","message":{"model":"claude-think","usage":{"input_tokens":60}}}),
+                        ),
+                        sse(
+                            "content_block_start",
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                        ),
+                        sse(
+                            "content_block_delta",
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan step"}}),
+                        ),
+                        sse(
+                            "content_block_delta",
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc123"}}),
+                        ),
+                        sse(
+                            "content_block_start",
+                            json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"enc_blob"}}),
+                        ),
+                        sse(
+                            "content_block_start",
+                            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_fail","name":"bash","input":{}}}),
+                        ),
+                        sse(
+                            "content_block_delta",
+                            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":r#"{"command":"exit 7"}"#}}),
+                        ),
+                        sse(
+                            "message_delta",
+                            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+                        ),
+                        sse("message_stop", json!({"type":"message_stop"})),
+                    ])
+                }
+                // Step 2: verify signed thinking + redacted_thinking replayed AND tool_result has is_error=true!
+                _ => {
+                    let msgs = body["messages"].as_array().expect("msgs");
+                    let asst = &msgs[1];
+                    assert_eq!(asst["content"][0]["type"], "thinking");
+                    assert_eq!(asst["content"][0]["signature"], "sig_abc123");
+                    assert_eq!(asst["content"][1]["type"], "redacted_thinking");
+                    assert_eq!(asst["content"][1]["data"], "enc_blob");
+                    let user_res = &msgs[2];
+                    assert_eq!(user_res["content"][0]["is_error"], true);
+                    MockReply::Sse(vec![
+                        sse(
+                            "message_start",
+                            json!({"type":"message_start","message":{"model":"claude-think","usage":{"input_tokens":70}}}),
+                        ),
+                        sse(
+                            "content_block_start",
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"THINKING_OK"}}),
+                        ),
+                        sse(
+                            "message_delta",
+                            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
+                        ),
+                        sse("message_stop", json!({"type":"message_stop"})),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let engine = ApiEngine::new(ApiConfig::new(
+        ApiProtocol::Anthropic,
+        base_url,
+        "k",
+        "claude-think",
+        layout,
+    ));
+    let r = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Think and run",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("anthropic thinking turn");
+    assert_eq!(r.response, "THINKING_OK");
+    server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_image_400_evicts_older_images_without_disabling_vision() {
+    let dir = temp_dir("multi-image-evict");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+    let png_bytes = encode_uncompressed_rgb_png(2, 2);
+    fs::write(dir.join("a.png"), &png_bytes).expect("a.png");
+    fs::write(dir.join("b.png"), &png_bytes).expect("b.png");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, _recorded, server) = spawn_mock_http(
+        3,
+        Box::new(
+            move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                0 => MockReply::Sse(vec![
+                    sse(json!({
+                        "model": "mimo-v",
+                        "choices": [{"delta": {"role": "assistant", "tool_calls": [
+                            {"index": 0, "id": "i0", "type": "function", "function": {"name": "view_image", "arguments": r#"{"path":"a.png"}"#}},
+                            {"index": 1, "id": "i1", "type": "function", "function": {"name": "view_image", "arguments": r#"{"path":"b.png"}"#}}
+                        ]}}]
+                    })),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                    "data: [DONE]\n\n".into(),
+                ]),
+                // Simulate MiMo rejecting 2 images with generic HTTP 400 "Invalid request parameters"
+                1 => {
+                    let raw = body["messages"].to_string();
+                    assert_eq!(raw.matches("data:image/png;base64,").count(), 2);
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "Invalid request parameters"}}),
+                    )
+                }
+                // Retry must evict older image keeping newest 1 intact!
+                _ => {
+                    let raw = body["messages"].to_string();
+                    assert_eq!(
+                        raw.matches("data:image/png;base64,").count(),
+                        1,
+                        "expected 1 newest image preserved after multi-image eviction: {raw}"
+                    );
+                    assert!(raw.contains("rejected multi-image payload"));
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "mimo-v", "choices": [{"delta": {"content": "SINGLE_IMG_OK"}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let engine = ApiEngine::new(ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "k",
+        "mimo-v",
+        layout,
+    ));
+    let r = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Compare a.png and b.png",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("multi-image recovery");
+    assert_eq!(r.response, "SINGLE_IMG_OK");
+    server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openai_compat_negotiates_max_completion_tokens_effort_and_tool_choice_fallback() {
+    let dir = temp_dir("compat-neg");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, _recorded, server) = spawn_mock_http(
+        5,
+        Box::new(
+            move |_path, _headers, body| match step_bg.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    assert_eq!(body["max_tokens"], 512);
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}),
+                    )
+                }
+                1 => {
+                    assert_eq!(body["max_completion_tokens"], 512);
+                    assert!(body.get("max_tokens").is_none());
+                    assert_eq!(body["reasoning_effort"], "high");
+                    MockReply::Status(
+                        422,
+                        json!({"error": {"message": "Unknown field: reasoning_effort"}}),
+                    )
+                }
+                2 => {
+                    assert!(body.get("reasoning_effort").is_none());
+                    MockReply::Sse(vec![
+                        sse(json!({
+                            "model": "o-strict",
+                            "choices": [{"delta": {"role": "assistant", "tool_calls": [
+                                {"index": 0, "id": "c0", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"echo ok"}"#}}
+                            ]}}]
+                        })),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+                // Wrap-up call tries tool_choice="none" -> reject -> must fall back to omitting tools!
+                3 => {
+                    assert_eq!(body["tool_choice"], "none");
+                    MockReply::Status(
+                        400,
+                        json!({"error": {"message": "tool_choice 'none' is not supported"}}),
+                    )
+                }
+                _ => {
+                    assert!(body.get("tools").is_none());
+                    MockReply::Sse(vec![
+                        sse(
+                            json!({"model": "o-strict", "choices": [{"delta": {"content": "COMPAT_WRAPPED"}}]}),
+                        ),
+                        sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                        "data: [DONE]\n\n".into(),
+                    ])
+                }
+            },
+        ),
+    );
+
+    let mut cfg = ApiConfig::new(ApiProtocol::OpenAi, base_url, "k", "o-strict", layout);
+    cfg.max_tokens = Some(512);
+    cfg.effort = Some("high".into());
+    cfg.max_tool_steps = 1;
+    let engine = ApiEngine::new(cfg);
+
+    let r = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Test compat",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("compat turn");
+    assert_eq!(r.response, "COMPAT_WRAPPED");
+    server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mid_stream_chunked_drop_retries_and_cancel_aborts_sse_mid_stream() {
+    let dir = temp_dir("sse-retry-cancel");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = thread::spawn(move || {
+        // Request 1: truncated invalid chunked stream (mid-stream I/O error!) -> client must retry!
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n50\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+            );
+            let _ = s.flush();
+            // Drop socket abruptly mid-chunk!
+        }
+        // Request 2 (retry): complete SSE response!
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"RETRIED_STREAM_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+        // Request 3: slow multi-frame SSE stream cancelled mid-stream!
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for i in 0..20 {
+                let frame = format!(
+                    "data: {{\"model\":\"m\",\"choices\":[{{\"delta\":{{\"content\":\"tok{i} \"}}}}]}}\n\n"
+                );
+                if s.write_all(frame.as_bytes()).is_err() || s.flush().is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+    });
+
+    let cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        format!("http://{addr}/v1"),
+        "k",
+        "m",
+        layout,
+    );
+    let engine = ApiEngine::new(cfg);
+
+    let r1 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Stream resiliently",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("mid-stream chunk drop must retry cleanly");
+    assert_eq!(r1.response, "RETRIED_STREAM_OK");
+
+    let t0 = Instant::now();
+    let cancel_after = || {
+        if t0.elapsed() >= Duration::from_millis(120) {
+            Some(TurnInterrupt::Cancel)
+        } else {
+            None
+        }
+    };
+    let r2 = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Stream slowly",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: Some(&cancel_after as InterruptCallback<'_>),
+        })
+        .expect("cancelled mid-SSE turn");
+    assert_eq!(r2.response, "(turn cancelled)");
+    assert!(
+        t0.elapsed() < Duration::from_millis(800),
+        "mid-SSE cancel took too long: {:?}",
+        t0.elapsed()
+    );
+
+    server.join().expect("server");
     let _ = fs::remove_dir_all(&dir);
 }
