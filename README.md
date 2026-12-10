@@ -19,10 +19,11 @@
 ## Design
 
 - **Built for smarter models:** thin, unopinionated primitives that get out of the model's way ([The Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html), [Unhobbling Agent Harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)).
+- **Coding CLIs & subscriptions:** run **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Pi**, **Kimi**, **Grok**, or **Muse** as the primary engine or as detached workers — offloading heavy work to flat-rate subscriptions to minimize metered API spend.
 - **Filesystem bus & open comms:** atomic `0600` files in `state/inbox/` and `state/outbox/` (no sockets, no lost messages on reload) — designed to work natively with **Slack**, **Vercel Board**, self-hosted **Board**, **CLI**, or any integration following the [plugin protocol](PLUGINS.md).
 - **3-tier memory ($0 ingest):** verbatim `events.jsonl` (L2), on-demand SQLite FTS5/SQL (L1), optional `memory.md` (L0) — no lossy extractors ([MemoryTax](https://arxiv.org/abs/2610.29823), [The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)).
 - **Safe self-modification:** `krill boot` supervises kernel + daemons, validates via `krill ctl check`, live-reloads, and auto-rolls back on crash.
-- **Tiny core + plugins:** native Rust `openai`/`anthropic` engine (`0.00%` idle CPU, ~4–32 MB RSS) + zero-dependency Python 3 plugins (`memory`, `workers`, `capabilities`, `heartbeat`, `clone`, plus CLI engines `agy`, `claude`, `codex`, `pi`, `kimi`, `grok`, `muse`).
+- **Tiny core + plugins:** native Rust `openai`/`anthropic` engine (`0.00%` idle CPU, ~4–32 MB RSS) + zero-dependency Python 3 plugins (`memory`, `workers`, `capabilities`, `heartbeat`, `clone`).
 
 ## Install
 
