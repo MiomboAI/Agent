@@ -1,4 +1,4 @@
-//! Crate error type and convenience result alias.
+//! Crate error type, error classification, and convenience result alias.
 
 use std::fmt;
 use std::io;
@@ -6,28 +6,105 @@ use std::io;
 /// Convenient result alias for fallible operations across the crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Coarse classification for structured error handling without string-grepping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Filesystem or transport I/O error.
+    Io,
+    /// JSON serialization or deserialization error.
+    Json,
+    /// Invalid user, config, or protocol input.
+    InvalidInput,
+    /// Operation cancelled by operator or shutdown signal.
+    Cancelled,
+    /// Operation exceeded its configured deadline.
+    Timeout,
+    /// Transient upstream rate limit or overload.
+    RateLimited,
+    /// Uncategorized runtime error.
+    Other,
+}
+
 /// Failure returned by storage, engine, kernel, bootloader, or plugin operations.
 #[derive(Debug)]
 pub struct Error {
+    kind: ErrorKind,
     message: String,
     source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
 }
 
 impl Error {
     /// Construct a plain message error.
+    #[must_use]
     pub fn msg(message: impl Into<String>) -> Self {
+        Self::with_kind(ErrorKind::Other, message)
+    }
+
+    /// Construct a typed message error.
+    #[must_use]
+    pub fn with_kind(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
+            kind,
             message: message.into(),
             source: None,
         }
     }
 
     /// Wrap an I/O error with human-readable context.
+    #[must_use]
     pub fn io(context: impl Into<String>, source: io::Error) -> Self {
         Self {
+            kind: ErrorKind::Io,
             message: context.into(),
             source: Some(Box::new(source)),
         }
+    }
+
+    /// Wrap a JSON error with human-readable context (e.g. file path).
+    #[must_use]
+    pub fn json(context: impl Into<String>, source: serde_json::Error) -> Self {
+        Self {
+            kind: ErrorKind::Json,
+            message: context.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+
+    /// Construct a cancellation error.
+    #[must_use]
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::with_kind(ErrorKind::Cancelled, message)
+    }
+
+    /// Construct a timeout error.
+    #[must_use]
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::with_kind(ErrorKind::Timeout, message)
+    }
+
+    /// Construct an invalid-input error.
+    #[must_use]
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::with_kind(ErrorKind::InvalidInput, message)
+    }
+
+    /// Coarse classification of this error.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Whether this error represents an operator/shutdown cancellation.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.kind, ErrorKind::Cancelled)
+    }
+
+    /// Whether this error represents a timeout.
+    #[must_use]
+    pub const fn is_timeout(&self) -> bool {
+        matches!(self.kind, ErrorKind::Timeout)
     }
 }
 
@@ -56,10 +133,7 @@ impl From<io::Error> for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(source: serde_json::Error) -> Self {
-        Self {
-            message: "json error".into(),
-            source: Some(Box::new(source)),
-        }
+        Self::json("json error", source)
     }
 }
 

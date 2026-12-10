@@ -3,13 +3,19 @@
 //! Reads `$KRILL_ROOT/daemons.json` and/or `KRILL_DAEMONS`, spawns each daemon via
 //! `<bin/current> plugin <name> <args...>` in its own POSIX process group with logs in
 //! `run/logs/<name>.log`, writes live status atomically to `run/daemons.json`, auto-restarts
-//! crashes with exponential backoff, hot-reloads config changes on mtime change, and honors
-//! `krill ctl restart <name|all>` markers (`run/restart.<name>`).
+//! crashes with exponential backoff, hot-reloads valid config changes (preserving live daemons on
+//! parse errors), and honors `krill ctl restart <name|all>` markers (`run/restart.<name>`).
 
-use crate::store::{create_private_dirs, now_ms, write_json_atomic, Layout};
+use super::resolve_link_or_file;
+use crate::error::{Error, Result};
+use crate::store::{
+    create_private_dirs, is_safe_identifier, now_ms, signal_pgid, write_json_atomic_ephemeral,
+    Layout,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const DAEMON_MAX_BACKOFF_SECS: u64 = 30;
 const DAEMON_HEALTHY_RESET_SECS: u64 = 30;
-const DAEMON_POLL_MS: u64 = 80;
+const DAEMON_POLL_MS: u64 = 100;
 const DAEMON_TERM_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +89,7 @@ impl ManagedDaemon {
         })
     }
 
-    fn spawn_now(&mut self, bin: &Path, layout: &Layout) {
+    fn spawn_now(&mut self, bin: &Path, layout: &Layout, count_failure_as_restart: bool) {
         let _ = create_private_dirs(&layout.logs_dir());
         let log_file = OpenOptions::new()
             .create(true)
@@ -122,7 +128,9 @@ impl ManagedDaemon {
             }
             Err(err) => {
                 self.last_exit = Some(format!("spawn failed: {err}"));
-                self.restarts += 1;
+                if count_failure_as_restart {
+                    self.restarts += 1;
+                }
                 self.next_spawn = Some(Instant::now() + Duration::from_secs(self.backoff_secs));
                 self.backoff_secs = (self.backoff_secs * 2).min(DAEMON_MAX_BACKOFF_SECS);
             }
@@ -130,24 +138,34 @@ impl ManagedDaemon {
     }
 
     fn stop_child(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            self.pid = None;
-            return;
-        };
-        let pgid = child.id();
-        signal_pgid(pgid, "-TERM");
-        let deadline = Instant::now() + DAEMON_TERM_GRACE;
-        while Instant::now() < deadline {
-            if child.try_wait().ok().flatten().is_some() {
-                self.pid = None;
-                return;
-            }
+        stop_daemons_parallel(std::slice::from_mut(self));
+    }
+}
+
+/// Stop all running children in `daemons` concurrently under one shared [`DAEMON_TERM_GRACE`] budget.
+fn stop_daemons_parallel(daemons: &mut [ManagedDaemon]) {
+    let mut stopping: Vec<Child> = Vec::new();
+    for d in daemons.iter_mut() {
+        if let Some(child) = d.child.take() {
+            let _ = signal_pgid(child.id(), libc::SIGTERM);
+            stopping.push(child);
+        }
+        d.pid = None;
+    }
+    if stopping.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + DAEMON_TERM_GRACE;
+    while !stopping.is_empty() && Instant::now() < deadline {
+        stopping.retain_mut(|child| child.try_wait().ok().flatten().is_none());
+        if !stopping.is_empty() {
             thread::sleep(Duration::from_millis(25));
         }
-        signal_pgid(pgid, "-KILL");
+    }
+    for mut child in stopping {
+        let _ = signal_pgid(child.id(), libc::SIGKILL);
         let _ = child.kill();
         let _ = child.wait();
-        self.pid = None;
     }
 }
 
@@ -158,12 +176,12 @@ pub(super) struct DaemonSupervisor {
 }
 
 impl DaemonSupervisor {
-    pub(super) fn spawn(layout: Layout, boot_stop: Arc<AtomicBool>) -> Self {
+    pub(super) fn spawn(layout: Layout) -> Self {
         let local_stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&local_stop);
         let handle = thread::Builder::new()
             .name("boot-daemons".into())
-            .spawn(move || run_daemon_loop(layout, boot_stop, stop_flag))
+            .spawn(move || run_daemon_loop(layout, stop_flag))
             .ok();
         Self {
             stop: local_stop,
@@ -181,53 +199,67 @@ impl Drop for DaemonSupervisor {
     }
 }
 
-fn run_daemon_loop(layout: Layout, boot_stop: Arc<AtomicBool>, local_stop: Arc<AtomicBool>) {
+fn config_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn run_daemon_loop(layout: Layout, stop: Arc<AtomicBool>) {
     let mut managed: BTreeMap<String, ManagedDaemon> = BTreeMap::new();
-    let mut last_cfg_mtime: Option<SystemTime> = None;
+    let mut last_cfg_stamp: Option<(SystemTime, u64)> = None;
     let mut first_pass = true;
 
-    while !boot_stop.load(Ordering::Relaxed) && !local_stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) {
         let mut dirty = first_pass;
         first_pass = false;
 
         // Reconcile `daemons.json` + `KRILL_DAEMONS` on startup and whenever `daemons.json` changes.
-        let cfg_mtime = fs::metadata(layout.daemons_config_path())
-            .ok()
-            .and_then(|m| m.modified().ok());
-        if dirty || cfg_mtime != last_cfg_mtime {
-            last_cfg_mtime = cfg_mtime;
-            let specs = load_daemon_specs(&layout);
-            let desired: BTreeMap<String, DaemonSpec> =
-                specs.into_iter().map(|s| (s.name.clone(), s)).collect();
+        let cfg_stamp = config_stamp(&layout.daemons_config_path());
+        if dirty || cfg_stamp != last_cfg_stamp {
+            last_cfg_stamp = cfg_stamp;
+            match load_daemon_specs(&layout) {
+                Ok(specs) => {
+                    let desired: BTreeMap<String, DaemonSpec> =
+                        specs.into_iter().map(|s| (s.name.clone(), s)).collect();
 
-            // Stop removed daemons.
-            let removed: Vec<String> = managed
-                .keys()
-                .filter(|k| !desired.contains_key(*k))
-                .cloned()
-                .collect();
-            for name in removed {
-                if let Some(mut d) = managed.remove(&name) {
-                    d.stop_child();
-                    dirty = true;
+                    let removed_names: Vec<String> = managed
+                        .keys()
+                        .filter(|k| !desired.contains_key(*k))
+                        .cloned()
+                        .collect();
+                    let mut removed_daemons: Vec<ManagedDaemon> = removed_names
+                        .into_iter()
+                        .filter_map(|n| managed.remove(&n))
+                        .collect();
+                    if !removed_daemons.is_empty() {
+                        stop_daemons_parallel(&mut removed_daemons);
+                        dirty = true;
+                    }
+
+                    for (name, spec) in desired {
+                        match managed.get_mut(&name) {
+                            Some(existing) if existing.spec != spec => {
+                                existing.stop_child();
+                                existing.spec = spec;
+                                existing.backoff_secs = 1;
+                                existing.next_spawn = Some(Instant::now());
+                                dirty = true;
+                            }
+                            Some(_) => {}
+                            None => {
+                                managed.insert(name, ManagedDaemon::new(spec, &layout.logs_dir()));
+                                dirty = true;
+                            }
+                        }
+                    }
                 }
-            }
-
-            // Add new daemons or update changed args.
-            for (name, spec) in desired {
-                match managed.get_mut(&name) {
-                    Some(existing) if existing.spec != spec => {
-                        existing.stop_child();
-                        existing.spec = spec;
-                        existing.backoff_secs = 1;
-                        existing.next_spawn = Some(Instant::now());
-                        dirty = true;
-                    }
-                    Some(_) => {}
-                    None => {
-                        managed.insert(name, ManagedDaemon::new(spec, &layout.logs_dir()));
-                        dirty = true;
-                    }
+                Err(err) => {
+                    // Never wipe live production daemons on a syntax typo or partial write.
+                    eprintln!(
+                        "boot: ignoring invalid {}: {err} (keeping {} live daemon(s))",
+                        layout.daemons_config_path().display(),
+                        managed.len()
+                    );
                 }
             }
         }
@@ -238,51 +270,92 @@ fn run_daemon_loop(layout: Layout, boot_stop: Arc<AtomicBool>, local_stop: Arc<A
         if restart_all {
             let _ = fs::remove_file(&all_marker);
         }
-        let active_bin = resolve_active_bin(&layout);
-        for d in managed.values_mut() {
-            let one_marker = layout.restart_marker_path(&d.spec.name);
-            let restart_one = one_marker.exists();
-            if restart_one {
-                let _ = fs::remove_file(&one_marker);
-            }
-            if restart_all || restart_one {
-                d.stop_child();
+
+        let mut active_bin_cache: Option<PathBuf> = None;
+        let mut get_active_bin = || -> PathBuf {
+            active_bin_cache
+                .get_or_insert_with(|| resolve_active_bin(&layout))
+                .clone()
+        };
+
+        if restart_all && !managed.is_empty() {
+            let mut list: Vec<ManagedDaemon> = managed
+                .values_mut()
+                .map(|d| {
+                    let one_marker = layout.restart_marker_path(&d.spec.name);
+                    let _ = fs::remove_file(&one_marker);
+                    ManagedDaemon {
+                        spec: d.spec.clone(),
+                        child: d.child.take(),
+                        pid: d.pid.take(),
+                        started_at: d.started_at,
+                        started_ms: d.started_ms,
+                        restarts: d.restarts,
+                        last_exit: None,
+                        backoff_secs: 1,
+                        next_spawn: None,
+                        log_path: d.log_path.clone(),
+                    }
+                })
+                .collect();
+            stop_daemons_parallel(&mut list);
+            let bin = get_active_bin();
+            for d in managed.values_mut() {
                 d.restarts += 1;
                 d.backoff_secs = 1;
                 d.last_exit = Some("restarted".into());
-                d.spawn_now(&active_bin, &layout);
-                dirty = true;
-                continue;
+                d.spawn_now(&bin, &layout, false);
             }
-
-            if let Some(ref mut child) = d.child {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let uptime = d.started_at.map(|t| t.elapsed()).unwrap_or_default();
-                        d.child = None;
-                        d.pid = None;
-                        d.last_exit = Some(status.to_string());
-                        d.restarts += 1;
-                        if uptime >= Duration::from_secs(DAEMON_HEALTHY_RESET_SECS) {
-                            d.backoff_secs = 1;
-                        }
-                        d.next_spawn = Some(Instant::now() + Duration::from_secs(d.backoff_secs));
-                        d.backoff_secs = (d.backoff_secs * 2).min(DAEMON_MAX_BACKOFF_SECS);
-                        dirty = true;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        d.child = None;
-                        d.pid = None;
-                        d.last_exit = Some(format!("wait error: {err}"));
-                        d.next_spawn = Some(Instant::now() + Duration::from_secs(d.backoff_secs));
-                        dirty = true;
-                    }
-                }
-            } else if let Some(when) = d.next_spawn {
-                if Instant::now() >= when {
-                    d.spawn_now(&active_bin, &layout);
+            dirty = true;
+        } else {
+            for d in managed.values_mut() {
+                let one_marker = layout.restart_marker_path(&d.spec.name);
+                let restart_one = one_marker.exists();
+                if restart_one {
+                    let _ = fs::remove_file(&one_marker);
+                    d.stop_child();
+                    d.restarts += 1;
+                    d.backoff_secs = 1;
+                    d.last_exit = Some("restarted".into());
+                    let bin = get_active_bin();
+                    d.spawn_now(&bin, &layout, false);
                     dirty = true;
+                    continue;
+                }
+
+                if let Some(ref mut child) = d.child {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let uptime = d.started_at.map(|t| t.elapsed()).unwrap_or_default();
+                            d.child = None;
+                            d.pid = None;
+                            d.last_exit = Some(status.to_string());
+                            d.restarts += 1;
+                            if uptime >= Duration::from_secs(DAEMON_HEALTHY_RESET_SECS) {
+                                d.backoff_secs = 1;
+                            }
+                            d.next_spawn =
+                                Some(Instant::now() + Duration::from_secs(d.backoff_secs));
+                            d.backoff_secs = (d.backoff_secs * 2).min(DAEMON_MAX_BACKOFF_SECS);
+                            dirty = true;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            d.stop_child();
+                            d.restarts += 1;
+                            d.last_exit = Some(format!("wait error: {err}"));
+                            d.next_spawn =
+                                Some(Instant::now() + Duration::from_secs(d.backoff_secs));
+                            d.backoff_secs = (d.backoff_secs * 2).min(DAEMON_MAX_BACKOFF_SECS);
+                            dirty = true;
+                        }
+                    }
+                } else if let Some(when) = d.next_spawn {
+                    if Instant::now() >= when {
+                        let bin = get_active_bin();
+                        d.spawn_now(&bin, &layout, true);
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -293,15 +366,14 @@ fn run_daemon_loop(layout: Layout, boot_stop: Arc<AtomicBool>, local_stop: Arc<A
         thread::sleep(Duration::from_millis(DAEMON_POLL_MS));
     }
 
-    for d in managed.values_mut() {
-        d.stop_child();
-    }
+    let mut remaining: Vec<ManagedDaemon> = managed.into_values().collect();
+    stop_daemons_parallel(&mut remaining);
     let _ = fs::remove_file(layout.daemons_state_path());
 }
 
 fn write_daemons_snapshot(layout: &Layout, managed: &BTreeMap<String, ManagedDaemon>) {
     let rows: Vec<Value> = managed.values().map(ManagedDaemon::to_json).collect();
-    let _ = write_json_atomic(
+    let _ = write_json_atomic_ephemeral(
         &layout.daemons_state_path(),
         &json!({
             "supervisor_pid": std::process::id(),
@@ -312,24 +384,12 @@ fn write_daemons_snapshot(layout: &Layout, managed: &BTreeMap<String, ManagedDae
 }
 
 fn resolve_active_bin(layout: &Layout) -> PathBuf {
-    if let Ok(target) = fs::read_link(layout.current_bin()) {
-        let resolved = if target.is_absolute() {
-            target
-        } else {
-            layout
-                .current_bin()
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(target)
-        };
-        if resolved.exists() {
-            return resolved;
-        }
-    }
-    std::env::current_exe().unwrap_or_else(|_| layout.current_bin())
+    resolve_link_or_file(&layout.current_bin())
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| layout.current_bin())
 }
 
-fn load_daemon_specs(layout: &Layout) -> Vec<DaemonSpec> {
+fn load_daemon_specs(layout: &Layout) -> Result<Vec<DaemonSpec>> {
     let mut specs: BTreeMap<String, DaemonSpec> = BTreeMap::new();
     if let Ok(raw_env) = std::env::var("KRILL_DAEMONS") {
         for item in raw_env.split(',') {
@@ -342,68 +402,64 @@ fn load_daemon_specs(layout: &Layout) -> Vec<DaemonSpec> {
             }
         }
     }
-    if let Ok(raw) = fs::read_to_string(layout.daemons_config_path()) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            let list = val
-                .as_array()
-                .or_else(|| val.get("daemons").and_then(Value::as_array));
-            if let Some(items) = list {
-                for item in items {
-                    if let Some(s) = item.as_str() {
-                        let name = s.trim().to_ascii_lowercase();
-                        if is_valid_daemon_name(&name) {
-                            specs.insert(
-                                name.clone(),
-                                DaemonSpec {
-                                    name,
-                                    args: Vec::new(),
-                                },
-                            );
-                        }
-                    } else if let Some(obj) = item.as_object() {
-                        if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
-                            if let Some(n) = obj.get("name").and_then(Value::as_str) {
-                                specs.remove(&n.trim().to_ascii_lowercase());
-                            }
-                            continue;
-                        }
-                        if let Some(raw_name) = obj.get("name").and_then(Value::as_str) {
-                            let name = raw_name.trim().to_ascii_lowercase();
-                            if is_valid_daemon_name(&name) {
-                                let args = obj
-                                    .get("args")
-                                    .and_then(Value::as_array)
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(Value::as_str)
-                                            .map(str::to_string)
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                specs.insert(name.clone(), DaemonSpec { name, args });
-                            }
-                        }
-                    }
+    let cfg_path = layout.daemons_config_path();
+    let raw = match fs::read_to_string(&cfg_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(specs.into_values().collect());
+        }
+        Err(err) => {
+            return Err(Error::io(format!("reading {}", cfg_path.display()), err));
+        }
+    };
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|err| Error::json(format!("parsing {}", cfg_path.display()), err))?;
+    let list = val
+        .as_array()
+        .or_else(|| val.get("daemons").and_then(Value::as_array))
+        .ok_or_else(|| {
+            Error::invalid_input("daemons.json must be a JSON array or {\"daemons\": [...]}")
+        })?;
+    for item in list {
+        if let Some(s) = item.as_str() {
+            let name = s.trim().to_ascii_lowercase();
+            if is_valid_daemon_name(&name) {
+                specs.insert(
+                    name.clone(),
+                    DaemonSpec {
+                        name,
+                        args: Vec::new(),
+                    },
+                );
+            }
+        } else if let Some(obj) = item.as_object() {
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                if let Some(n) = obj.get("name").and_then(Value::as_str) {
+                    specs.remove(&n.trim().to_ascii_lowercase());
+                }
+                continue;
+            }
+            if let Some(raw_name) = obj.get("name").and_then(Value::as_str) {
+                let name = raw_name.trim().to_ascii_lowercase();
+                if is_valid_daemon_name(&name) {
+                    let args = obj
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    specs.insert(name.clone(), DaemonSpec { name, args });
                 }
             }
         }
     }
-    specs.into_values().collect()
+    Ok(specs.into_values().collect())
 }
 
 fn is_valid_daemon_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "all"
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-fn signal_pgid(pgid: u32, sig: &str) {
-    let _ = Command::new("kill")
-        .args([sig, &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    name != "all" && is_safe_identifier(name)
 }

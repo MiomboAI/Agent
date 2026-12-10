@@ -7,8 +7,9 @@ use krill::engine::{resolve_engine, Engine, EngineMode, MockEngine, TurnInterrup
 use krill::error::{Error, Result};
 use krill::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
 use krill::store::{
-    discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin, load_env_file, next_id,
-    now_ms, Address, Event, EventKind, InboxSpool, Layout, Outbound, PluginKind,
+    build_path_with_shim, discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin,
+    next_id, now_ms, parse_env_file, Address, Event, EventKind, InboxSpool, Layout, Outbound,
+    PluginKind,
 };
 use serde_json::json;
 use std::fs;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const WORKER_SYSTEM_PROMPT: &str = "\
@@ -29,7 +30,12 @@ You are a focused worker subagent executing one delegated task in the current wo
 
 fn main() -> ExitCode {
     let layout = Layout::from_env();
-    load_env_file(&layout.env_path());
+    // Apply `.env` once in single-threaded `main()` before any worker threads spawn.
+    for (key, val) in parse_env_file(&layout.env_path()) {
+        if std::env::var_os(&key).is_none() {
+            std::env::set_var(&key, &val);
+        }
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match dispatch(&layout, &args) {
@@ -61,16 +67,22 @@ fn dispatch(layout: &Layout, args: &[String]) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         "kernel" => {
-            let mode = if rest.iter().any(|a| a == "--mock") {
-                EngineMode::Mock
-            } else {
-                EngineMode::Production
-            };
+            let mut mode = EngineMode::Production;
+            for flag in rest {
+                match flag.as_str() {
+                    "--mock" => mode = EngineMode::Mock,
+                    other => {
+                        return Err(Error::invalid_input(format!(
+                            "unknown kernel flag: {other} (supported: --mock)"
+                        )));
+                    }
+                }
+            }
             let engine = resolve_engine(layout, mode)?;
             let stop = register_signals()?;
             match run_kernel(layout.clone(), engine, stop)? {
                 KernelExit::Shutdown => Ok(ExitCode::SUCCESS),
-                KernelExit::Reload => Ok(ExitCode::from(EXIT_RELOAD as u8)),
+                KernelExit::Reload => Ok(ExitCode::from(u8::try_from(EXIT_RELOAD).unwrap_or(75))),
             }
         }
         "ctl" => {
@@ -107,7 +119,7 @@ fn dispatch(layout: &Layout, args: &[String]) -> Result<ExitCode> {
             println!("SELFTEST_OK");
             Ok(ExitCode::SUCCESS)
         }
-        other => Err(Error::msg(format!(
+        other => Err(Error::invalid_input(format!(
             "unknown command: {other}\n\n{}",
             usage()
         ))),
@@ -128,7 +140,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         "openai" => ApiProtocol::OpenAi,
         "anthropic" => ApiProtocol::Anthropic,
         other => {
-            return Err(Error::msg(format!(
+            return Err(Error::invalid_input(format!(
                 "usage: krill turn <openai|anthropic> (got {other:?})"
             )));
         }
@@ -139,7 +151,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         .read_to_string(&mut prompt)
         .map_err(|err| Error::io("reading prompt from stdin", err))?;
     if prompt.trim().is_empty() {
-        return Err(Error::msg(
+        return Err(Error::invalid_input(
             "krill turn requires a non-empty prompt on stdin",
         ));
     }
@@ -169,19 +181,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         .unwrap_or_else(|_| PathBuf::from("krill"))
         .display()
         .to_string();
-    let run_bin = layout.run_bin_dir();
-    let path_env = match std::env::var("PATH") {
-        Ok(existing) if !existing.is_empty() && run_bin.is_dir() => {
-            let bin_str = run_bin.display().to_string();
-            if existing.split(':').any(|p| p == bin_str) {
-                existing
-            } else {
-                format!("{bin_str}:{existing}")
-            }
-        }
-        Ok(existing) => existing,
-        Err(_) => run_bin.display().to_string(),
-    };
+    let path_env = build_path_with_shim(&layout.run_bin_dir());
     let env = vec![
         ("KRILL_ROOT".into(), layout.root().display().to_string()),
         ("KRILL_WORKDIR".into(), workdir.display().to_string()),
@@ -219,7 +219,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
 
 fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
     let Some((name, rest)) = args.split_first() else {
-        return Err(Error::msg("usage: krill plugin <name> [args...]"));
+        return Err(Error::invalid_input("usage: krill plugin <name> [args...]"));
     };
     layout.ensure_dirs()?;
     let listen = if let Ok(plugin) = find_plugin(layout, PluginKind::Comms, name) {
@@ -245,15 +245,34 @@ fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
 fn register_signals() -> Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        // Second signal while already shutting down forces immediate exit (prevents hung drains).
+        signal_hook::flag::register_conditional_shutdown(sig, 1, Arc::clone(&stop))
+            .map_err(|err| Error::io("registering conditional shutdown signal", err))?;
         signal_hook::flag::register(sig, Arc::clone(&stop))
             .map_err(|err| Error::io("registering signal handler", err))?;
     }
     Ok(stop)
 }
 
+struct SelftestGuard {
+    tmp: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Result<KernelExit>>>,
+}
+
+impl Drop for SelftestGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_dir_all(&self.tmp);
+    }
+}
+
 /// Offline self-test verifying inbox → kernel → outbox round trip in an isolated temp dir.
 fn run_selftest() -> Result<()> {
-    let tmp = std::env::temp_dir().join(format!("krill-selftest-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("krill-selftest-{}", next_id("run")));
     let _ = fs::remove_dir_all(&tmp);
     let layout = Layout::new(tmp.clone());
     let stop = Arc::new(AtomicBool::new(false));
@@ -264,16 +283,18 @@ fn run_selftest() -> Result<()> {
         let stop = Arc::clone(&stop);
         thread::spawn(move || run_kernel(layout, engine, stop))
     };
+    let mut guard = SelftestGuard {
+        tmp,
+        stop: Arc::clone(&stop),
+        handle: Some(handle),
+    };
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !layout.ready_path().exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
     }
     if !layout.ready_path().exists() {
-        stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-        let _ = fs::remove_dir_all(&tmp);
-        return Err(Error::msg("selftest kernel did not reach READY"));
+        return Err(Error::timeout("selftest kernel did not reach READY"));
     }
 
     InboxSpool::new(layout.inbox_dir()).push(&Event {
@@ -308,14 +329,17 @@ fn run_selftest() -> Result<()> {
         if got_reply {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
     }
 
-    stop.store(true, Ordering::Relaxed);
-    let exit = handle
+    guard.stop.store(true, Ordering::Relaxed);
+    let exit = guard
+        .handle
+        .take()
+        .expect("selftest handle present")
         .join()
         .map_err(|_| Error::msg("selftest kernel panicked"))??;
-    let _ = fs::remove_dir_all(&tmp);
+    drop(guard);
     if !got_reply || exit != KernelExit::Shutdown {
         return Err(Error::msg("selftest round trip failed"));
     }

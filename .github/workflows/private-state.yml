@@ -1,4 +1,4 @@
-name: Agent v3 CI
+name: Krill CI
 
 on:
   pull_request:
@@ -26,6 +26,8 @@ jobs:
       - name: Lint all targets
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Check documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps
       - name: Run Python plugin test suite
         run: |
@@ -34,7 +36,10 @@ jobs:
       - name: Check patch whitespace
         env:
           CHECK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: git diff --check "$CHECK_BASE" HEAD
+        run: |
+          if [ -n "$CHECK_BASE" ] && [ "$CHECK_BASE" != "0000000000000000000000000000000000000000" ]; then
+            git diff --check "$CHECK_BASE" HEAD
+          fi
       - name: Build reviewed-head release candidate and run selftest
         run: |
           cargo build --locked --release
@@ -43,7 +48,7 @@ jobs:
           cp target/release/krill release-artifact/
           python3 - <<'PYPROOF'
           import hashlib, json, os, pathlib, subprocess
-          binary = pathlib.Path("release-artifact/agent")
+          binary = pathlib.Path("release-artifact/krill")
           proof = {
               "repository": os.environ["GITHUB_REPOSITORY"],
               "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -58,7 +63,7 @@ jobs:
           PYPROOF
       - uses: actions/upload-artifact@v4
         with:
-          name: agent-release-${{ github.event.pull_request.head.sha || github.sha }}
+          name: krill-release-${{ github.event.pull_request.head.sha || github.sha }}
           path: release-artifact/
           if-no-files-found: error
           retention-days: 30

@@ -2,10 +2,12 @@
 name = "krill"
 version = "0.3.0"
 edition = "2021"
+rust-version = "1.91"
 description = "Krill — ultra-minimal file-spool microkernel agent harness with pluggable engine and comms plugins and Layer 0 rollback supervision."
 license = "MIT"
 
 [dependencies]
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"

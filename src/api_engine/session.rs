@@ -223,31 +223,17 @@ impl SessionStore {
     }
 
     pub(super) fn session_path(&self, session_id: &str) -> PathBuf {
-        let safe: String = session_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.sessions_dir.join(format!("{safe}.json"))
+        self.sessions_dir.join(format!(
+            "{}.json",
+            crate::store::sanitize_session_id(session_id)
+        ))
     }
 
     pub(super) fn archive_path(&self, session_id: &str) -> PathBuf {
-        let safe: String = session_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.sessions_dir.join(format!("{safe}.archive.jsonl"))
+        self.sessions_dir.join(format!(
+            "{}.archive.jsonl",
+            crate::store::sanitize_session_id(session_id)
+        ))
     }
 
     /// Return `true` if `session_id` exists in cache or on disk with a non-empty `system` prompt.

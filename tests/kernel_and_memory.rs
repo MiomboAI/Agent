@@ -1009,6 +1009,7 @@ fn self_compaction_survives_turn_end_torn_log_recovers_seq_and_skills_reload_liv
             usage: None,
             revision: 0,
             engine: Some("claude".into()),
+            prompt_hash: None,
         })
         .expect("save cli thread");
     let err = dispatch_ctl(

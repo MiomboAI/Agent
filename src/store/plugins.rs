@@ -1,12 +1,14 @@
 //! Plugin discovery across override, instance-local, and bundled directories.
 
+use super::fs::{is_executable_file, is_safe_identifier};
 use super::Layout;
 use crate::error::{Error, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+const RESERVED_PLUGIN_DIRS: &[&str] = &["engines", "comms", "lib"];
 
 /// Plugin category (`engines` or `comms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +31,7 @@ impl PluginKind {
 }
 
 /// Discovered plugin directory and optional `plugin.json` manifest.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginInfo {
     /// Plugin name (directory basename).
     pub name: String,
@@ -43,8 +45,27 @@ impl PluginInfo {
     /// Locate an executable entrypoint inside this plugin folder (e.g. `"run"`, `"listen"`, `"ctl"`).
     #[must_use]
     pub fn entrypoint(&self, name: &str) -> Option<PathBuf> {
+        if !is_safe_identifier(name) {
+            return None;
+        }
         let path = self.dir.join(name);
         is_executable_file(&path).then_some(path)
+    }
+
+    /// Safe single-segment workspace config filenames declared under `manifest["config_files"]`.
+    #[must_use]
+    pub fn config_files(&self) -> Vec<&str> {
+        self.manifest
+            .get("config_files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -64,6 +85,11 @@ fn disabled_plugins() -> HashSet<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn read_plugin_manifest(dir: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(dir.join("plugin.json")).ok()?;
+    Some(serde_json::from_str(&raw).unwrap_or(Value::Null))
 }
 
 fn scan_plugin_dirs(
@@ -96,13 +122,11 @@ fn scan_plugin_dirs(
             {
                 continue;
             }
-            let raw = fs::read_to_string(path.join("plugin.json")).ok();
-            if policy == ManifestPolicy::Required && raw.is_none() {
-                continue;
-            }
-            let manifest = raw
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(Value::Null);
+            let manifest = match read_plugin_manifest(&path) {
+                Some(m) => m,
+                None if policy == ManifestPolicy::Required => continue,
+                None => Value::Null,
+            };
             found.insert(
                 name.clone(),
                 PluginInfo {
@@ -126,24 +150,39 @@ pub fn discover_plugins(layout: &Layout, kind: PluginKind) -> Vec<PluginInfo> {
     scan_plugin_dirs(dirs, ManifestPolicy::Optional, &[])
 }
 
-/// Resolve one named plugin of `kind`.
+/// Resolve one named plugin of `kind` directly across [`Layout::plugin_search_dirs`] (first match wins).
 ///
 /// # Errors
 ///
-/// Returns an error if the plugin name is invalid or not found.
+/// Returns an error if the plugin name is invalid, disabled, or not found.
 pub fn find_plugin(layout: &Layout, kind: PluginKind, name: &str) -> Result<PluginInfo> {
     let clean = name.trim();
-    if clean.is_empty()
-        || !clean
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-    {
-        return Err(Error::msg(format!("invalid plugin name: {name:?}")));
+    if !is_safe_identifier(clean) {
+        return Err(Error::invalid_input(format!(
+            "invalid plugin name: {name:?}"
+        )));
     }
-    discover_plugins(layout, kind)
-        .into_iter()
-        .find(|p| p.name == clean)
-        .ok_or_else(|| Error::msg(format!("{} plugin not found: {clean}", kind.dir_name())))
+    if disabled_plugins().contains(&clean.to_ascii_lowercase()) {
+        return Err(Error::msg(format!(
+            "{} plugin is disabled: {clean}",
+            kind.dir_name()
+        )));
+    }
+    for base in layout.plugin_search_dirs() {
+        let dir = base.join(kind.dir_name()).join(clean);
+        if dir.is_dir() {
+            let manifest = read_plugin_manifest(&dir).unwrap_or(Value::Null);
+            return Ok(PluginInfo {
+                name: clean.to_string(),
+                dir,
+                manifest,
+            });
+        }
+    }
+    Err(Error::msg(format!(
+        "{} plugin not found: {clean}",
+        kind.dir_name()
+    )))
 }
 
 /// Discover standalone tool plugins directly under `plugins/<name>/` (such as `plugins/memory/`).
@@ -155,28 +194,31 @@ pub fn discover_tool_plugins(layout: &Layout) -> Vec<PluginInfo> {
     scan_plugin_dirs(
         layout.plugin_search_dirs(),
         ManifestPolicy::Required,
-        &["engines", "comms", "lib"],
+        RESERVED_PLUGIN_DIRS,
     )
 }
 
-/// Locate an optional standalone plugin entrypoint under `<plugins_dir>/<subdir>/<entrypoint>`
-/// (e.g. `plugins/memory/ctl`).
+/// Locate an optional standalone tool plugin entrypoint under `<plugins_dir>/<subdir>/<entrypoint>`
+/// (e.g. `plugins/memory/ctl`). Rejects path traversal, reserved category folders, and invalid names.
 #[must_use]
 pub fn find_tool_plugin(layout: &Layout, subdir: &str, entrypoint: &str) -> Option<PathBuf> {
+    let subdir = subdir.trim();
+    let entrypoint = entrypoint.trim();
+    if !is_safe_identifier(subdir)
+        || RESERVED_PLUGIN_DIRS.contains(&subdir)
+        || !is_safe_identifier(entrypoint)
+    {
+        return None;
+    }
     if disabled_plugins().contains(&subdir.to_ascii_lowercase()) {
         return None;
     }
     for base in layout.plugin_search_dirs() {
-        let candidate = base.join(subdir).join(entrypoint);
+        let dir = base.join(subdir);
+        let candidate = dir.join(entrypoint);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
 }

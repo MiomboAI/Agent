@@ -1,0 +1,206 @@
+//! Reply sanitization, silence detection, control command recognition, and error classification.
+
+use crate::error::{Error, ErrorKind};
+
+const MAX_PROVIDER_BANNER_CHARS: usize = 500;
+
+/// True when a message is the `/reset` control command (case-insensitive, surrounding whitespace ignored).
+pub(super) fn is_reset_command(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("/reset")
+}
+
+/// Detect transient concurrency/burst rate limits while excluding permanent quota exhaustion or cancellations.
+pub(super) fn is_transient_rate_limit(err: &Error) -> bool {
+    if err.kind() == ErrorKind::Cancelled {
+        return false;
+    }
+    if err.kind() == ErrorKind::RateLimited {
+        return true;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("cancelled")
+        || lower.contains("quota")
+        || lower.contains("weekly")
+        || lower.contains("billing")
+        || lower.contains("insufficient")
+    {
+        return false;
+    }
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("速率限制")
+        || lower.contains("overloaded")
+        || lower.contains("503")
+}
+
+/// Strip `<think>...</think>` reasoning blocks (case-insensitive) from model output.
+pub(super) fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = find_ascii_ci(rest, "<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        if let Some(end) = find_ascii_ci(after, "</think>") {
+            rest = &after[end + "</think>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let n = needle_lower.len();
+    if n == 0 || haystack.len() < n {
+        return None;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    for i in 0..=hb.len() - n {
+        if hb[i..i + n]
+            .iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Return true if visible reply text represents intentional silence (`SILENCE` / `SILENT` /
+/// `NO_UPDATE` / `NO_REPLY` / `HEARTBEAT_OK` / empty), tolerating common LLM wrappers.
+pub(super) fn is_silence_reply(visible_trimmed: &str) -> bool {
+    if visible_trimmed.is_empty() {
+        return true;
+    }
+    let cleaned = visible_trimmed.trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '*' | '_' | '"' | '\'' | '.' | '!' | '[' | ']' | '(' | ')' | ' ' | '\n' | '\r'
+        )
+    });
+    cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("SILENCE")
+        || cleaned.eq_ignore_ascii_case("SILENT")
+        || cleaned.eq_ignore_ascii_case("NO_UPDATE")
+        || cleaned.eq_ignore_ascii_case("NO_REPLY")
+        || cleaned.eq_ignore_ascii_case("HEARTBEAT_OK")
+}
+
+/// Detect short canned provider quota / usage-limit error banners returned as plain text by
+/// external CLI engines so ambient turns never spam channels and repeated direct hits deduplicate.
+///
+/// Bounded to [`MAX_PROVIDER_BANNER_CHARS`] so long legitimate technical replies discussing
+/// rate/usage limits are never misclassified as provider error banners.
+pub(super) fn is_provider_error_reply(visible_trimmed: &str) -> bool {
+    let low = visible_trimmed.to_ascii_lowercase();
+    if low.starts_with("(turn failed:") {
+        return true;
+    }
+    if visible_trimmed.chars().count() > MAX_PROVIDER_BANNER_CHARS {
+        return false;
+    }
+    (low.contains("usage limit")
+        && (low.contains("reached")
+            || low.contains("until the limit resets")
+            || low.contains("reset")))
+        || low.contains("quota exceeded")
+        || low.contains("insufficient_quota")
+}
+
+/// Normalize a failure notice to a coarse signature for cooldown deduplication.
+pub(super) fn failure_notice_signature(text: &str) -> String {
+    let low = text.to_ascii_lowercase();
+    if low.contains("usage limit")
+        || low.contains("quota")
+        || low.contains("credit")
+        || low.contains("insufficient_balance")
+    {
+        return "quota".to_string();
+    }
+    if low.contains("429") || low.contains("rate limit") || low.contains("rate_limit") {
+        return "rate_limit".to_string();
+    }
+    if low.contains("401")
+        || low.contains("403")
+        || low.contains("unauthorized")
+        || low.contains("invalid api key")
+        || low.contains("expired")
+    {
+        return "auth".to_string();
+    }
+    low.chars().take(96).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_think_and_silence_detection_handle_llm_wrappers() {
+        assert_eq!(
+            strip_think_blocks("<think>hidden</think>\nHello"),
+            "\nHello"
+        );
+        assert_eq!(strip_think_blocks("<THINK>x</THINK>SILENCE"), "SILENCE");
+        for silent in [
+            "",
+            "   ",
+            "SILENCE",
+            "SILENT",
+            "`SILENCE`",
+            "`SILENT`",
+            "**SILENCE**",
+            "[Silence]",
+            "[SILENCE]",
+            "[SILENT]",
+            "(NO_UPDATE)",
+            "NO_REPLY",
+            "HEARTBEAT_OK",
+            "silence.",
+            "NO_UPDATE",
+            "<think>addressed to Alex</think>\n`SILENCE`",
+        ] {
+            let visible = strip_think_blocks(silent);
+            assert!(
+                is_silence_reply(visible.trim()),
+                "expected silence for {silent:?}"
+            );
+        }
+        assert!(!is_silence_reply("SILENCE is golden"));
+        assert!(!is_silence_reply("Done."));
+        assert!(is_provider_error_reply(
+            "I have reached the usage limit on the service that powers me — until the limit resets."
+        ));
+        assert!(is_provider_error_reply(
+            "You've reached your Codex subscription usage limit. Next reset in 6 days."
+        ));
+        assert!(is_provider_error_reply(
+            "(turn failed: HTTP 429 rate limit)"
+        ));
+        assert!(!is_provider_error_reply(
+            "All 12 tests passed and usage limit config is updated."
+        ));
+        let long_discussion = format!(
+            "Here is how we handle usage limit reached and reset windows: {}",
+            "details ".repeat(80)
+        );
+        assert!(!is_provider_error_reply(&long_discussion));
+        assert_eq!(
+            failure_notice_signature("You've reached your weekly usage limit."),
+            "quota"
+        );
+        assert_eq!(
+            failure_notice_signature("(turn failed: HTTP 429 too many requests)"),
+            "rate_limit"
+        );
+        assert_eq!(
+            failure_notice_signature("(turn failed: HTTP 401 unauthorized)"),
+            "auth"
+        );
+    }
+}
