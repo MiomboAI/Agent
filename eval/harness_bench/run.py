@@ -2,7 +2,7 @@
 """Head-to-head coding & agentic eval benchmark runner (`eval/harness_bench/run.py`).
 
 Eval-engineering features:
-  - 27 deterministic, outcome-based tasks split into `dev` (22) and untouched `holdout` (5)
+  - 57 deterministic, outcome-based tasks split into `dev` and untouched `holdout` suites (including `production_frustration`)
   - $0 `--self-check` proving every unsolved workspace fails cleanly before any model runs
   - Multi-trial `--rounds K` reporting `pass@k`, `pass^k` (all-pass reliability), and median latency/tokens
   - Arm-order counterbalancing (alternates arm order on even rounds to cancel route/cache bias)
@@ -43,6 +43,7 @@ if __package__ in (None, ""):
     from harness_bench.tasks_agentic import AGENTIC_TASKS  # type: ignore
     from harness_bench.tasks_coding import CODING_TASKS  # type: ignore
     from harness_bench.tasks_ecosystem import ECOSYSTEM_TASKS  # type: ignore
+    from harness_bench.tasks_frustration import FRUSTRATION_TASKS  # type: ignore
     from harness_bench.tasks_hard import HARD_TASKS  # type: ignore
     from harness_bench.tasks_holdout import HOLDOUT_TASKS  # type: ignore
     from harness_bench.tasks_multimodal import MULTIMODAL_TASKS  # type: ignore
@@ -60,6 +61,7 @@ else:
     from .tasks_agentic import AGENTIC_TASKS
     from .tasks_coding import CODING_TASKS
     from .tasks_ecosystem import ECOSYSTEM_TASKS
+    from .tasks_frustration import FRUSTRATION_TASKS
     from .tasks_hard import HARD_TASKS
     from .tasks_holdout import HOLDOUT_TASKS
     from .tasks_multimodal import MULTIMODAL_TASKS
@@ -77,6 +79,7 @@ ALL_TASKS: list[BenchTask] = (
     + WORKER_TASKS
     + MULTIMODAL_TASKS
     + REALTIME_TASKS
+    + FRUSTRATION_TASKS
 )
 TASK_BY_ID: dict[str, BenchTask] = {t.id: t for t in ALL_TASKS}
 

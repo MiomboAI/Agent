@@ -1158,3 +1158,155 @@ fn self_compaction_survives_turn_end_torn_log_recovers_seq_and_skills_reload_liv
 
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn kernel_suppresses_ambient_quota_dedups_repeated_failures_and_normalizes_silence() {
+    let layout = temp_layout("quota-silence-hygiene");
+    let turn_num = Arc::new(AtomicUsize::new(0));
+    let engine = {
+        let turn_num = Arc::clone(&turn_num);
+        Arc::new(MockEngine::from_fn(move |_req| {
+            let n = turn_num.fetch_add(1, Ordering::SeqCst);
+            match n {
+                // 0: Ambient turn returning canned CLI quota banner -> MUST be suppressed!
+                0 => Ok(TurnResult {
+                    response: "I have reached the usage limit for my Codex subscription.".into(),
+                    session_id: None,
+                    served_model: None,
+                    usage: None,
+                }),
+                // 1: First direct quota banner -> delivered ONCE so user sees the blocker.
+                1 => Ok(TurnResult {
+                    response: "I have reached the usage limit for my Codex subscription.".into(),
+                    session_id: None,
+                    served_model: None,
+                    usage: None,
+                }),
+                // 2: Repeat direct quota banner within cooldown -> MUST be suppressed!
+                2 => Ok(TurnResult {
+                    response: "You've reached your subscription usage limit until reset.".into(),
+                    session_id: None,
+                    served_model: None,
+                    usage: None,
+                }),
+                // 3: Distinct non-retryable error signature (auth) -> delivered ONCE.
+                3 => Err(agent::error::Error::msg("HTTP 401 unauthorized")),
+                // 4: Repeat auth error within cooldown -> MUST be suppressed!
+                4 => Err(agent::error::Error::msg("HTTP 403 invalid api key")),
+                // 5 & 6: Alternate silence sentinels -> MUST be suppressed!
+                5 => Ok(TurnResult {
+                    response: "**SILENT.**".into(),
+                    session_id: None,
+                    served_model: None,
+                    usage: None,
+                }),
+                6 => Ok(TurnResult {
+                    response: "`NO_REPLY`".into(),
+                    session_id: None,
+                    served_model: None,
+                    usage: None,
+                }),
+                // 7: Healthy recovery reply -> delivered AND clears failure cooldown!
+                7 => Ok(TurnResult {
+                    response: "Back online and fixed.".into(),
+                    session_id: None,
+                    served_model: None,
+                    usage: None,
+                }),
+                // 8: New quota banner AFTER healthy recovery -> delivered again!
+                _ => Ok(TurnResult {
+                    response: "Quota exceeded after recovery.".into(),
+                    session_id: None,
+                    served_model: None,
+                    usage: None,
+                }),
+            }
+        }))
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    let spool = InboxSpool::new(layout.inbox_dir());
+    let addr = Address::try_new("cli:authorship").expect("addr");
+    let push_ev = |id: &str, text: &str, ambient: bool| {
+        spool
+            .push(&Event {
+                id: id.into(),
+                addr: addr.clone(),
+                kind: EventKind::Message,
+                sender: "derek".into(),
+                trust: Some(TrustTier::Owner),
+                text: text.into(),
+                ts_ms: now_ms(),
+                from_bot: false,
+                ambient,
+                addressed_to_other: false,
+            })
+            .expect("push");
+    };
+
+    // Push sequentially after waiting for each turn_num to advance so ordering is 100% deterministic.
+    let wait_turn = |want: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while turn_num.load(Ordering::SeqCst) < want && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            turn_num.load(Ordering::SeqCst),
+            want,
+            "timed out waiting for turn {want}"
+        );
+    };
+
+    push_ev("q0", "ambient chatter in channel", true);
+    wait_turn(1);
+    push_ev("q1", "direct ping 1", false);
+    wait_turn(2);
+    push_ev("q2", "dont talk in this thread anymore", false);
+    wait_turn(3);
+    push_ev("q3", "direct ping 3", false);
+    wait_turn(4);
+    push_ev("q4", "direct ping 4", false);
+    wait_turn(5);
+    push_ev("q5", "silence variant 1", false);
+    wait_turn(6);
+    push_ev("q6", "silence variant 2", false);
+    wait_turn(7);
+    push_ev("q7", "are you back?", false);
+    wait_turn(8);
+    push_ev("q8", "post recovery check", false);
+    wait_turn(9);
+
+    let replies = wait_outbox(&layout, "cli", 4, Duration::from_secs(5));
+    // Give the spool a short beat to confirm no extra (5th) reply was emitted.
+    thread::sleep(Duration::from_millis(100));
+    let final_replies = wait_outbox(&layout, "cli", 5, Duration::from_millis(100));
+
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    assert_eq!(
+        replies.len(),
+        4,
+        "expected exactly 4 replies, got: {:?}",
+        replies.iter().map(|r| &r.text).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        final_replies.len(),
+        4,
+        "unexpected duplicate/leaked reply: {:?}",
+        final_replies.iter().map(|r| &r.text).collect::<Vec<_>>()
+    );
+    assert!(final_replies[0].text.contains("usage limit"));
+    assert!(final_replies[1].text.contains("401 unauthorized"));
+    assert_eq!(final_replies[2].text, "Back online and fixed.");
+    assert_eq!(final_replies[3].text, "Quota exceeded after recovery.");
+
+    let _ = fs::remove_dir_all(layout.root());
+}

@@ -23,6 +23,36 @@ LEASE_MAX_MINUTES = 120 * 24 * 60
 
 _MENTION_RE = re.compile(r"<@(U[A-Z0-9]+|W[A-Z0-9]+)(?:\|[^>]*)?>")
 _THINK_RE = re.compile(r"(?is)<think>[\s\S]*?</think>")
+_SILENCE_TOKENS = frozenset({"silence", "silent", "no_update", "no_reply", "heartbeat_ok"})
+
+
+def is_silence_text(text: str) -> bool:
+    """Return True if rendered text is empty or a bare internal silence sentinel."""
+    visible = _THINK_RE.sub("", text or "").strip()
+    if not visible:
+        return True
+    cleaned = visible.strip("`*_\"'.![]() \t\r\n")
+    return not cleaned or cleaned.lower() in _SILENCE_TOKENS
+
+
+def failure_banner_signature(text: str) -> str | None:
+    """Return a canonical signature if `text` is a harness/provider failure banner, else None."""
+    visible = _THINK_RE.sub("", text or "").strip()
+    low = visible.lower()
+    if (
+        "usage limit" in low
+        and ("reached" in low or "until the limit resets" in low or "reset" in low)
+    ) or "quota exceeded" in low or "insufficient_quota" in low:
+        return "quota"
+    if low.startswith("(turn failed:"):
+        if "429" in low or "rate limit" in low or "rate_limit" in low:
+            return "rate_limit"
+        if "quota" in low or "usage limit" in low or "credit" in low:
+            return "quota"
+        if "401" in low or "403" in low or "unauthorized" in low or "expired" in low:
+            return "auth"
+        return low[:96]
+    return None
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _RESTORE_RE = re.compile("\x01(\\d+)\x02")
 _PROSE_RULES: list[tuple[re.Pattern[str], str]] = [
@@ -656,6 +686,8 @@ class SlackApi:
         return {"ok": True, "channel": channel, "thread_ts": thread_ts, "status": status}
 
     def send_rendered(self, target: SlackTarget, text: str) -> dict[str, Any]:
+        if is_silence_text(text):
+            return {"posted": False}
         plan = plan_post(text)
         kind = plan["kind"]
         if kind == "empty":
@@ -683,8 +715,28 @@ class SlackApi:
             res["fallback"] = True
             return res
 
+    def send_partial_rendered(self, target: SlackTarget, text: str) -> dict[str, Any]:
+        """Post the first in-progress streamed snapshot as ONE Slack message so subsequent
+        `update_rendered(..., partial=True/False)` calls always edit it cleanly in place."""
+        if is_silence_text(text):
+            return {"posted": False}
+        plan = plan_post(text)
+        kind = plan["kind"]
+        if kind == "empty":
+            return {"posted": False}
+        preview = plan["fallback"] if kind == "markdown_block" else plan["chunks"][0]
+        if len(preview) > MAX_SLACK_TEXT - 4:
+            preview = preview[: MAX_SLACK_TEXT - 4].rstrip() + " …"
+        body: dict[str, Any] = {"channel": target.channel, "text": preview}
+        if target.thread_ts:
+            body["thread_ts"] = target.thread_ts
+        data = self.post("chat.postMessage", body)
+        return {"posted": True, "ts": data.get("ts")}
+
     def update_rendered(self, target: SlackTarget, existing_ts: str, text: str, partial: bool = False) -> dict[str, Any]:
         """Update an in-progress streamed Slack message in place via `chat.update`."""
+        if is_silence_text(text):
+            return {"posted": False, "ts": existing_ts}
         plan = plan_post(text)
         kind = plan["kind"]
         if kind == "empty":

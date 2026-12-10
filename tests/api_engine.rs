@@ -1599,3 +1599,196 @@ fn resource_budget_clock_appended_only_on_longer_turns() {
     assert_eq!(recorded.lock().expect("rec").len(), 5);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Build a minimal valid uncompressed RGB PNG (zlib stored blocks, zero external crates).
+fn encode_uncompressed_rgb_png(width: u32, height: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_buf = Vec::with_capacity(4 + data.len());
+        crc_buf.extend_from_slice(tag);
+        crc_buf.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+
+    let stride = (width as usize) * 3;
+    let mut raw = Vec::with_capacity((height as usize) * (1 + stride));
+    for y in 0..height {
+        raw.push(0); // filter type None
+        let r = ((y * 255) / height.max(1)) as u8;
+        for x in 0..width {
+            let g = ((x * 255) / width.max(1)) as u8;
+            raw.push(r);
+            raw.push(g);
+            raw.push(180);
+        }
+    }
+
+    // Wrap raw scanlines in valid zlib stored (uncompressed) DEFLATE stream.
+    let mut zdata = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zdata.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let take = (raw.len() - offset).min(65535);
+        let is_final = u8::from(offset + take == raw.len());
+        zdata.push(is_final);
+        let len_u16 = take as u16;
+        zdata.extend_from_slice(&len_u16.to_le_bytes());
+        zdata.extend_from_slice(&(!len_u16).to_le_bytes());
+        zdata.extend_from_slice(&raw[offset..offset + take]);
+        offset += take;
+    }
+    zdata.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit truecolor RGB
+
+    let mut png = Vec::with_capacity(zdata.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zdata);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn view_image_auto_downscales_oversized_png_over_4mb() {
+    let has_resizer = ["sips", "ffmpeg", "magick", "convert"].iter().any(|bin| {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if !has_resizer {
+        return;
+    }
+
+    let dir = temp_dir("oversized-view-image");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    // 1250x1250 uncompressed RGB PNG -> ~4.69 MiB (> 4 MiB limit).
+    let png_bytes = encode_uncompressed_rgb_png(1250, 1250);
+    assert!(
+        png_bytes.len() > 4 * 1024 * 1024,
+        "expected >4 MiB test PNG, got {}",
+        png_bytes.len()
+    );
+    let img_path = dir.join("huge_screenshot.png");
+    fs::write(&img_path, &png_bytes).expect("write huge png");
+    let orig_len = png_bytes.len();
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_bg = Arc::clone(&step);
+    let sse = |v: Value| format!("data: {v}\n\n");
+    let (base_url, recorded, server) = spawn_mock_http(
+        2,
+        Box::new(move |_path, _headers, body| {
+            let n = step_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                MockReply::Sse(vec![
+                    sse(json!({
+                        "model": "vlm-test",
+                        "choices": [{"delta": {
+                            "role": "assistant",
+                            "tool_calls": [{"index": 0, "id": "call_img", "type": "function",
+                                            "function": {"name": "view_image", "arguments": r#"{"path":"huge_screenshot.png"}"#}}]
+                        }}]
+                    })),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})),
+                    "data: [DONE]\n\n".into(),
+                ])
+            } else {
+                let msgs = body["messages"].as_array().expect("messages");
+                let tool_txt = msgs
+                    .iter()
+                    .find(|m| m["role"] == "tool")
+                    .and_then(|m| m["content"].as_str())
+                    .expect("tool output");
+                assert!(
+                    tool_txt.contains("image/jpeg") && tool_txt.contains("auto-downscaled from"),
+                    "expected auto-downscaled JPEG note, got: {tool_txt}"
+                );
+                let img_url = msgs
+                    .iter()
+                    .filter(|m| m["role"] == "user")
+                    .filter_map(|m| m["content"].as_array())
+                    .flatten()
+                    .find_map(|p| p["image_url"]["url"].as_str())
+                    .expect("attached data URL");
+                assert!(
+                    img_url.starts_with("data:image/jpeg;base64,/9j/"),
+                    "expected valid JPEG base64 header, got prefix: {}",
+                    &img_url[..img_url.len().min(48)]
+                );
+                assert!(
+                    img_url.len() < 4 * 1024 * 1024,
+                    "downscaled data URL still huge: {}",
+                    img_url.len()
+                );
+                MockReply::Sse(vec![
+                    sse(
+                        json!({"model": "vlm-test", "choices": [{"delta": {"content": "DOWNSCALED_OK"}}]}),
+                    ),
+                    sse(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+                    "data: [DONE]\n\n".into(),
+                ])
+            }
+        }),
+    );
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "k",
+        "vlm-test",
+        layout.clone(),
+    );
+    cfg.max_tool_steps = 5;
+    let engine = ApiEngine::new(cfg);
+    let r = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Inspect huge_screenshot.png",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("oversized view_image turn");
+    assert_eq!(r.response, "DOWNSCALED_OK");
+    // Original file on disk must remain completely untouched.
+    assert_eq!(
+        fs::metadata(&img_path).expect("stat").len() as usize,
+        orig_len
+    );
+    server.join().expect("server");
+    assert_eq!(recorded.lock().expect("rec").len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
