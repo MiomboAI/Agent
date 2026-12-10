@@ -49,10 +49,25 @@ All runs use **DeepSeek Direct (`deepseek-reasoner`)** in isolated sandboxes/con
 | **Terminal-Bench 2.0** (56 connected) | **49/56 (87.5%)** | 42/56 (75.0%) | — |
 | **Sealed holdouts** (14 tasks) | **13/14** (16.6s) | 12/14 (18.5s) | 9/14 (57.9s) |
 | **Production frustration** (6 × 2r) | **12/12** (16.98s) | 12/12 (18.09s) | 5/6 (33.60s) |
-| **Base wire prompt** | **2.45 KB** | 3.11 KB | — |
 | **Turn cancel latency** | **32 ms** | — | 393 ms |
 
 <sub>†Freehand hit 15 container SSL errors on full TB2; `0` Freehand-only passes across all 71 tasks. Sealed holdout input tokens: Krill `70.2k` vs OpenClaw `182.6k` (`2.6×`).</sub>
+
+### Runtime & Memory vs Freehand (Localhost SSE)
+
+| Metric | Krill (Rust) | Freehand (Python) | Delta |
+| :--- | :---: | :---: | :---: |
+| **Cold boot** | **2.6 ms** | 82.3 ms | **32× faster** |
+| **Peak RAM (warm ping)** | **4.04 MB** | 29.04 MB | **7.2× less RAM** |
+| **Peak RAM (10-step `bash`)** | **4.33 MB** | 35.61 MB | **8.2× less RAM** |
+| **Peak RAM (150-turn history)** | **6.70 MB** | 33.55 MB | **5.0× less RAM** |
+| **Warm 1-turn ping** | **3.34 ms** | 8.05 ms | **2.4× faster** |
+| **10-step `bash` loop** | **30.2 ms** (`3.02 ms/step`) | 139.8 ms (`13.98 ms/step`) | **4.6× faster** |
+| **4× 200 ms parallel `bash`** | **412.9 ms** | 1,076.5 ms | **2.6× faster** |
+| **1.5 MB stdout tail capture** | **30.8 ms** (`4.29 MB`) | 49.7 ms (`33.50 MB`) | **1.6× faster, 7.8× less RAM** |
+| **10× control CLI (`ctl`)** | **19.6 ms** | 146.6 ms | **7.5× faster** |
+| **Base wire prompt** | **2.45 KB** | 3.11 KB | **−21% smaller** |
+| **HTTPS keep-alive** | Persistent TLS pool | Fresh TLS/step (`+12.6 ms`) | **Zero re-handshake** |
 
 ## Design
 
