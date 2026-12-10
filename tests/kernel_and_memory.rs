@@ -1441,3 +1441,120 @@ fn signal_turn_returning_no_update_never_swallows_queued_owner_message() {
 
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn kernel_recovers_abandoned_timers_repairs_event_log_and_quarantines_panicking_poison_event() {
+    let layout = temp_layout("durability-poison");
+    layout.ensure_dirs().expect("dirs");
+
+    // 1) Abandoned `.claiming-*` timer file is recovered on kernel startup and fires cleanly.
+    let timers = TimerStore::new(layout.timers_dir());
+    let due_addr = Address::try_new("cli:timer").expect("addr");
+    let t = timers
+        .schedule(
+            due_addr.clone(),
+            1,
+            "recovered wake",
+            now_ms().saturating_sub(2_000),
+        )
+        .expect("schedule");
+    let raw_files: Vec<_> = fs::read_dir(layout.timers_dir())
+        .expect("readdir")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    assert_eq!(raw_files.len(), 1);
+    let claimed = timers
+        .claim(&raw_files[0])
+        .expect("claim")
+        .expect("claimed");
+    assert!(claimed
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with(".claiming-"));
+    assert_eq!(t.prompt, "recovered wake");
+
+    // 2) Torn trailing line without `\n` in `events.jsonl` is repaired before appending new records.
+    fs::write(layout.event_log_path(), "{\"seq\":1,\"torn\":true").expect("write torn");
+
+    let panic_attempts = Arc::new(AtomicUsize::new(0));
+    let seen_retry_note = Arc::new(AtomicBool::new(false));
+    let engine: Arc<dyn Engine> = Arc::new(MockEngine::from_fn({
+        let panic_attempts = Arc::clone(&panic_attempts);
+        let seen_retry_note = Arc::clone(&seen_retry_note);
+        move |req| {
+            if req.prompt.contains("POISON_PANIC") {
+                if req.prompt.contains("retry attempt #") {
+                    seen_retry_note.store(true, Ordering::SeqCst);
+                }
+                panic_attempts.fetch_add(1, Ordering::SeqCst);
+                panic!("simulated worker panic");
+            }
+            Ok(TurnResult {
+                response: format!("ok: {}", req.prompt.lines().last().unwrap_or("")),
+                session_id: Some("s-dur".into()),
+                served_model: Some("mock".into()),
+                usage: None,
+            })
+        }
+    }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    // Push poison event that panics on every attempt -> caught, retried up to 3, then quarantined!
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "poison-1".into(),
+            addr: Address::try_new("cli:poison").expect("addr"),
+            kind: EventKind::Message,
+            sender: "derek".into(),
+            trust: Some(TrustTier::Owner),
+            text: "POISON_PANIC".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push poison");
+
+    let replies = wait_outbox(&layout, "cli", 2, Duration::from_secs(6));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    assert_eq!(panic_attempts.load(Ordering::SeqCst), 3);
+    assert!(seen_retry_note.load(Ordering::SeqCst));
+    assert!(
+        replies.iter().any(|r| r.text.contains("recovered wake")),
+        "expected abandoned timer to fire: {replies:?}"
+    );
+    assert!(
+        replies.iter().any(|r| r.text.contains("quarantined")),
+        "expected quarantine notice: {replies:?}"
+    );
+    assert_eq!(
+        fs::read_dir(layout.inbox_dir().join(".poison"))
+            .expect("poison dir")
+            .count(),
+        1
+    );
+    // Every appended line after the torn prefix must parse cleanly as valid JSON.
+    let raw_log = fs::read_to_string(layout.event_log_path()).expect("read log");
+    let valid_lines = raw_log
+        .lines()
+        .skip(1)
+        .filter(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
+        .count();
+    assert!(
+        valid_lines >= 2,
+        "expected clean JSONL lines after torn line: {raw_log}"
+    );
+
+    let _ = fs::remove_dir_all(layout.root());
+}

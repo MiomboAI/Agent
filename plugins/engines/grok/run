@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-from krill_plugin import StreamEmitter, emit_turn, engine_config, read_prompt, run_messages_stream
+from krill_plugin import StreamEmitter, emit_turn, engine_config, prompt_file, read_prompt, run_messages_stream
 
 EFFORT_MAP = {"max": "xhigh", "xhigh": "xhigh", "high": "high", "medium": "medium", "low": "low"}
 
@@ -14,17 +14,18 @@ effort = EFFORT_MAP.get(cfg["effort"], cfg["effort"])
 session_id = cfg["session_id"]
 
 # `streaming-messages-json` + `--include-partial-messages` emits Anthropic-Messages-style NDJSON with
-# live text deltas; the final `result` event carries reply, session, usage, and cost.
-argv = [cfg["binary"], "--always-approve"]
-if session_id:
-    argv.extend(["--resume", session_id])
-argv.extend([
-    "-p", prompt, "-m", model,
-    "--output-format", "streaming-messages-json", "--include-partial-messages",
-])
-if effort:
-    argv.extend(["--reasoning-effort", effort])
-argv.extend(cfg["extra_args"])
+# live text deltas; `--prompt-file` avoids argv E2BIG on large prompts.
+with prompt_file(prompt) as pfile:
+    argv = [cfg["binary"], "--always-approve"]
+    if session_id:
+        argv.extend(["--resume", session_id])
+    argv.extend([
+        "--prompt-file", pfile, "-m", model,
+        "--output-format", "streaming-messages-json", "--include-partial-messages",
+    ])
+    if effort:
+        argv.extend(["--reasoning-effort", effort])
+    argv.extend(cfg["extra_args"])
 
-text, sid, served, usage = run_messages_stream(argv, "grok", StreamEmitter())
+    text, sid, served, usage = run_messages_stream(argv, "grok", StreamEmitter())
 emit_turn(response=text, session_id=sid or session_id, served_model=served or model, usage=usage)

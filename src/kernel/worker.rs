@@ -26,6 +26,7 @@ const STREAM_UPDATE_INTERVAL: Duration = Duration::from_millis(600);
 const STREAM_MIN_CHARS: usize = 40;
 const FAILURE_NOTICE_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_TRACKED_FAILURE_NOTICES: usize = 512;
+const MAX_EVENT_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SteerPolicy {
@@ -196,21 +197,21 @@ impl KernelCore {
                 to_spawn.push(addr);
             }
         }
-        for addr in to_spawn {
+        for (idx, addr) in to_spawn.iter().enumerate() {
             let core = Arc::clone(self);
+            let spawn_addr = addr.clone();
             if let Err(err) = thread::Builder::new()
                 .name("krill-turn".into())
-                .spawn(move || core.run_address_worker(addr.clone()))
+                .spawn(move || core.run_address_worker(spawn_addr))
             {
-                eprintln!("kernel: failed spawning worker thread: {err}");
+                eprintln!("kernel: failed spawning worker thread for {addr}: {err}");
                 let mut guard = self.state.lock().expect("queue lock poisoned");
-                // Re-queue into `waiting` so the turn is retried once thread pressure clears.
-                for key in guard.active.clone() {
-                    if !guard.running.contains_key(&key) {
-                        guard.active.remove(&key);
-                        if !guard.waiting.contains(&key) {
-                            guard.waiting.push_back(key);
-                        }
+                // Re-queue only the unspawned addresses from this batch so active workers
+                // between turns are never duplicated.
+                for failed_addr in &to_spawn[idx..] {
+                    guard.active.remove(failed_addr);
+                    if !guard.waiting.contains(failed_addr) {
+                        guard.waiting.push_back(failed_addr.clone());
                     }
                 }
                 if guard.active.is_empty() {
@@ -357,8 +358,53 @@ impl KernelCore {
                     );
                 }
                 self.write_active_snapshot();
-                self.process_one(&spooled, turn_started_ms);
-                self.inbox.complete(&spooled.path);
+                let attempt = self.inbox.record_attempt(&spooled.path);
+                if attempt > MAX_EVENT_ATTEMPTS {
+                    eprintln!(
+                        "kernel: quarantining poison event {} on {} after {} attempts",
+                        spooled.event.id,
+                        addr,
+                        attempt - 1
+                    );
+                    self.inbox.quarantine_poison(&spooled.path);
+                    if spooled.event.kind == EventKind::Message && !spooled.event.ambient {
+                        self.deliver_failure_notice(
+                            &spooled.event,
+                            "(event quarantined after repeated crashes/interruptions; check kernel logs)",
+                            None,
+                        );
+                    }
+                } else {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.process_one(&spooled, turn_started_ms, attempt);
+                    }));
+                    match res {
+                        Ok(()) => self.inbox.complete(&spooled.path),
+                        Err(payload) => {
+                            let panic_msg = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("unknown panic");
+                            eprintln!(
+                                "kernel: turn worker panicked on {} (attempt {attempt}/{MAX_EVENT_ATTEMPTS}): {panic_msg}",
+                                addr
+                            );
+                            if attempt >= MAX_EVENT_ATTEMPTS {
+                                self.inbox.quarantine_poison(&spooled.path);
+                                if spooled.event.kind == EventKind::Message
+                                    && !spooled.event.ambient
+                                {
+                                    self.deliver_failure_notice(
+                                        &spooled.event,
+                                        "(turn panicked repeatedly and was quarantined; check kernel logs)",
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 {
                     let mut guard = self.state.lock().expect("queue lock poisoned");
                     guard.running.remove(&addr);
@@ -441,7 +487,7 @@ impl KernelCore {
         )))
     }
 
-    fn process_one(self: &Arc<Self>, spooled: &SpooledEvent, turn_started_ms: u64) {
+    fn process_one(self: &Arc<Self>, spooled: &SpooledEvent, turn_started_ms: u64, attempt: u32) {
         let event = &spooled.event;
         let existing = match self.threads.load(&event.addr) {
             Ok(rec) => rec,
@@ -479,7 +525,7 @@ impl KernelCore {
         };
         let workdir = resolve_turn_workdir(&self.layout);
         let (system, prompt, prompt_hash) =
-            self.build_turn_prompts(event, prompt_need, prev_prompt_hash, &workdir);
+            self.build_turn_prompts(event, prompt_need, prev_prompt_hash, &workdir, attempt);
         let env = vec![
             (
                 "KRILL_ROOT".into(),
@@ -784,6 +830,7 @@ impl KernelCore {
         need: SystemPromptNeed,
         prev_prompt_hash: Option<u64>,
         workdir: &Path,
+        attempt: u32,
     ) -> (Option<String>, String, u64) {
         let surgery = if self.engine.supports_session_surgery() {
             SessionSurgerySupport::Supported
@@ -817,6 +864,11 @@ impl KernelCore {
         );
         if changed && need == SystemPromptNeed::OnlyIfChanged {
             header.push_str("\n[harness: identity/system/memory updated on disk]");
+        }
+        if attempt > 1 {
+            header.push_str(&format!(
+                "\n[harness: retry attempt #{attempt} — previous attempt was interrupted before completion; inspect current state before repeating any side-effecting action]"
+            ));
         }
         if event.ambient {
             if event.addressed_to_other {

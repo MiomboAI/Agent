@@ -1549,7 +1549,7 @@ fn resource_budget_clock_appended_only_on_longer_turns() {
                 assert_eq!(last_tool["role"], "tool");
                 let txt = last_tool["content"].as_str().unwrap_or("");
                 assert!(
-                    txt.contains("[budget: step 4/10 | elapsed ") && txt.contains("/300s]"),
+                    txt.contains("[budget: step 4/10 | elapsed ") && txt.contains("/900s]"),
                     "missing budget clock on step 4: {txt}"
                 );
             }
@@ -2434,6 +2434,103 @@ fn sse_streaming_only_polls_cancel_mask_and_never_drops_buffered_trailing_steer(
         "expected CancelOnly polls during HTTP/SSE"
     );
     assert_eq!(recorded.lock().expect("rec").len(), 2);
+
+    server.join().expect("server");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mid_sse_turn_deadline_routes_to_graceful_wrap_up() {
+    let dir = temp_dir("deadline-wrapup");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let reqs_bg = Arc::clone(&requests);
+
+    let server = thread::spawn(move || {
+        for req_idx in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            let mut content_len = 0usize;
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                line.clear();
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body);
+            reqs_bg.fetch_add(1, Ordering::SeqCst);
+
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            if req_idx == 0 {
+                let c1 = format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"role": "assistant", "content": "working..."}}]})
+                );
+                let _ = stream.write_all(c1.as_bytes());
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(1_150));
+                let c2 = format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"content": "late"}}]})
+                );
+                let _ = stream.write_all(c2.as_bytes());
+                let _ = stream.flush();
+            } else {
+                let c1 = format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"role": "assistant", "content": "WRAPPED_UP_CLEANLY"}}]})
+                );
+                let c2 = format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                );
+                let _ = stream.write_all(c1.as_bytes());
+                let _ = stream.write_all(c2.as_bytes());
+                let _ = stream.write_all(b"data: [DONE]\n\n");
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        format!("http://{addr}/v1"),
+        "k",
+        "m",
+        layout,
+    );
+    cfg.turn_timeout = Duration::from_secs(1);
+    let engine = ApiEngine::new(cfg);
+
+    let res = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Do long analysis",
+            session_id: None,
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            poll_interrupt: None,
+        })
+        .expect("deadline must wrap up cleanly, not return Err(cancelled)");
+    assert_eq!(res.response, "WRAPPED_UP_CLEANLY");
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
 
     server.join().expect("server");
     let _ = fs::remove_dir_all(&dir);

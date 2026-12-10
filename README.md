@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Minimal, self-modifiable personal agent harness — designed for the model of the future.</strong><br>
-  1.7–2.3 MB native Rust binary (5 crates, zero Tokio) &middot; 2.6 ms boot &middot; 0.00% idle CPU &middot; ~4 MB RAM
+  1.9–2.6 MB native Rust binary (5 direct crates, zero Tokio) &middot; 2.6 ms boot &middot; 0.00% idle CPU &middot; ~4 MB RAM
 </p>
 
 <p align="center">
@@ -18,8 +18,8 @@
 
 ## Design
 
-- **Bare-metal performance & low memory footprint:** a top design consideration so many concurrent agents can run on modest hardware — compiled to a single native Rust binary (`1.7 MB` arm64 / `2.3 MB` x86_64, `5` crates, zero Tokio, zero interpreter in the hot loop). Boots in `2.6 ms`, idles at `0.00%` CPU on OS `inotify`/`kqueue`, runs at `~4 MB` RAM (`7–8×` less than Python harnesses), executes tool batches in parallel, dispatches `krill ctl` in-process (`1.2 ms`), and reuses persistent TLS keep-alive sockets across chunked SSE turns.
-- **Built for smarter models:** thin, unopinionated primitives that get out of the model's way ([The Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html), [Unhobbling Agent Harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)).
+- **Bare-metal performance & low memory footprint:** a top design consideration so many concurrent agents can run on modest hardware — compiled to a single native Rust binary (`~2 MB` arm64 / `2.6 MB` x86_64, `5` direct crates, zero Tokio, zero interpreter in the hot loop). Boots in `2.6 ms`, idles at `0.00%` CPU on OS `inotify`/`kqueue`, runs at `~4 MB` RAM (`7–8×` less than Python harnesses), executes tool batches in parallel, dispatches `krill ctl` in-process (`1.2 ms`), and reuses persistent TLS keep-alive sockets across chunked SSE turns.
+- **Built for smarter, autonomous models:** thin, full-trust primitives that get out of the model's way ([The Bitter Lesson](http://www.incompleteideas.net/IncIdeas/BitterLesson.html), [Unhobbling Agent Harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)) — direct execution without approval friction, free cross-thread context, and autonomous operation that surfaces blocking questions, issues, or final outcomes rather than routine check-ins.
 - **Orchestrator & workers (coding CLIs + subscriptions):** a fast, responsive front-end orchestrator handles chat, memory, and coordination, while delegating long, heavy, or parallel tasks to detached workers (`krill ctl workers`) that run independently, outlive restarts, and notify the orchestrator on completion. Plug in **Claude Code**, **Codex**, **Antigravity (`agy`)**, **Pi**, **Kimi**, **Grok**, **Muse**, or native `openai`/`anthropic` for either role — mixing any models and offloading heavy execution to flat-rate coding subscriptions to minimize metered API spend.
 - **Filesystem bus & open comms:** atomic `0600` files in `state/inbox/` and `state/outbox/` (no sockets, no lost messages on reload) — designed to work natively with **Slack**, **Vercel Board**, self-hosted **Board**, **CLI**, or any integration following the [plugin protocol](PLUGINS.md).
 - **3-tier memory ($0 ingest):** verbatim `events.jsonl` (L2), on-demand SQLite FTS5/SQL (L1), optional `memory.md` (L0) — no lossy extractors ([MemoryTax](https://arxiv.org/abs/2610.29823), [The Bitter Lesson for Agent Memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)).
@@ -64,7 +64,7 @@ All runs use **DeepSeek Direct (`deepseek-reasoner`)** in isolated sandboxes/con
 
 ### Bare-Metal Performance & Memory vs Freehand (Localhost SSE)
 
-Low memory footprint and bare-metal speed are first-class constraints so fleets of concurrent agents run comfortably on modest hardware — zero interpreter overhead, zero async runtime, direct OS `inotify`/`kqueue`, and POSIX process-group control — measured via [`eval/bench_local.py`](eval/bench_local.py):
+Low memory footprint and bare-metal speed are first-class constraints so fleets of concurrent agents run comfortably on modest hardware — zero interpreter overhead, zero async runtime, direct OS `inotify`/`kqueue`, and POSIX process-group control — measured on a bare `krill kernel` against a local HTTP/1.1 SSE mock via [`eval/bench_local.py`](eval/bench_local.py) (idle CPU sampled over a 3 s window):
 
 | Metric | Krill (Rust) | Freehand (Python) | Delta |
 | :--- | :---: | :---: | :---: |

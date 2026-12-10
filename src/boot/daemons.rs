@@ -9,11 +9,11 @@
 use super::resolve_link_or_file;
 use crate::error::{Error, Result};
 use crate::store::{
-    create_private_dirs, is_safe_identifier, now_ms, signal_pgid, write_json_atomic_ephemeral,
-    Layout,
+    build_fresh_child_env, create_private_dirs, is_safe_identifier, now_ms, parse_env_file,
+    signal_pgid, write_json_atomic_ephemeral, Layout,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -89,7 +89,13 @@ impl ManagedDaemon {
         })
     }
 
-    fn spawn_now(&mut self, bin: &Path, layout: &Layout, count_failure_as_restart: bool) {
+    fn spawn_now(
+        &mut self,
+        bin: &Path,
+        layout: &Layout,
+        initial_env_keys: &BTreeSet<String>,
+        count_failure_as_restart: bool,
+    ) {
         let _ = create_private_dirs(&layout.logs_dir());
         let log_file = OpenOptions::new()
             .create(true)
@@ -107,11 +113,13 @@ impl ManagedDaemon {
             Err(_) => (Stdio::null(), Stdio::null()),
         };
 
+        let child_env = build_fresh_child_env(layout.root(), &layout.env_path(), initial_env_keys);
         let mut cmd = Command::new(bin);
         cmd.arg("plugin")
             .arg(&self.spec.name)
             .args(&self.spec.args)
-            .env("KRILL_ROOT", layout.root())
+            .env_clear()
+            .envs(child_env)
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg)
@@ -176,12 +184,12 @@ pub(super) struct DaemonSupervisor {
 }
 
 impl DaemonSupervisor {
-    pub(super) fn spawn(layout: Layout) -> Self {
+    pub(super) fn spawn(layout: Layout, initial_env_keys: BTreeSet<String>) -> Self {
         let local_stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&local_stop);
         let handle = thread::Builder::new()
             .name("boot-daemons".into())
-            .spawn(move || run_daemon_loop(layout, stop_flag))
+            .spawn(move || run_daemon_loop(layout, initial_env_keys, stop_flag))
             .ok();
         Self {
             stop: local_stop,
@@ -204,20 +212,23 @@ fn config_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-fn run_daemon_loop(layout: Layout, stop: Arc<AtomicBool>) {
+fn run_daemon_loop(layout: Layout, initial_env_keys: BTreeSet<String>, stop: Arc<AtomicBool>) {
     let mut managed: BTreeMap<String, ManagedDaemon> = BTreeMap::new();
     let mut last_cfg_stamp: Option<(SystemTime, u64)> = None;
+    let mut last_env_stamp: Option<(SystemTime, u64)> = None;
     let mut first_pass = true;
 
     while !stop.load(Ordering::Relaxed) {
         let mut dirty = first_pass;
         first_pass = false;
 
-        // Reconcile `daemons.json` + `KRILL_DAEMONS` on startup and whenever `daemons.json` changes.
+        // Reconcile `daemons.json` + `KRILL_DAEMONS` on startup and whenever `daemons.json` or `.env` changes.
         let cfg_stamp = config_stamp(&layout.daemons_config_path());
-        if dirty || cfg_stamp != last_cfg_stamp {
+        let env_stamp = config_stamp(&layout.env_path());
+        if dirty || cfg_stamp != last_cfg_stamp || env_stamp != last_env_stamp {
             last_cfg_stamp = cfg_stamp;
-            match load_daemon_specs(&layout) {
+            last_env_stamp = env_stamp;
+            match load_daemon_specs(&layout, &initial_env_keys) {
                 Ok(specs) => {
                     let desired: BTreeMap<String, DaemonSpec> =
                         specs.into_iter().map(|s| (s.name.clone(), s)).collect();
@@ -304,7 +315,7 @@ fn run_daemon_loop(layout: Layout, stop: Arc<AtomicBool>) {
                 d.restarts += 1;
                 d.backoff_secs = 1;
                 d.last_exit = Some("restarted".into());
-                d.spawn_now(&bin, &layout, false);
+                d.spawn_now(&bin, &layout, &initial_env_keys, false);
             }
             dirty = true;
         } else {
@@ -318,7 +329,7 @@ fn run_daemon_loop(layout: Layout, stop: Arc<AtomicBool>) {
                     d.backoff_secs = 1;
                     d.last_exit = Some("restarted".into());
                     let bin = get_active_bin();
-                    d.spawn_now(&bin, &layout, false);
+                    d.spawn_now(&bin, &layout, &initial_env_keys, false);
                     dirty = true;
                     continue;
                 }
@@ -353,7 +364,7 @@ fn run_daemon_loop(layout: Layout, stop: Arc<AtomicBool>) {
                 } else if let Some(when) = d.next_spawn {
                     if Instant::now() >= when {
                         let bin = get_active_bin();
-                        d.spawn_now(&bin, &layout, true);
+                        d.spawn_now(&bin, &layout, &initial_env_keys, true);
                         dirty = true;
                     }
                 }
@@ -389,9 +400,18 @@ fn resolve_active_bin(layout: &Layout) -> PathBuf {
         .unwrap_or_else(|| layout.current_bin())
 }
 
-fn load_daemon_specs(layout: &Layout) -> Result<Vec<DaemonSpec>> {
+fn load_daemon_specs(
+    layout: &Layout,
+    initial_env_keys: &BTreeSet<String>,
+) -> Result<Vec<DaemonSpec>> {
     let mut specs: BTreeMap<String, DaemonSpec> = BTreeMap::new();
-    if let Ok(raw_env) = std::env::var("KRILL_DAEMONS") {
+    let dotenv = parse_env_file(&layout.env_path());
+    let raw_env = dotenv.get("KRILL_DAEMONS").cloned().or_else(|| {
+        (!initial_env_keys.contains("KRILL_DAEMONS"))
+            .then(|| std::env::var("KRILL_DAEMONS").ok())
+            .flatten()
+    });
+    if let Some(raw_env) = raw_env {
         for item in raw_env.split(',') {
             let name = item.trim().to_ascii_lowercase();
             if is_valid_daemon_name(&name) {

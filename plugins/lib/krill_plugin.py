@@ -10,6 +10,7 @@ Provides:
 from __future__ import annotations
 
 import collections
+import contextlib
 import ctypes
 import json
 import os
@@ -17,6 +18,7 @@ import re
 import select
 import selectors
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -59,12 +61,32 @@ def parse_env_file(env_file: Path) -> dict[str, str]:
 
 
 def load_env(root: Path | None = None) -> None:
-    """Load key=value lines from `.env` without overriding existing environment variables."""
+    """Load key=value lines from `.env` without overriding existing environment variables.
+
+    Skips when `KRILL_ENV_FRESH=1` (already freshly built by `krill boot` so deleted/edited keys
+    take effect live on `krill ctl restart`).
+    """
+    if os.environ.get("KRILL_ENV_FRESH") == "1":
+        return
     root = root or krill_root()
     env_file = Path(os.environ.get("KRILL_ENV_FILE") or (root / ".env"))
     for key, val in parse_env_file(env_file).items():
-        if key not in os.environ:
+        if key not in os.environ and key != "KRILL_ENV_FRESH":
             os.environ[key] = val
+
+
+@contextlib.contextmanager
+def prompt_file(prompt: str) -> Iterator[str]:
+    """Write `prompt` to a private (`0600`) temp file for CLIs supporting `--prompt-file`."""
+    fd, raw_path = tempfile.mkstemp(prefix="krill-prompt-", suffix=".txt")
+    path = Path(raw_path)
+    try:
+        os.chmod(path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(prompt)
+        yield str(path)
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def ensure_private_dir(path: Path) -> None:

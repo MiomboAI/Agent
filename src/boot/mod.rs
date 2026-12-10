@@ -10,10 +10,12 @@ use self::daemons::DaemonSupervisor;
 use crate::error::{Error, Result};
 use crate::kernel::EXIT_RELOAD;
 use crate::store::{
-    create_private_dirs, next_id, next_seq, now_ms, replace_symlink_atomic, signal_pid,
-    write_json_atomic, Address, Event, InboxSpool, Layout, PromoteMeta,
+    build_fresh_child_env, create_private_dirs, next_id, next_seq, now_ms, parse_env_file,
+    replace_symlink_atomic, signal_pid, write_json_atomic, Address, Event, InboxSpool, Layout,
+    PromoteMeta,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -42,19 +44,27 @@ pub struct BootConfig {
     pub min_uptime: Duration,
     /// Extra arguments forwarded to `<current> kernel` (e.g. `["--mock"]`).
     pub kernel_args: Vec<String>,
+    /// Keys loaded from `.env` at bootloader startup (stripped from inherited env before
+    /// re-applying `.env` on every child spawn so edits & deletions take effect live).
+    pub initial_env_keys: BTreeSet<String>,
 }
 
 impl BootConfig {
-    /// Load bootloader settings from environment variables.
+    /// Load bootloader settings from environment variables and `.env` without mutating global env.
     #[must_use]
     pub fn from_env(layout: Layout, kernel_args: Vec<String>) -> Self {
-        let ready_secs = std::env::var("KRILL_BOOT_READY_TIMEOUT_SECS")
-            .ok()
+        let dotenv = parse_env_file(&layout.env_path());
+        let env_or = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| dotenv.get(k).filter(|v| !v.trim().is_empty()).cloned())
+        };
+        let ready_secs = env_or("KRILL_BOOT_READY_TIMEOUT_SECS")
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(DEFAULT_READY_TIMEOUT_SECS);
-        let min_uptime_secs = std::env::var("KRILL_BOOT_MIN_UPTIME_SECS")
-            .ok()
+        let min_uptime_secs = env_or("KRILL_BOOT_MIN_UPTIME_SECS")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_MIN_UPTIME_SECS);
         Self {
@@ -62,6 +72,7 @@ impl BootConfig {
             ready_timeout: Duration::from_secs(ready_secs),
             min_uptime: Duration::from_secs(min_uptime_secs),
             kernel_args,
+            initial_env_keys: dotenv.into_keys().collect(),
         }
     }
 }
@@ -177,9 +188,12 @@ pub fn run_bootloader(config: BootConfig, stop: Arc<AtomicBool>) -> Result<()> {
 
     // Daemons run on a dedicated stop flag and remain alive while the kernel drains on shutdown,
     // shutting down cleanly only after the kernel loop exits and `daemons` is dropped.
-    let daemons = DaemonSupervisor::spawn(config.layout.clone());
+    let daemons = DaemonSupervisor::spawn(config.layout.clone(), config.initial_env_keys.clone());
+    let dotenv = parse_env_file(&config.layout.env_path());
     let shutdown_grace = std::env::var("KRILL_BOOT_SHUTDOWN_GRACE_SECS")
         .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| dotenv.get("KRILL_BOOT_SHUTDOWN_GRACE_SECS").cloned())
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&v| v > 0)
         .map(Duration::from_secs)
@@ -310,10 +324,16 @@ struct SpawnedKernel {
 }
 
 fn spawn_kernel_child(bin: &Path, config: &BootConfig) -> Result<SpawnedKernel> {
+    let child_env = build_fresh_child_env(
+        config.layout.root(),
+        &config.layout.env_path(),
+        &config.initial_env_keys,
+    );
     let mut child = Command::new(bin)
         .arg("kernel")
         .args(&config.kernel_args)
-        .env("KRILL_ROOT", config.layout.root())
+        .env_clear()
+        .envs(child_env)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

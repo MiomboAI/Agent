@@ -9,7 +9,7 @@ use crate::api_engine::tools::{execute_tool_batch, truncate_chars, ToolContext, 
 use crate::api_engine::wire::{
     append_steer_message, append_tool_results, build_request_body, count_images_in_messages,
     evict_oldest_images_in_messages, messages_contain_images, read_step_response,
-    remove_trailing_harness_note, RequestOptions, StepOutput, StopReason, ToolMode,
+    remove_trailing_harness_note, RequestOptions, StepOutput, StopReason, StreamAbort, ToolMode,
 };
 use crate::api_engine::{ApiConfig, ApiProtocol, MIN_MAX_HISTORY_CHARS};
 use crate::engine::{InterruptMask, StreamCallback, TurnInterrupt, TurnRequest};
@@ -328,6 +328,7 @@ impl TurnRuntime<'_> {
                     if effective_opts.include_stream_usage && lower.contains("stream_options") {
                         self.stream_options_supported
                             .store(false, Ordering::Relaxed);
+                        eprintln!("api_engine: disabling stream_options after HTTP {status}");
                         compat_retries += 1;
                         continue;
                     }
@@ -337,6 +338,7 @@ impl TurnRuntime<'_> {
                             || lower.contains("reasoning_details"))
                     {
                         self.send_active_reasoning.store(false, Ordering::Relaxed);
+                        eprintln!("api_engine: disabling reasoning replay after HTTP {status}");
                         compat_retries += 1;
                         continue;
                     }
@@ -347,6 +349,9 @@ impl TurnRuntime<'_> {
                     {
                         self.use_max_completion_tokens
                             .store(true, Ordering::Relaxed);
+                        eprintln!(
+                            "api_engine: switching to max_completion_tokens after HTTP {status}"
+                        );
                         compat_retries += 1;
                         continue;
                     }
@@ -360,6 +365,7 @@ impl TurnRuntime<'_> {
                                     || lower.contains("invalid"))))
                     {
                         self.effort_supported.store(false, Ordering::Relaxed);
+                        eprintln!("api_engine: disabling reasoning effort after HTTP {status}");
                         compat_retries += 1;
                         continue;
                     }
@@ -368,12 +374,16 @@ impl TurnRuntime<'_> {
                     {
                         self.tool_choice_none_supported
                             .store(false, Ordering::Relaxed);
+                        eprintln!(
+                            "api_engine: falling back from tool_choice=none after HTTP {status}"
+                        );
                         compat_retries += 1;
                         continue;
                     }
                     if effective_opts.send_images && messages_contain_images(&session.messages) {
                         if is_vision_unsupported_err(&lower) {
                             self.vision_supported.store(false, Ordering::Relaxed);
+                            eprintln!("api_engine: disabling inline vision after HTTP {status}");
                             compat_retries += 1;
                             continue;
                         }
@@ -408,39 +418,51 @@ impl TurnRuntime<'_> {
                 Err(err) => return Err(err.into_error()),
             };
 
-            let cancel_check = || {
+            let abort_check = || {
                 gov.poll_cancel_only();
-                gov.is_cancelled() || Instant::now() >= gov.deadline
+                if gov.is_cancelled() {
+                    Some(StreamAbort::Cancel)
+                } else if Instant::now() >= gov.deadline {
+                    Some(StreamAbort::Deadline)
+                } else {
+                    None
+                }
             };
-            let step_out =
-                match read_step_response(self.cfg.protocol, resp, on_delta, &cancel_check) {
-                    Ok(out) => out,
-                    Err(err) if err.is_cancelled() => return Err(err),
-                    Err(err)
-                        if err.kind() == ErrorKind::Io
-                            && !gov.is_cancelled()
-                            && Instant::now() < gov.deadline
-                            && eof_retries < MAX_EOF_RETRIES =>
-                    {
-                        eof_retries += 1;
-                        if !Self::sleep_cancel_aware(
-                            Duration::from_millis(300 * eof_retries as u64),
-                            gov,
-                        ) {
-                            return Err(Error::cancelled(
-                                "cancelled or turn deadline reached during stream retry",
-                            ));
-                        }
-                        continue;
+            let step_out = match read_step_response(self.cfg.protocol, resp, on_delta, &abort_check)
+            {
+                Ok(out) => out,
+                Err(err) if err.is_cancelled() || err.kind() == ErrorKind::Timeout => {
+                    return Err(err);
+                }
+                Err(err)
+                    if err.kind() == ErrorKind::Io
+                        && !gov.is_cancelled()
+                        && Instant::now() < gov.deadline
+                        && eof_retries < MAX_EOF_RETRIES =>
+                {
+                    eof_retries += 1;
+                    if !Self::sleep_cancel_aware(
+                        Duration::from_millis(300 * eof_retries as u64),
+                        gov,
+                    ) {
+                        return Err(if gov.is_cancelled() {
+                            Error::cancelled("cancelled during stream retry")
+                        } else {
+                            Error::timeout("turn deadline reached during stream retry")
+                        });
                     }
-                    Err(err) => return Err(err),
-                };
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if step_out.stop_reason == StopReason::PrematureEof && eof_retries < MAX_EOF_RETRIES {
                 eof_retries += 1;
                 if !Self::sleep_cancel_aware(Duration::from_millis(250 * eof_retries as u64), gov) {
-                    return Err(Error::cancelled(
-                        "cancelled or turn deadline reached during EOF retry",
-                    ));
+                    return Err(if gov.is_cancelled() {
+                        Error::cancelled("cancelled during EOF retry")
+                    } else {
+                        Error::timeout("turn deadline reached during EOF retry")
+                    });
                 }
                 continue;
             }
@@ -674,6 +696,25 @@ pub(super) fn run_unified_turn(
                     state.stats,
                 ));
             }
+            Err(err)
+                if err.kind() == ErrorKind::Timeout
+                    && !gov.is_cancelled()
+                    && Instant::now() >= gov.deadline =>
+            {
+                let wrap = rt.graceful_wrap_up(
+                    &url,
+                    &mut state,
+                    BudgetStop::TurnDeadline(gov.turn_budget_secs),
+                    req,
+                    &gov,
+                );
+                let reply = if reply_prefix.is_empty() {
+                    wrap
+                } else {
+                    format!("{reply_prefix}\n\n{wrap}")
+                };
+                return Ok((reply, state.served_model, state.stats));
+            }
             Err(err) if overflow_retries < 2 && is_context_overflow_err(&err.to_string()) => {
                 let cur_chars: usize = state.session.messages.iter().map(message_char_len).sum();
                 let tighter = (cur_chars * 65 / 100).max(MIN_MAX_HISTORY_CHARS);
@@ -798,7 +839,11 @@ pub(super) fn run_unified_turn(
             ));
         }
 
-        // 6) Execute tool waves with live cancel watching, record results, and checkpoint.
+        // 6) Checkpoint assistant tool-call intent BEFORE running tools so crash/SIGKILL mid-tool
+        //    is recorded on disk and healed cleanly by `repair_unpaired_tool_calls` on next boot.
+        state.session.messages.push(step_out.assistant_message);
+        rt.store.save_checkpoint(state.session_id, state.session);
+
         let tool_ctx = ToolContext {
             turn_deadline: gov.deadline,
             cancelled: &gov.cancelled,
@@ -808,7 +853,6 @@ pub(super) fn run_unified_turn(
             run_tools_with_cancel_watch(&step_out.tool_calls, req, &rt.cfg.layout, &tool_ctx, &gov);
 
         completed_steps += 1;
-        state.session.messages.push(step_out.assistant_message);
 
         gov.poll_all();
         let cancelled_after_tools = gov.is_cancelled();
@@ -956,13 +1000,15 @@ fn is_context_overflow_err(err: &str) -> bool {
 
 /// True when the error explicitly indicates the model/endpoint does not support vision at all.
 fn is_vision_unsupported_err(lower: &str) -> bool {
-    lower.contains("multimodal")
-        || lower.contains("vision")
-        || (lower.contains("image_url")
-            && (lower.contains("not support")
-                || lower.contains("unsupported")
-                || lower.contains("unknown")
-                || lower.contains("invalid type")))
+    let unsupported_hint = lower.contains("not support")
+        || lower.contains("unsupported")
+        || lower.contains("does not")
+        || lower.contains("cannot")
+        || lower.contains("not allowed")
+        || lower.contains("unknown")
+        || lower.contains("invalid type");
+    ((lower.contains("multimodal") || lower.contains("vision")) && unsupported_hint)
+        || (lower.contains("image_url") && unsupported_hint)
         || (lower.contains("image")
             && (lower.contains("not support") || lower.contains("unsupported")))
 }
@@ -972,7 +1018,6 @@ fn is_vision_unsupported_err(lower: &str) -> bool {
 fn is_possible_multi_image_err(lower: &str) -> bool {
     lower.contains("image")
         || lower.contains("invalid request parameter")
-        || lower.contains("invalid_request")
         || lower.contains("too many")
         || lower.contains("payload")
         || lower.contains("dimension")

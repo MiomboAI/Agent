@@ -1,6 +1,6 @@
 //! Ultra-minimal file-spool microkernel agent harness.
 //!
-//! Three orthogonal pieces, zero sockets, zero platform coupling:
+//! Three orthogonal pieces, file-spool IPC (zero local IPC sockets), zero platform coupling:
 //! - **File Spools & Plugin Discovery** ([`store`]): atomic `0600` files in `state/inbox/`,
 //!   `state/outbox/<plugin>/`, `state/threads/`, and `state/timers/`.
 //! - **Zero-Tool Mind** ([`kernel`], [`engine`]): serial-per-address / parallel-across-address

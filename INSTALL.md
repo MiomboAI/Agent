@@ -30,7 +30,7 @@ echo "API_KEY_VARS=$(env | awk -F= '/_(API_KEY|TOKEN)$/ && $2 != "" {print $1}' 
 echo "CAPABILITY_DIRS=$(for d in ~/.agents/skills ~/.claude ~/.codex ~/.gemini ~/.kimi; do [ -e "$d" ] && printf '%s ' "$d"; done)"
 ```
 
-Requirements: Linux or macOS, **Python 3.10+** (stdlib only — no `pip` or `node_modules`), and **Rust (`cargo`)** to build from source. If `cargo` is missing, ask the user for permission before installing Rust via `rustup`.
+Requirements: Linux or macOS, **Python 3.11+** (stdlib only — no `pip` or `node_modules`), and **Rust 1.91+ (`cargo`)** to build from source. If `cargo` is missing or older than 1.91, ask the user for permission before installing/updating Rust via `rustup`.
 
 ---
 
@@ -132,7 +132,7 @@ INSTANCE_DIR="${HOME}/.krill/${NAME}"
 
 # Choose daemons based on Step 3:
 #   slack  -> "slack,heartbeat"
-#   board  -> "board,heartbeat"
+#   board  -> "board,board-hub,heartbeat"
 #   cli    -> "heartbeat"
 ./target/release/krill ctl clone create "$INSTANCE_DIR" \
   --name "$NAME" \
@@ -158,6 +158,7 @@ Start Krill (using `krill boot`, which supervises **both** the kernel and all da
   ```sh
   systemctl --user daemon-reload
   systemctl --user enable --now "krill-${NAME}.service"
+  loginctl enable-linger "$USER"   # keep service running after logout and start on boot
   ```
   *(Or install under `/etc/systemd/system/krill-${NAME}.service` with root if requested.)*
 - **macOS (`LaunchAgent`, no sudo):** Copy `krill.plist` to `~/Library/LaunchAgents/com.miombo.krill.${NAME}.plist`, replace `KRILL_NAME`, `KRILL_DIR`, and `HOME_DIR`, validate with `plutil -lint`, then:
@@ -186,11 +187,7 @@ Confirm `"running": true` and every daemon shows `"status": "running"` with `"re
   ```sh
   KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl send "slack:dm:${OWNER_ID}" "Hi! I'm ${NAME} — online and ready."
   ```
-- **Board Web UI:** Launch the built-in realtime Web UI and verify HTTP 200:
-  ```sh
-  KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" ctl comms board serve --bind 127.0.0.1:7331
-  ```
-  *(Pass `--bind <tailscale-ip>:7331 --token <secret>` for phone/remote access.)* Print the clickable URL for the user.
+- **Board Web UI:** The `board-hub` daemon (included in `daemons.json` above) serves the realtime Web UI at `http://127.0.0.1:7331` (configure `KRILL_BOARD_BIND` and optional `KRILL_BOARD_TOKEN` / `KRILL_BOARD_TOKENS_FILE` in `.env` for Tailscale/remote access). Verify `curl -fsS http://127.0.0.1:7331/health` returns `{"ok": true}` and print the clickable URL for the user.
 - **CLI:** Print the exact chat command:
   ```sh
   KRILL_ROOT="$INSTANCE_DIR" "$INSTANCE_DIR/bin/current" plugin cli

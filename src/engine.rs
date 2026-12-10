@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_TIMEOUT_MS: u64 = 900_000;
 const STDOUT_CAP_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_CAP_BYTES: usize = 65_536;
 const MAX_STREAM_LINE_BYTES: u64 = 16 * 1024 * 1024;
@@ -435,15 +435,20 @@ fn terminate_process_group(child: &mut std::process::Child) {
     let pgid = child.id();
     let _ = signal_pgid(pgid, libc::SIGTERM);
     let grace = Instant::now() + Duration::from_millis(250);
+    let mut direct_exited = false;
     while Instant::now() < grace {
         if child.try_wait().ok().flatten().is_some() {
-            return;
+            direct_exited = true;
+            break;
         }
         thread::sleep(Duration::from_millis(15));
     }
+    // Always SIGKILL the process group so surviving grandchildren are reaped even if direct child exited.
     let _ = signal_pgid(pgid, libc::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    if !direct_exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Spawn one engine plugin turn in `req.workdir`, honoring `req.poll_interrupt` (cancel) and relaying

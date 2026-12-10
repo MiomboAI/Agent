@@ -9,7 +9,7 @@ use krill::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
 use krill::store::{
     build_path_with_shim, discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin,
     next_id, now_ms, parse_env_file, Address, Event, EventKind, InboxSpool, Layout, Outbound,
-    PluginKind,
+    PluginKind, KRILL_ENV_FRESH_VAR,
 };
 use serde_json::json;
 use std::fs;
@@ -30,14 +30,23 @@ You are a focused worker subagent executing one delegated task in the current wo
 
 fn main() -> ExitCode {
     let layout = Layout::from_env();
-    // Apply `.env` once in single-threaded `main()` before any worker threads spawn.
-    for (key, val) in parse_env_file(&layout.env_path()) {
-        if std::env::var_os(&key).is_none() {
-            std::env::set_var(&key, &val);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("");
+    // Apply `.env` once in single-threaded `main()` except for `boot` (which re-parses `.env`
+    // fresh on every child spawn so edits & deletions take effect live), `selftest`/help, or when
+    // `boot` already built a fresh child environment (`KRILL_ENV_FRESH=1`).
+    if !matches!(
+        cmd,
+        "" | "-h" | "--help" | "help" | "-V" | "--version" | "selftest" | "boot"
+    ) && std::env::var(KRILL_ENV_FRESH_VAR).as_deref() != Ok("1")
+    {
+        for (key, val) in parse_env_file(&layout.env_path()) {
+            if key != KRILL_ENV_FRESH_VAR && std::env::var_os(&key).is_none() {
+                std::env::set_var(&key, &val);
+            }
         }
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     match dispatch(&layout, &args) {
         Ok(code) => code,
         Err(err) => {
@@ -242,15 +251,37 @@ fn run_comms_plugin(layout: &Layout, args: &[String]) -> Result<ExitCode> {
     Err(Error::msg(format!("executing {}: {err}", listen.display())))
 }
 
+const FORCE_EXIT_SIGNAL_GAP: Duration = Duration::from_millis(500);
+
 fn register_signals() -> Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
-    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        // Second signal while already shutting down forces immediate exit (prevents hung drains).
-        signal_hook::flag::register_conditional_shutdown(sig, 1, Arc::clone(&stop))
-            .map_err(|err| Error::io("registering conditional shutdown signal", err))?;
-        signal_hook::flag::register(sig, Arc::clone(&stop))
-            .map_err(|err| Error::io("registering signal handler", err))?;
-    }
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])
+    .map_err(|err| Error::io("registering signal handler", err))?;
+    let stop_flag = Arc::clone(&stop);
+    thread::Builder::new()
+        .name("krill-signals".into())
+        .spawn(move || {
+            let mut first_at: Option<Instant> = None;
+            for _sig in signals.forever() {
+                match first_at {
+                    None => {
+                        first_at = Some(Instant::now());
+                        stop_flag.store(true, Ordering::SeqCst);
+                    }
+                    // Ignore a second signal within 500 ms (e.g. foreground Ctrl-C pgrp SIGINT
+                    // followed immediately by Layer 0 relaying SIGTERM) so graceful drain finishes;
+                    // force-exit only on a deliberate second signal after the grace window.
+                    Some(t) if t.elapsed() >= FORCE_EXIT_SIGNAL_GAP => {
+                        std::process::exit(1);
+                    }
+                    Some(_) => {}
+                }
+            }
+        })
+        .map_err(|err| Error::io("spawning signal handler thread", err))?;
     Ok(stop)
 }
 

@@ -5,7 +5,7 @@
 //!   tool schemas, and exact inclusive/exclusive token-usage accounting
 //! - `session`: Single-owner `SessionStore`, bounded LRU cache, per-step atomic checkpoints, crash
 //!   repair for unpaired tool calls, and 70% low-water-mark trimming with `.archive.jsonl` archival
-//! - `tools`: Effect-classified parallel tool waves (`read`, `edit`, `write`, `bash`), true-tail
+//! - `tools`: Effect-classified parallel tool waves (`bash`, `view_image`), true-tail
 //!   file output spooling (up to 32 MiB), cancel-aware process-group execution, and in-process `ctl`
 //! - `turn`: Unified straight-line step loop (`call model -> run waves -> checkpoint`),
 //!   `TurnGovernor` (deadlines, steps, lossless steering, cancel), and graceful wrap-up on limits
@@ -32,13 +32,13 @@ const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 /// Default completion token cap for Anthropic Messages API (which requires `max_tokens`).
 pub(super) const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 16_384;
-const DEFAULT_MAX_TOOL_STEPS: usize = 40;
+const DEFAULT_MAX_TOOL_STEPS: usize = 120;
 /// Default stored session history character budget (~100k tokens at ~4 chars/token).
 const DEFAULT_MAX_HISTORY_CHARS: usize = 400_000;
 /// Minimum allowed `KRILL_MAX_HISTORY_CHARS` floor so multi-turn context stays coherent.
 pub(super) const MIN_MAX_HISTORY_CHARS: usize = 4_000;
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 120_000;
-const DEFAULT_TURN_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_TURN_TIMEOUT_SECS: u64 = 900;
 
 /// Supported direct wire protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
