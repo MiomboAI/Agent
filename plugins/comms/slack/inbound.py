@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+MAX_IMAGE_DOWNLOAD_BYTES = 50 * 1024 * 1024
+VIEWABLE_IMAGE_TARGET_BYTES = 3_500_000
 MAX_INLINE_TEXT_BYTES = 4096
 MAX_INLINE_TEXT_CHARS = 2400
 USER_CACHE_TTL_SECS = 600.0
@@ -136,6 +139,76 @@ def _is_text_mimetype(mime: str, filename: str) -> bool:
     }
 
 
+def downscale_image_for_viewing(
+    src: Path,
+    mime: str,
+    max_bytes: int = VIEWABLE_IMAGE_TARGET_BYTES,
+) -> tuple[Path, str, int] | None:
+    """Create a private (`0600`) downscaled JPEG sibling for oversized images (>3.5 MB)
+    while preserving the full-resolution original untouched. Uses whichever local tool is
+    available (`PIL`, macOS `sips`, `ffmpeg`, `magick`, `convert`) with zero hard deps."""
+    if not mime.lower().startswith("image/"):
+        return None
+    try:
+        if not src.is_file() or src.stat().st_size <= max_bytes:
+            return None
+    except OSError:
+        return None
+
+    dest = src.with_name(f"{src.stem}.view.jpg")
+    tmp = src.with_name(f".{dest.name}.{os.getpid()}.tmp.jpg")
+
+    def _finish() -> tuple[Path, str, int] | None:
+        try:
+            sz = tmp.stat().st_size
+            if 0 < sz <= max_bytes:
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, dest)
+                return dest, "image/jpeg", sz
+        except OSError:
+            pass
+        tmp.unlink(missing_ok=True)
+        return None
+
+    # 1. Try Pillow if installed
+    try:
+        from PIL import Image  # type: ignore
+
+        for max_dim, quality in ((2048, 86), (1280, 76)):
+            with Image.open(src) as img:
+                img = img.convert("RGB")
+                img.thumbnail((max_dim, max_dim))
+                img.save(tmp, format="JPEG", quality=quality, optimize=True)
+            res = _finish()
+            if res is not None:
+                return res
+    except Exception:
+        tmp.unlink(missing_ok=True)
+
+    # 2. Try native host CLI tools (`sips`, `ffmpeg`, `magick`, `convert`)
+    for max_dim, ff_q, im_q in ((2048, "4", "82"), (1280, "7", "72")):
+        vf = f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+        geom = f"{max_dim}x{max_dim}>"
+        cmds = [
+            ["sips", "-Z", str(max_dim), "-s", "format", "jpeg", "-s", "formatOptions", im_q, str(src), "--out", str(tmp)],
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-frames:v", "1", "-vf", vf, "-q:v", ff_q, str(tmp)],
+            ["magick", str(src), "-resize", geom, "-quality", im_q, str(tmp)],
+            ["convert", str(src), "-resize", geom, "-quality", im_q, str(tmp)],
+        ]
+        for cmd in cmds:
+            tmp.unlink(missing_ok=True)
+            try:
+                proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0:
+                res = _finish()
+                if res is not None:
+                    return res
+    tmp.unlink(missing_ok=True)
+    return None
+
+
 def download_slack_file(
     root: Path,
     bot_token: str,
@@ -149,6 +222,7 @@ def download_slack_file(
     size = file_obj.get("size") if isinstance(file_obj.get("size"), int) else None
     permalink = str(file_obj.get("permalink") or "").strip()
     url = str(file_obj.get("url_private_download") or file_obj.get("url_private") or "").strip()
+    limit_bytes = MAX_IMAGE_DOWNLOAD_BYTES if mime.lower().startswith("image/") else MAX_DOWNLOAD_BYTES
     info: dict[str, Any] = {
         "id": fid,
         "name": name,
@@ -156,23 +230,26 @@ def download_slack_file(
         "size": size,
         "permalink": permalink,
         "local_path": None,
+        "view_path": None,
+        "view_mimetype": None,
+        "view_size": None,
         "inline_preview": None,
         "note": None,
     }
     if not url or not bot_token:
         info["note"] = "no downloadable URL"
         return info
-    if size is not None and size > MAX_DOWNLOAD_BYTES:
-        info["note"] = f"exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB download limit"
+    if size is not None and size > limit_bytes:
+        info["note"] = f"exceeds {limit_bytes // (1024 * 1024)} MB download limit"
         return info
 
     try:
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {bot_token}"}, method="GET")
         with urllib.request.urlopen(req, timeout=25) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read(MAX_DOWNLOAD_BYTES + 1)
-        if len(raw) > MAX_DOWNLOAD_BYTES:
-            info["note"] = f"exceeds {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB download limit"
+            raw = resp.read(limit_bytes + 1)
+        if len(raw) > limit_bytes:
+            info["note"] = f"exceeds {limit_bytes // (1024 * 1024)} MB download limit"
             return info
         # Slack redirects unauthenticated/missing-files:read downloads to an HTML login page.
         if "text/html" in ctype and "html" not in mime.lower():
@@ -204,6 +281,13 @@ def download_slack_file(
 
     info["local_path"] = str(dest)
     info["size"] = len(raw)
+    if mime.lower().startswith("image/") and len(raw) > VIEWABLE_IMAGE_TARGET_BYTES:
+        scaled = downscale_image_for_viewing(dest, mime)
+        if scaled is not None:
+            vpath, vmime, vsize = scaled
+            info["view_path"] = str(vpath)
+            info["view_mimetype"] = vmime
+            info["view_size"] = vsize
     if _is_text_mimetype(mime, safe_name) and len(raw) <= MAX_INLINE_TEXT_BYTES:
         try:
             decoded = raw.decode("utf-8")
@@ -401,7 +485,14 @@ def enrich_inbound_event(
                 }
             meta = f"{dl['name']} ({dl['mimetype']}, {_human_size(dl['size'])})"
             if dl["local_path"]:
-                line = f"[Attached file: {meta} -> {dl['local_path']}]"
+                if dl.get("view_path"):
+                    line = (
+                        f"[Attached file: {meta} -> {dl['local_path']} "
+                        f"(viewable copy: {dl['view_path']}, {dl.get('view_mimetype') or 'image/jpeg'}, "
+                        f"{_human_size(dl.get('view_size'))})]"
+                    )
+                else:
+                    line = f"[Attached file: {meta} -> {dl['local_path']}]"
             elif dl["permalink"]:
                 note = f" ({dl['note']})" if dl["note"] else ""
                 line = f"[Attached file: {meta}{note} — {dl['permalink']}]"

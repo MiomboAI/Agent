@@ -131,6 +131,150 @@ class TestSlackRichFormattingAndRouting(unittest.TestCase):
         guarded = slack_lib.strip_allowlisted_bot_mentions("Ask <@UBOT1|Data> and <@UHUMAN>.", bots)
         self.assertEqual(guarded, "Ask  and <@UHUMAN>.")
 
+    def test_silence_normalization_and_failure_banner_signatures(self) -> None:
+        for tok in ("", "  ", "SILENCE", "SILENT.", "**NO_REPLY**", "`NO_UPDATE`", "[HEARTBEAT_OK]", "<think>skip</think> silent"):
+            self.assertTrue(slack_lib.is_silence_text(tok), f"expected silence for {tok!r}")
+        for normal in ("SILENCE is golden", "Fixed the bug.", "No update needed yet — still running."):
+            self.assertFalse(slack_lib.is_silence_text(normal), f"unexpected silence for {normal!r}")
+
+        self.assertEqual(
+            slack_lib.failure_banner_signature("I have reached the usage limit for my Codex subscription."),
+            "quota",
+        )
+        self.assertEqual(
+            slack_lib.failure_banner_signature("Quota exceeded until reset"),
+            "quota",
+        )
+        self.assertEqual(
+            slack_lib.failure_banner_signature("(turn failed: HTTP 429 rate limit exceeded)"),
+            "rate_limit",
+        )
+        self.assertIsNone(slack_lib.failure_banner_signature("Updated the usage limit config cleanly."))
+
+    def test_send_partial_rendered_stays_single_message_even_over_4000_chars(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        class FakeSlackApi(slack_lib.SlackApi):
+            def __init__(self) -> None:
+                super().__init__("xoxb-fake", "http://127.0.0.1:9")
+
+            def post(self, method: str, body: dict, token: str | None = None) -> dict:
+                calls.append((method, dict(body)))
+                return {"ok": True, "ts": "1700000010.001"}
+
+            def upload_text_file(self, *args, **kwargs):  # pragma: no cover
+                raise AssertionError("send_partial_rendered must NEVER upload a file")
+
+        api = FakeSlackApi()
+        target = slack_lib.SlackTarget(channel="C123", thread_ts="1700000000.001")
+        huge_partial = ("chunk-line-alpha " * 600).strip()  # ~10,200 chars -> 3+ chunks in plan_post
+        res = api.send_partial_rendered(target, huge_partial)
+        self.assertTrue(res["posted"])
+        self.assertEqual(res["ts"], "1700000010.001")
+        self.assertEqual(len(calls), 1, f"expected single chat.postMessage, got {len(calls)}")
+        self.assertEqual(calls[0][0], "chat.postMessage")
+        self.assertLessEqual(len(calls[0][1]["text"]), slack_lib.MAX_SLACK_TEXT)
+
+        # Updating the same message in place uses chat.update on the same ts.
+        upd = api.update_rendered(target, res["ts"], "Final concise answer.", partial=False)
+        self.assertTrue(upd["updated"])
+        self.assertEqual(calls[1][0], "chat.update")
+        self.assertEqual(calls[1][1]["ts"], "1700000010.001")
+        self.assertEqual(calls[1][1]["text"], "Final concise answer.")
+
+        # Silence sentinels never post or update.
+        self.assertFalse(api.send_rendered(target, "SILENT.")["posted"])
+        self.assertFalse(api.update_rendered(target, "1700000010.001", "NO_REPLY")["posted"])
+        self.assertEqual(len(calls), 2)
+
+    def test_inbound_oversized_image_downscales_to_private_view_copy(self) -> None:
+        if not any(shutil.which(b) for b in ("sips", "ffmpeg", "magick", "convert")):
+            self.skipTest("no local image resizer binary installed")
+        import zlib
+        import inbound  # type: ignore
+
+        # Build a valid >4.1 MiB uncompressed RGB PNG using stdlib zlib (level=0).
+        w, h = 1200, 1200
+        row = bytes([0] + [120, 180, 210] * w)
+        raw = row * h
+
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+        png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, 0)) + _chunk(b"IEND", b"")
+        self.assertGreater(len(png_bytes), inbound.VIEWABLE_IMAGE_TARGET_BYTES)
+
+        class FileHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.end_headers()
+                self.wfile.write(png_bytes)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FileHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        root = Path(tempfile.mkdtemp(prefix="agent-v3-bigimg-"))
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/huge_spec.png"
+            info = inbound.download_slack_file(
+                root,
+                "xoxb-test",
+                {
+                    "id": "F999",
+                    "name": "huge_spec.png",
+                    "mimetype": "image/png",
+                    "size": len(png_bytes),
+                    "url_private_download": url,
+                },
+                "1700000099_1",
+            )
+            self.assertIsNotNone(info["local_path"], f"download failed: {info}")
+            orig_path = Path(info["local_path"])
+            self.assertEqual(orig_path.stat().st_size, len(png_bytes))
+            self.assertIsNotNone(info["view_path"], f"expected viewable downscaled copy: {info}")
+            view_path = Path(info["view_path"])
+            self.assertTrue(view_path.is_file())
+            self.assertEqual(view_path.stat().st_mode & 0o777, 0o600)
+            self.assertLessEqual(view_path.stat().st_size, inbound.VIEWABLE_IMAGE_TARGET_BYTES)
+            self.assertTrue(view_path.read_bytes().startswith(b"\xff\xd8\xff"))
+            self.assertEqual(info["view_mimetype"], "image/jpeg")
+
+            # Enriched event text should point the agent straight at the viewable copy too.
+            enriched = inbound.enrich_inbound_event(
+                {
+                    "id": "e1",
+                    "addr": "slack:dm:D1",
+                    "sender": "USHAY",
+                    "text": "check this screenshot",
+                },
+                {
+                    "ts": "1700000099.2",
+                    "files": [
+                        {
+                            "id": "F999",
+                            "name": "huge_spec.png",
+                            "mimetype": "image/png",
+                            "size": len(png_bytes),
+                            "url_private_download": url,
+                        }
+                    ],
+                },
+                root=root,
+                bot_token="xoxb-test",
+            )
+            self.assertIn("viewable copy:", enriched["text"])
+            self.assertIn(".view.jpg", enriched["text"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(root, ignore_errors=True)
+
 
 def _ws_send_text(conn: socket.socket, text: str) -> None:
     data = text.encode("utf-8")

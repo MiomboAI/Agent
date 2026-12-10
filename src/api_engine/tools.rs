@@ -34,6 +34,7 @@ const INLINE_HEAD_BYTES: usize = 10 * 1024;
 const INLINE_TAIL_BYTES: usize = 12 * 1024;
 const SPOOL_MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DOWNSCALE_SOURCE_BYTES: usize = 50 * 1024 * 1024;
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Decoded image attachment produced by `view_image`.
@@ -153,39 +154,53 @@ fn execute_view_image(input: &Value, req: &TurnRequest<'_>) -> ToolOutput {
     if len == 0 {
         return ToolOutput::text(format!("error: image file {} is empty", path.display()));
     }
-    if len > MAX_IMAGE_BYTES {
-        return ToolOutput::text(format!(
-            "error: image {} is {len} bytes (exceeds {} MiB limit); resize or crop it before viewing",
-            path.display(),
-            MAX_IMAGE_BYTES / (1024 * 1024)
-        ));
-    }
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(err) => {
+    let (bytes, media_type, downscale_note) = if len > MAX_IMAGE_BYTES {
+        if len > MAX_DOWNSCALE_SOURCE_BYTES {
             return ToolOutput::text(format!(
-                "error: cannot read image {}: {err}",
-                path.display()
+                "error: image {} is {len} bytes (exceeds {} MiB auto-downscale limit); resize or crop it before viewing",
+                path.display(),
+                MAX_DOWNSCALE_SOURCE_BYTES / (1024 * 1024)
             ));
         }
-    };
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return ToolOutput::text(format!(
-            "error: image {} exceeds {} MiB limit",
-            path.display(),
-            MAX_IMAGE_BYTES / (1024 * 1024)
-        ));
-    }
-    let Some(media_type) = detect_image_mime(&bytes) else {
-        return ToolOutput::text(format!(
-            "error: unsupported image format for {} (expected PNG, JPEG, WebP, or GIF)",
-            path.display()
-        ));
+        match try_downscale_image(&path, MAX_IMAGE_BYTES) {
+            Some((scaled, mime)) => (scaled, mime, format!(" (auto-downscaled from {len} bytes)")),
+            None => {
+                return ToolOutput::text(format!(
+                    "error: image {} is {len} bytes (exceeds {} MiB limit and no local resizer succeeded); resize or crop it before viewing",
+                    path.display(),
+                    MAX_IMAGE_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+    } else {
+        let raw = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                return ToolOutput::text(format!(
+                    "error: cannot read image {}: {err}",
+                    path.display()
+                ));
+            }
+        };
+        if raw.len() > MAX_IMAGE_BYTES {
+            return ToolOutput::text(format!(
+                "error: image {} exceeds {} MiB limit",
+                path.display(),
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        let Some(mime) = detect_image_mime(&raw) else {
+            return ToolOutput::text(format!(
+                "error: unsupported image format for {} (expected PNG, JPEG, WebP, or GIF)",
+                path.display()
+            ));
+        };
+        (raw, mime, String::new())
     };
     let data_b64 = base64_encode(&bytes);
     ToolOutput {
         text: format!(
-            "attached image {raw_path} ({media_type}, {} bytes)",
+            "attached image {raw_path} ({media_type}, {} bytes){downscale_note}",
             bytes.len()
         ),
         image: Some(ImageAttachment {
@@ -194,6 +209,102 @@ fn execute_view_image(input: &Value, req: &TurnRequest<'_>) -> ToolOutput {
             data_b64,
         }),
     }
+}
+
+/// Best-effort local downscaling for oversized images (>4 MiB) using available host utilities
+/// (`sips` on macOS, `ffmpeg`, ImageMagick `magick`/`convert`), returning compact JPEG bytes
+/// within `max_bytes` while leaving the source file untouched.
+fn try_downscale_image(path: &Path, max_bytes: usize) -> Option<(Vec<u8>, &'static str)> {
+    // Confirm the source header looks like a supported image before shelling out.
+    let mut header = [0u8; 16];
+    let n = File::open(path).ok()?.read(&mut header).ok()?;
+    detect_image_mime(&header[..n])?;
+
+    let tmp_path = std::env::temp_dir().join(format!("agent-img-{}.jpg", next_id("v")));
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    let src_str = path.to_string_lossy().into_owned();
+
+    let result = (|| -> Option<(Vec<u8>, &'static str)> {
+        for (max_dim, ff_q, im_q) in [(2048u32, "4", "82"), (1280u32, "7", "72")] {
+            let max_dim_s = max_dim.to_string();
+            let vf = format!(
+                "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+            );
+            let geom = format!("{max_dim}x{max_dim}>");
+            let attempts: &[(&str, Vec<&str>)] = &[
+                (
+                    "sips",
+                    vec![
+                        "-Z",
+                        &max_dim_s,
+                        "-s",
+                        "format",
+                        "jpeg",
+                        "-s",
+                        "formatOptions",
+                        im_q,
+                        &src_str,
+                        "--out",
+                        &tmp_str,
+                    ],
+                ),
+                (
+                    "ffmpeg",
+                    vec![
+                        "-y",
+                        "-v",
+                        "error",
+                        "-i",
+                        &src_str,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        &vf,
+                        "-q:v",
+                        ff_q,
+                        &tmp_str,
+                    ],
+                ),
+                (
+                    "magick",
+                    vec![&src_str, "-resize", &geom, "-quality", im_q, &tmp_str],
+                ),
+                (
+                    "convert",
+                    vec![&src_str, "-resize", &geom, "-quality", im_q, &tmp_str],
+                ),
+            ];
+            for (bin, args) in attempts {
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path);
+                let ok = Command::new(bin)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&tmp_path) {
+                    if !bytes.is_empty() && bytes.len() <= max_bytes {
+                        if let Some(mime) = detect_image_mime(&bytes) {
+                            return Some((bytes, mime));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })();
+
+    let _ = std::fs::remove_file(&tmp_path);
+    result
 }
 
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
