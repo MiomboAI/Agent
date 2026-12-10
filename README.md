@@ -6,6 +6,16 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org)
 
+## Install (Copy-Paste to Your Coding Agent)
+
+Paste this into Claude Code, Codex, Antigravity, Cursor, Pi, or any coding agent:
+
+```text
+Read https://raw.githubusercontent.com/MiomboAI/krill/main/INSTALL.md and set up Krill for me on this machine.
+```
+
+Your agent will probe your machine's installed coding CLIs and credentials, walk you through picking a name, identity, engine, and chat surface (local Web UI, Slack, or CLI), provision Krill deterministically, and hand you straight into your first conversation. See [INSTALL.md](INSTALL.md) for the full runbook.
+
 ## Architecture in 30 Seconds
 
 1. **The Filesystem IS the Bus:** Comms plugins (`slack`, `sim`, `cli`, or anything you drop into `plugins/comms/`) write inbound messages atomically (`0600`) to `state/inbox/` and deliver outbound replies from `state/outbox/<plugin>/`. No custom socket framing, no RPC multiplexer, no dropped messages during kernel restarts.

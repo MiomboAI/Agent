@@ -13,6 +13,8 @@ Restart=always
 RestartSec=5
 # Keep detached workers alive across service restarts; `krill boot` cleanly stops kernel & supervised daemons on SIGTERM.
 KillMode=process
+# Uncomment and adjust if coding CLIs live outside default systemd PATH:
+# Environment=PATH=/usr/local/bin:/usr/bin:/bin
 
 [Install]
 WantedBy=multi-user.target

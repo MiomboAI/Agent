@@ -2,17 +2,25 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   macOS LaunchAgent template for Krill (`krill boot`).
-  Replace KRILL_DIR with your instance directory.
+  Replace KRILL_NAME, KRILL_DIR, and HOME_DIR before loading with launchctl.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.miombo.krill</string>
+  <string>com.miombo.krill.KRILL_NAME</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KRILL_ROOT</key>
+    <string>KRILL_DIR</string>
+    <key>HOME</key>
+    <string>HOME_DIR</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:HOME_DIR/.local/bin:HOME_DIR/.npm-global/bin:HOME_DIR/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>export KRILL_ROOT=KRILL_DIR; exec KRILL_DIR/bin/current boot</string>
+    <string>KRILL_DIR/bin/current</string>
+    <string>boot</string>
   </array>
   <key>WorkingDirectory</key>
   <string>KRILL_DIR</string>
