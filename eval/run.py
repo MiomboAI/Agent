@@ -230,6 +230,7 @@ def run_one_task(
         ctx = task.setup(root)
         env = dict(base_env)
         env["KRILL_ROOT"] = str(root)
+        env.setdefault("KRILL_WORKDIR", str(root))
         # Only set KRILL_PLUGINS_DIR when binary lives outside the repo; otherwise let
         # `$KRILL_ROOT/plugins` take priority ahead of bundled `<repo>/plugins` naturally!
         try:

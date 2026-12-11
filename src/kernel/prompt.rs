@@ -235,7 +235,7 @@ pub(super) fn render_runtime_section(
 }
 
 /// Resolve the turn working directory: honor `KRILL_WORKDIR` (process env or `<KRILL_ROOT>/.env`),
-/// falling back to `KRILL_ROOT`.
+/// falling back to `<KRILL_ROOT>/workspace`.
 pub(super) fn resolve_turn_workdir(layout: &Layout) -> PathBuf {
     layout.resolve_workdir()
 }
@@ -512,7 +512,7 @@ mod tests {
         assert!(!idx.contains("SUPER-SECRET-999"));
         assert!(!idx.contains("TOP-SECRET"));
 
-        assert_eq!(resolve_turn_workdir(&layout), dir);
+        assert_eq!(resolve_turn_workdir(&layout), dir.join("workspace"));
         let default_sys = compose_default_system_prompt(
             &layout,
             Path::new("/tmp/custom-work"),

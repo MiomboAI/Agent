@@ -266,7 +266,11 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
         .is_some_and(|h| !h.is_empty()));
     assert_eq!(status_json["host"]["os"], std::env::consts::OS);
     assert_eq!(status_json["host"]["arch"], std::env::consts::ARCH);
-    assert!(status_json["workdir"].as_str().is_some());
+    assert_eq!(
+        status_json["workdir"].as_str(),
+        Some(layout.workspace_dir().to_string_lossy().as_ref())
+    );
+    assert!(layout.workspace_dir().is_dir());
     assert!(status_json["subagents"].is_object());
     assert!(status_json["self_mod"]["binary"].as_str().is_some());
     assert!(status_json["self_mod"]["source_dir"].as_str().is_some());

@@ -179,7 +179,7 @@ def _build_config_files(opts: dict[str, Any]) -> dict[str, str]:
 
 def _create_local(root: Path, dest_str: str, binary: Path, opts: dict[str, Any], cfg_files: dict[str, str]) -> dict[str, Any]:
     dest = Path(dest_str)
-    for sub in ("bin/releases", "run/logs", "state/inbox", "state/outbox", "state/threads", "state/sessions", "state/timers", "state/memory"):
+    for sub in ("bin/releases", "run/logs", "state/inbox", "state/outbox", "state/threads", "state/sessions", "state/timers", "state/memory", "workspace"):
         ensure_private_dir(dest / sub)
 
     rel_name = f"krill-clone-{now_ms()}-{os.getpid()}"
@@ -298,7 +298,7 @@ def _create_ssh(
         f"umask 077 && mkdir -p {q(remote_path + '/bin/releases')} {q(remote_path + '/run/logs')} "
         f"{q(remote_path + '/state/inbox')} {q(remote_path + '/state/outbox')} "
         f"{q(remote_path + '/state/threads')} {q(remote_path + '/state/sessions')} "
-        f"{q(remote_path + '/state/timers')} {q(remote_path + '/state/memory')} && "
+        f"{q(remote_path + '/state/timers')} {q(remote_path + '/state/memory')} {q(remote_path + '/workspace')} && "
         f"chmod 700 {q(remote_path)} {q(remote_path + '/run')} {q(remote_path + '/state')}"
     )
     res = _ssh_run(host, mkdir_cmd, port=port)
