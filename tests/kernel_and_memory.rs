@@ -1655,3 +1655,88 @@ printf '{"response":"Tracked both down.","session_id":"s-prog"}\n'
 
     let _ = fs::remove_dir_all(layout.root());
 }
+
+#[test]
+fn kernel_auto_recovers_stale_cli_session_with_fresh_session_and_system_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let layout = temp_layout("stale-session-recover");
+    layout.ensure_dirs().expect("dirs");
+    let addr = Address::try_new("cli:stale-dm").expect("addr");
+    krill::store::ThreadStore::new(layout.threads_dir())
+        .save(&krill::store::ThreadRecord {
+            addr: addr.clone(),
+            session_id: Some("stale-sid-old".into()),
+            engine: None,
+            last_model: None,
+            updated_ms: now_ms(),
+            prompt_hash: Some(12345),
+            usage: None,
+            revision: 1,
+        })
+        .expect("seed thread");
+
+    let script = layout.root().join("fake-cli.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+body=$(cat)
+if [ "$KRILL_SESSION_ID" = "stale-sid-old" ]; then
+  echo "No conversation found with session ID: stale-sid-old" >&2
+  exit 1
+fi
+case "$body" in
+  *"[Runtime]"*"previous CLI session was unavailable"*"hello after workdir change"*)
+    printf '{"response":"Recovered cleanly on fresh session.","session_id":"fresh-sid-new"}\n'
+    ;;
+  *)
+    echo "missing system prompt or recovery notice in stdin" >&2
+    exit 1
+    ;;
+esac
+"#,
+    )
+    .expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let engine: Arc<dyn Engine> = Arc::new(PluginEngine::new(
+        script,
+        Vec::new(),
+        Duration::from_secs(10),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "stale-evt-1".into(),
+            addr: addr.clone(),
+            kind: EventKind::Message,
+            sender: "Derek".into(),
+            sender_id: None,
+            trust: Some(TrustTier::Owner),
+            text: "hello after workdir change".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push");
+
+    let msgs = wait_outbox(&layout, "cli", 1, Duration::from_secs(5));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    assert_eq!(msgs[0].text, "Recovered cleanly on fresh session.");
+    let updated = krill::store::ThreadStore::new(layout.threads_dir())
+        .load(&addr)
+        .expect("load thread")
+        .expect("thread exists");
+    assert_eq!(updated.session_id.as_deref(), Some("fresh-sid-new"));
+    let _ = fs::remove_dir_all(layout.root());
+}

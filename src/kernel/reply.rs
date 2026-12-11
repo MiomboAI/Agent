@@ -39,6 +39,33 @@ pub(super) fn is_transient_rate_limit(err: &Error) -> bool {
         || lower.contains("503 service")
 }
 
+/// Detect external CLI failures caused by an expired, missing, or wrong-project session ID so
+/// the kernel can recover automatically with a fresh session instead of wedging the thread.
+pub(super) fn is_unresumable_session_error(err: &Error) -> bool {
+    if matches!(err.kind(), ErrorKind::Cancelled | ErrorKind::RateLimited) {
+        return false;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("usage limit")
+        || lower.contains("unauthorized")
+        || lower.contains("not signed in")
+    {
+        return false;
+    }
+    lower.contains("no conversation found with session id")
+        || lower.contains("session found in different project")
+        || lower.contains("fork this session")
+        || lower.contains("session not found")
+        || lower.contains("conversation not found")
+        || lower.contains("thread not found")
+        || lower.contains("unknown session")
+        || lower.contains("invalid session")
+        || lower.contains("could not find session")
+        || lower.contains("failed to resume session")
+        || lower.contains("no such session")
+}
+
 /// Strip `<think>...</think>` reasoning blocks (case-insensitive) from model output.
 ///
 /// An unclosed `<think>` is stripped only when it opens at the very start of the reply
@@ -215,5 +242,28 @@ mod tests {
             failure_notice_signature("(turn failed: HTTP 401 unauthorized)"),
             "auth"
         );
+        for stale in [
+            "No conversation found with session ID: d7d874e2",
+            "Session found in different project: /root/projects/q-agent\nFork this session into current directory? [y/N]",
+            "codex error: thread not found",
+            "grok error: session not found",
+            "invalid session id",
+        ] {
+            assert!(
+                is_unresumable_session_error(&Error::msg(stale)),
+                "expected stale session detection for {stale:?}"
+            );
+        }
+        for keep in [
+            "HTTP 429 rate limit exceeded",
+            "Not signed in. Run grok login",
+            "You've reached your usage limit",
+            "bash exit code 1",
+        ] {
+            assert!(
+                !is_unresumable_session_error(&Error::msg(keep)),
+                "unexpected stale session match for {keep:?}"
+            );
+        }
     }
 }
