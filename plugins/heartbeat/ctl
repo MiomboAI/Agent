@@ -416,7 +416,8 @@ def _evaluate_once_locked(
                                 (
                                     f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) exited unexpectedly "
                                     f"without finalizing (last status={status}, pid={pid}).\n"
-                                    f"{tail_block}"
+                                    f"{tail_block}\n"
+                                    f"Unexpected worker crashes require attention — report the worker name and failure concisely (do not reply NO_UPDATE)."
                                 ),
                                 ts_ms=ts,
                             )
@@ -456,7 +457,7 @@ def _evaluate_once_locked(
                         (
                             f"Heartbeat watchdog: worker `{name}` is blocked awaiting input.\n"
                             f"{tail_block}\n"
-                            f"Unblock with `krill ctl workers send {name} ...`."
+                            f"Unblock with `krill ctl workers send {name} ...` if clearly safe, otherwise notify the user concisely (do not reply NO_UPDATE)."
                         ),
                         ts_ms=ts,
                     )
