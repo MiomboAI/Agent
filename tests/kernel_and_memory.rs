@@ -1,7 +1,7 @@
 //! Integration tests for the file-spool kernel, 3-tier Bitter-Lesson memory, timers, and plugins.
 
 use krill::engine::{Engine, InterruptMask, MockEngine, PluginEngine, TurnRequest, TurnResult};
-use krill::kernel::{run_kernel, KernelExit};
+use krill::kernel::{run_kernel, run_kernel_with_fallback, KernelExit};
 use krill::store::{
     create_private_dirs, next_id, now_ms, Address, Event, EventKind, InboxSpool, Layout, Outbound,
     TimerStore, TrustTier,
@@ -1738,5 +1738,269 @@ esac
         .expect("load thread")
         .expect("thread exists");
     assert_eq!(updated.session_id.as_deref(), Some("fresh-sid-new"));
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn stateless_heartbeat_preserves_thread_session_and_applies_low_effort() {
+    use krill::error::Result;
+    use serde_json::json;
+
+    struct SeenTurn {
+        session_id: Option<String>,
+        effort: Option<String>,
+        ephemeral: Option<String>,
+        has_system: bool,
+    }
+    struct EffortEngine {
+        seen: Arc<Mutex<Vec<SeenTurn>>>,
+    }
+    impl Engine for EffortEngine {
+        fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult> {
+            let effort = req
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "KRILL_EFFORT")
+                .map(|(_, v)| v.clone());
+            let ephemeral = req
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "KRILL_EPHEMERAL_SESSION")
+                .map(|(_, v)| v.clone());
+            self.seen.lock().expect("lock").push(SeenTurn {
+                session_id: req.session_id.map(str::to_string),
+                effort,
+                ephemeral,
+                has_system: req.system.is_some(),
+            });
+            Ok(TurnResult {
+                response: if req.prompt.contains("ALERT_NOW") {
+                    "Disk hit 95%.".into()
+                } else {
+                    "NO_UPDATE".into()
+                },
+                session_id: Some("ephemeral-hb-sid".into()),
+                served_model: Some("lean-hb".into()),
+                usage: None,
+            })
+        }
+
+        fn info(&self) -> Value {
+            json!({ "kind": "mock", "engine": "mock-effort", "model": "big", "effort": "max" })
+        }
+    }
+
+    let layout = temp_layout("stateless-hb");
+    layout.ensure_dirs().expect("dirs");
+    let addr = Address::try_new("cli:owner-dm").expect("addr");
+    krill::store::ThreadStore::new(layout.threads_dir())
+        .save(&krill::store::ThreadRecord {
+            addr: addr.clone(),
+            session_id: Some("dm-long-session-42".into()),
+            engine: Some("mock-effort".into()),
+            last_model: Some("big".into()),
+            updated_ms: 1_000,
+            prompt_hash: Some(999),
+            usage: None,
+            revision: 3,
+        })
+        .expect("seed dm thread");
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let engine: Arc<dyn Engine> = Arc::new(EffortEngine {
+        seen: Arc::clone(&seen),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "hb-sig-1".into(),
+            addr: addr.clone(),
+            kind: EventKind::Signal,
+            sender: "heartbeat".into(),
+            sender_id: None,
+            trust: None,
+            text: "ALERT_NOW".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push hb signal");
+
+    let msgs = wait_outbox(&layout, "cli", 1, Duration::from_secs(5));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    assert_eq!(msgs[0].text, "Disk hit 95%.");
+    let calls = seen.lock().expect("lock");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].session_id, None,
+        "heartbeat must run statelessly without DM session_id"
+    );
+    assert_eq!(
+        calls[0].effort.as_deref(),
+        Some("low"),
+        "heartbeat must downgrade max effort to low"
+    );
+    assert_eq!(
+        calls[0].ephemeral.as_deref(),
+        Some("1"),
+        "heartbeat must mark KRILL_EPHEMERAL_SESSION=1"
+    );
+    assert!(
+        calls[0].has_system,
+        "stateless heartbeat must send full cacheable system prompt"
+    );
+
+    let thread_after = krill::store::ThreadStore::new(layout.threads_dir())
+        .load(&addr)
+        .expect("load thread")
+        .expect("thread still exists");
+    assert_eq!(
+        thread_after.session_id.as_deref(),
+        Some("dm-long-session-42"),
+        "stateless heartbeat must never overwrite user's DM session_id"
+    );
+    assert_eq!(thread_after.updated_ms, 1_000);
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn one_hop_fallback_triggers_on_quota_without_clobbering_primary_session() {
+    use krill::error::Error;
+    use serde_json::json;
+
+    let layout = temp_layout("one-hop-fallback");
+    layout.ensure_dirs().expect("dirs");
+    let addr = Address::try_new("cli:quota-dm").expect("addr");
+    krill::store::ThreadStore::new(layout.threads_dir())
+        .save(&krill::store::ThreadRecord {
+            addr: addr.clone(),
+            session_id: Some("primary-sid-77".into()),
+            engine: Some("mock".into()),
+            last_model: Some("primary-model".into()),
+            updated_ms: 1_000,
+            prompt_hash: Some(555),
+            usage: None,
+            revision: 2,
+        })
+        .expect("seed primary thread");
+
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let primary: Arc<dyn Engine> = Arc::new(MockEngine::from_fn({
+        let primary_calls = Arc::clone(&primary_calls);
+        move |_req| {
+            primary_calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::msg("API HTTP 429: weekly usage limit reached"))
+        }
+    }));
+
+    struct FallbackCall {
+        session_id: Option<String>,
+        has_system: bool,
+        prompt: String,
+    }
+    struct FallbackMock {
+        seen: Arc<Mutex<Vec<FallbackCall>>>,
+    }
+    impl Engine for FallbackMock {
+        fn run_turn(&self, req: &TurnRequest<'_>) -> krill::error::Result<TurnResult> {
+            self.seen.lock().expect("lock").push(FallbackCall {
+                session_id: req.session_id.map(str::to_string),
+                has_system: req.system.is_some(),
+                prompt: req.prompt.to_string(),
+            });
+            Ok(TurnResult {
+                response: "Answered by fallback.".into(),
+                session_id: Some("fallback-ephemeral-sid".into()),
+                served_model: Some("fallback-model".into()),
+                usage: None,
+            })
+        }
+
+        fn info(&self) -> Value {
+            json!({ "kind": "mock", "engine": "fallback-mock", "model": "fallback-model" })
+        }
+    }
+
+    let fb_seen = Arc::new(Mutex::new(Vec::new()));
+    let fallback: Arc<dyn Engine> = Arc::new(FallbackMock {
+        seen: Arc::clone(&fb_seen),
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel_with_fallback(layout, primary, Some(fallback), stop))
+    };
+    wait_ready(&layout);
+
+    // Verify `run/ready` exposes fallback introspection cleanly.
+    let ready: Value =
+        serde_json::from_str(&fs::read_to_string(layout.ready_path()).expect("ready"))
+            .expect("parse ready");
+    assert_eq!(
+        ready
+            .get("fallback")
+            .and_then(|v| v.get("engine"))
+            .and_then(Value::as_str),
+        Some("fallback-mock")
+    );
+
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "quota-evt-1".into(),
+            addr: addr.clone(),
+            kind: EventKind::Message,
+            sender: "Derek".into(),
+            sender_id: None,
+            trust: Some(TrustTier::Owner),
+            text: "check status".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push");
+
+    let msgs = wait_outbox(&layout, "cli", 1, Duration::from_secs(5));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    assert_eq!(msgs[0].text, "Answered by fallback.");
+    assert!(primary_calls.load(Ordering::SeqCst) >= 1);
+    let fb_calls = fb_seen.lock().expect("lock");
+    assert_eq!(fb_calls.len(), 1);
+    assert_eq!(
+        fb_calls[0].session_id, None,
+        "fallback must run with session_id=None"
+    );
+    assert!(
+        fb_calls[0].has_system,
+        "fallback must receive fresh system prompt"
+    );
+    assert!(fb_calls[0].prompt.contains("running 1-hop fallback"));
+
+    let thread_after = krill::store::ThreadStore::new(layout.threads_dir())
+        .load(&addr)
+        .expect("load thread")
+        .expect("thread exists");
+    assert_eq!(
+        thread_after.session_id.as_deref(),
+        Some("primary-sid-77"),
+        "1-hop fallback must preserve primary session_id for seamless recovery"
+    );
+    assert_eq!(thread_after.engine.as_deref(), Some("mock"));
     let _ = fs::remove_dir_all(layout.root());
 }

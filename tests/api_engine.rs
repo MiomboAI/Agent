@@ -2654,3 +2654,83 @@ fn api_engine_emits_structured_tool_progress_and_redacts_secrets() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn api_engine_honors_per_turn_effort_model_and_ephemeral_session() {
+    let dir = temp_dir("ephemeral-override");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let seen_body = Arc::new(Mutex::new(None::<Value>));
+    let seen_bg = Arc::clone(&seen_body);
+    let (base_url, _recorded, server) = spawn_mock_http(
+        1,
+        Box::new(move |_path, _headers, body| {
+            *seen_bg.lock().expect("lock") = Some(body.clone());
+            MockReply::Json(json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": "NO_UPDATE"},
+                    "finish_reason": "stop"
+                }]
+            }))
+        }),
+    );
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::OpenAi,
+        base_url,
+        "k",
+        "heavy-model",
+        layout.clone(),
+    );
+    cfg.effort = Some("high".into());
+    let engine = ApiEngine::new(cfg);
+    let env = vec![
+        ("KRILL_EFFORT".into(), "low".into()),
+        ("KRILL_MODEL".into(), "lean-model".into()),
+        ("KRILL_EPHEMERAL_SESSION".into(), "1".into()),
+    ];
+    let res = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "Heartbeat check",
+            session_id: None,
+            workdir: &dir,
+            env: &env,
+            on_delta: None,
+            on_progress: None,
+            poll_interrupt: None,
+        })
+        .expect("turn ok");
+    server.join().expect("server");
+
+    assert_eq!(res.response, "NO_UPDATE");
+    assert_eq!(
+        res.session_id, None,
+        "ephemeral turn must not return persisted session_id"
+    );
+    assert_eq!(res.served_model.as_deref(), Some("lean-model"));
+    let body = seen_body
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("request body");
+    assert_eq!(
+        body.get("model").and_then(Value::as_str),
+        Some("lean-model")
+    );
+    assert_eq!(
+        body.get("reasoning_effort").and_then(Value::as_str),
+        Some("low")
+    );
+    let session_files: Vec<_> = fs::read_dir(layout.sessions_dir())
+        .expect("sessions dir")
+        .flatten()
+        .collect();
+    assert!(
+        session_files.is_empty(),
+        "ephemeral turn must leave zero session files on disk: {session_files:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

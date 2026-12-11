@@ -1515,14 +1515,25 @@ class TestHeartbeatPlugin(unittest.TestCase):
                 self.assertEqual([e["reason"] for e in rp_chg["emitted"]], ["heartbeat_probe"])
                 # Next unchanged tick -> 0 duplicate signals!
                 self.assertEqual(hb.evaluate_once(root, now=3_230_000)["emitted"], [])
-                # Trigger `when:` condition -> 1 signal, repeat -> 0, clear -> re-arm!
+                # Trigger `when:` condition -> 1 signal, repeat -> 0, clear -> re-arm,
+                # flapping within 300s cooldown -> suppressed, after 300s cooldown -> alerts!
                 health_f.write_text("ALERT:CPU\n", encoding="utf-8")
                 self.assertEqual([e["reason"] for e in hb.evaluate_once(root, now=3_260_000)["emitted"]], ["heartbeat_probe"])
                 self.assertEqual(hb.evaluate_once(root, now=3_290_000)["emitted"], [])
                 health_f.write_text("OK\n", encoding="utf-8")
                 self.assertEqual(hb.evaluate_once(root, now=3_320_000)["emitted"], [])
                 health_f.write_text("ALERT:CPU\n", encoding="utf-8")
-                self.assertEqual([e["reason"] for e in hb.evaluate_once(root, now=3_350_000)["emitted"]], ["heartbeat_probe"])
+                # Inside default 300s cooldown (only 90s elapsed): suppressed (0 LLM tokens).
+                self.assertEqual(hb.evaluate_once(root, now=3_350_000)["emitted"], [])
+                # Flapping `watch:` probe coalesces within cooldown (200s < 300s since 3_200_000)
+                # and emits latest value once cooldown expires (310s >= 300s).
+                ver_f.write_text("v3\n", encoding="utf-8")
+                self.assertEqual(hb.evaluate_once(root, now=3_400_000)["emitted"], [])
+                ver_f.write_text("v4\n", encoding="utf-8")
+                rp_coal = hb.evaluate_once(root, now=3_510_000)
+                self.assertEqual([e["reason"] for e in rp_coal["emitted"]], ["heartbeat_probe"])
+                # Once `when:` cooldown expires (300s elapsed since 3_260_000): coalesced alert fires!
+                self.assertEqual([e["reason"] for e in hb.evaluate_once(root, now=3_560_000)["emitted"]], ["heartbeat_probe"])
             finally:
                 for k, v in old_env.items():
                     if v is None:
@@ -3422,9 +3433,13 @@ class TestWave3Hardening(unittest.TestCase):
         try:
             (root / "state" / "inbox").mkdir(parents=True)
             (root / "state" / "workers" / "dead-worker").mkdir(parents=True)
-            # Dead PID worker with status=running must trigger `worker_crashed` signal!
+            # Dead PID worker with status=running must trigger `worker_crashed` signal with inline ANSI-stripped tail!
             (root / "state" / "workers" / "dead-worker" / "meta.json").write_text(
                 json.dumps({"name": "dead-worker", "engine": "shell", "status": "running", "pid": 99999999}),
+                encoding="utf-8",
+            )
+            (root / "state" / "workers" / "dead-worker" / "output.log").write_text(
+                "\x1b[31mFATAL: OOM killed\x1b[0m\nexit status 137\n",
                 encoding="utf-8",
             )
             probe_ran = root / "probe_ran.txt"
@@ -3451,6 +3466,14 @@ class TestWave3Hardening(unittest.TestCase):
             reasons = {s.get("reason") for s in tk.get("emitted", [])}
             self.assertIn("worker_crashed", reasons)
             self.assertIn("heartbeat_probe", reasons)
+            crash_signals = [
+                json.loads(p.read_text(encoding="utf-8"))
+                for p in (root / "state" / "inbox").glob("*.json")
+                if "hb-crash-" in p.name
+            ]
+            self.assertEqual(len(crash_signals), 1)
+            self.assertIn("FATAL: OOM killed", crash_signals[0]["text"])
+            self.assertNotIn("\x1b[31m", crash_signals[0]["text"])
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

@@ -3,9 +3,12 @@
 use krill::api_engine::{ApiEngine, ApiProtocol};
 use krill::boot::{run_bootloader, BootConfig};
 use krill::ctl::run_ctl;
-use krill::engine::{resolve_engine, Engine, EngineMode, MockEngine, TurnInterrupt, TurnRequest};
+use krill::engine::{
+    resolve_engine, resolve_fallback_engine, Engine, EngineMode, MockEngine, TurnInterrupt,
+    TurnRequest,
+};
 use krill::error::{Error, Result};
-use krill::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
+use krill::kernel::{run_kernel, run_kernel_with_fallback, KernelExit, EXIT_RELOAD};
 use krill::store::{
     build_path_with_shim, create_private_dirs, discover_plugins, discover_tool_plugins,
     find_plugin, find_tool_plugin, next_id, now_ms, parse_env_file, Address, Event, EventKind,
@@ -88,8 +91,9 @@ fn dispatch(layout: &Layout, args: &[String]) -> Result<ExitCode> {
                 }
             }
             let engine = resolve_engine(layout, mode)?;
+            let fallback = resolve_fallback_engine(layout, mode);
             let stop = register_signals()?;
-            match run_kernel(layout.clone(), engine, stop)? {
+            match run_kernel_with_fallback(layout.clone(), engine, fallback, stop)? {
                 KernelExit::Shutdown => Ok(ExitCode::SUCCESS),
                 KernelExit::Reload => Ok(ExitCode::from(u8::try_from(EXIT_RELOAD).unwrap_or(75))),
             }

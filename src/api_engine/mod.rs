@@ -130,8 +130,22 @@ impl ApiConfig {
     ///
     /// Returns an error if the API key or required model is missing.
     pub fn from_env(layout: &Layout, protocol: ApiProtocol) -> Result<Self> {
-        let (base_url, api_key, model) = match protocol {
-            ApiProtocol::OpenAi => {
+        Self::from_env_with_scope(layout, protocol, false)
+    }
+
+    /// Load optional 1-hop fallback configuration for `protocol` using `KRILL_FALLBACK_*` keys
+    /// (falling back to provider-standard `OPENAI_*` / `ANTHROPIC_*` env vars when unset).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API key or required model is missing.
+    pub fn from_fallback_env(layout: &Layout, protocol: ApiProtocol) -> Result<Self> {
+        Self::from_env_with_scope(layout, protocol, true)
+    }
+
+    fn from_env_with_scope(layout: &Layout, protocol: ApiProtocol, fallback: bool) -> Result<Self> {
+        let (base_url, api_key, model) = match (protocol, fallback) {
+            (ApiProtocol::OpenAi, false) => {
                 let base = env_first(&["KRILL_API_URL", "OPENAI_BASE_URL"])
                     .unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_string());
                 let key = env_first(&["KRILL_API_KEY", "OPENAI_API_KEY"]).ok_or_else(|| {
@@ -142,7 +156,7 @@ impl ApiConfig {
                 })?;
                 (base, key, model)
             }
-            ApiProtocol::Anthropic => {
+            (ApiProtocol::Anthropic, false) => {
                 let base = env_first(&["KRILL_API_URL", "ANTHROPIC_BASE_URL"])
                     .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE.to_string());
                 let key = env_first(&["KRILL_API_KEY", "ANTHROPIC_API_KEY"]).ok_or_else(|| {
@@ -152,9 +166,45 @@ impl ApiConfig {
                     .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.to_string());
                 (base, key, model)
             }
+            (ApiProtocol::OpenAi, true) => {
+                let base = env_first(&["KRILL_FALLBACK_API_URL", "OPENAI_BASE_URL"])
+                    .unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_string());
+                let key = env_first(&["KRILL_FALLBACK_API_KEY", "OPENAI_API_KEY"]).ok_or_else(
+                    || {
+                        Error::msg(
+                            "KRILL_FALLBACK_ENGINE=openai requires KRILL_FALLBACK_API_KEY or OPENAI_API_KEY",
+                        )
+                    },
+                )?;
+                let model =
+                    env_first(&["KRILL_FALLBACK_MODEL", "OPENAI_MODEL"]).ok_or_else(|| {
+                        Error::msg(
+                            "KRILL_FALLBACK_ENGINE=openai requires KRILL_FALLBACK_MODEL or OPENAI_MODEL",
+                        )
+                    })?;
+                (base, key, model)
+            }
+            (ApiProtocol::Anthropic, true) => {
+                let base = env_first(&["KRILL_FALLBACK_API_URL", "ANTHROPIC_BASE_URL"])
+                    .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE.to_string());
+                let key = env_first(&["KRILL_FALLBACK_API_KEY", "ANTHROPIC_API_KEY"]).ok_or_else(
+                    || {
+                        Error::msg(
+                            "KRILL_FALLBACK_ENGINE=anthropic requires KRILL_FALLBACK_API_KEY or ANTHROPIC_API_KEY",
+                        )
+                    },
+                )?;
+                let model = env_first(&["KRILL_FALLBACK_MODEL", "ANTHROPIC_MODEL"])
+                    .unwrap_or_else(|| DEFAULT_ANTHROPIC_MODEL.to_string());
+                (base, key, model)
+            }
         };
 
-        let effort = env_first(&["KRILL_EFFORT", "KRILL_REASONING_EFFORT"]);
+        let effort = if fallback {
+            env_first(&["KRILL_FALLBACK_EFFORT"])
+        } else {
+            env_first(&["KRILL_EFFORT", "KRILL_REASONING_EFFORT"])
+        };
         let max_tokens = match env_first(&["KRILL_MAX_TOKENS"]).as_deref() {
             Some(v)
                 if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("none") || v == "0" =>
@@ -299,16 +349,57 @@ impl ApiEngine {
     pub fn from_env(layout: &Layout, protocol: ApiProtocol) -> Result<Self> {
         Ok(Self::new(ApiConfig::from_env(layout, protocol)?))
     }
+
+    /// Construct a 1-hop fallback direct-API engine from `KRILL_FALLBACK_*` environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required fallback environment variables are missing.
+    pub fn from_fallback_env(layout: &Layout, protocol: ApiProtocol) -> Result<Self> {
+        Ok(Self::new(ApiConfig::from_fallback_env(layout, protocol)?))
+    }
+}
+
+fn turn_env_override<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.trim())
 }
 
 impl Engine for ApiEngine {
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult> {
         self.store.prune_stale_spools();
+        let ephemeral = turn_env_override(req.env, "KRILL_EPHEMERAL_SESSION")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let model_override = turn_env_override(req.env, "KRILL_MODEL").filter(|v| !v.is_empty());
+        let effort_override = turn_env_override(req.env, "KRILL_EFFORT");
+        let effective_cfg = if model_override.is_some() || effort_override.is_some() {
+            let mut cfg = self.cfg.clone();
+            if let Some(m) = model_override {
+                cfg.model = m.to_string();
+            }
+            if let Some(ef) = effort_override {
+                cfg.effort = if ef.is_empty()
+                    || ef.eq_ignore_ascii_case("none")
+                    || ef.eq_ignore_ascii_case("off")
+                {
+                    None
+                } else {
+                    Some(ef.to_string())
+                };
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+        let turn_cfg = effective_cfg.as_ref().unwrap_or(&self.cfg);
+
         let session_id = req
             .session_id
             .map(str::to_string)
             .unwrap_or_else(|| next_id("api"));
-        let (mut session, repaired) = self.store.load(&session_id, self.cfg.protocol);
+        let (mut session, repaired) = self.store.load(&session_id, turn_cfg.protocol);
 
         if let Some(sys) = req.system {
             if !sys.trim().is_empty() {
@@ -317,7 +408,7 @@ impl Engine for ApiEngine {
         }
         if repaired > 0 {
             push_user_message(
-                self.cfg.protocol,
+                turn_cfg.protocol,
                 &mut session.messages,
                 &format!(
                     "[harness] repaired {repaired} unpaired tool call(s) from an interrupted previous turn"
@@ -326,11 +417,11 @@ impl Engine for ApiEngine {
         }
 
         let active_turn_start = session.messages.len();
-        push_user_message(self.cfg.protocol, &mut session.messages, req.prompt);
+        push_user_message(turn_cfg.protocol, &mut session.messages, req.prompt);
 
         let started = Instant::now();
         let rt = TurnRuntime {
-            cfg: &self.cfg,
+            cfg: turn_cfg,
             http: &self.http,
             store: &self.store,
             stream_options_supported: &self.stream_options_supported,
@@ -340,18 +431,23 @@ impl Engine for ApiEngine {
             effort_supported: &self.effort_supported,
             tool_choice_none_supported: &self.tool_choice_none_supported,
         };
-        let (response, served_model, turn_stats) =
-            run_unified_turn(&rt, &session_id, &mut session, active_turn_start, req)?;
+        let run_res = run_unified_turn(&rt, &session_id, &mut session, active_turn_start, req);
+        if ephemeral {
+            self.store.delete(&session_id);
+        }
+        let (response, served_model, turn_stats) = run_res?;
 
-        session
-            .usage
-            .finish_turn(&turn_stats, started.elapsed().as_millis() as u64);
-        self.store.save_checkpoint(&session_id, &session);
+        if !ephemeral {
+            session
+                .usage
+                .finish_turn(&turn_stats, started.elapsed().as_millis() as u64);
+            self.store.save_checkpoint(&session_id, &session);
+        }
 
         Ok(TurnResult {
             response,
-            session_id: Some(session_id),
-            served_model: served_model.or_else(|| Some(self.cfg.model.clone())),
+            session_id: (!ephemeral).then_some(session_id),
+            served_model: served_model.or_else(|| Some(turn_cfg.model.clone())),
             usage: turn_stats.to_turn_usage_value(),
         })
     }

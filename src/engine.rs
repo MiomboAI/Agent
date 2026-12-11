@@ -140,6 +140,7 @@ pub struct PluginEngine {
     program: PathBuf,
     args: Vec<String>,
     timeout: Duration,
+    extra_env: Vec<(String, String)>,
     info: Value,
 }
 
@@ -156,6 +157,7 @@ impl PluginEngine {
             program,
             args,
             timeout,
+            extra_env: Vec::new(),
             info,
         }
     }
@@ -166,13 +168,6 @@ impl PluginEngine {
     ///
     /// Returns an error if `KRILL_ENGINE` is missing or the plugin executable cannot be found.
     pub fn from_env(layout: &Layout) -> Result<Self> {
-        let timeout_ms = std::env::var("KRILL_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_TIMEOUT_MS);
-        let timeout = Duration::from_millis(timeout_ms);
-
         let engine_name = std::env::var("KRILL_ENGINE")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase())
@@ -182,16 +177,41 @@ impl PluginEngine {
                     "KRILL_ENGINE must be set (plugin name under plugins/engines/ or \"command\")",
                 )
             })?;
+        Self::from_name_with_scope(layout, &engine_name, false)
+    }
+
+    /// Resolve an optional 1-hop fallback plugin engine from `KRILL_FALLBACK_ENGINE` and
+    /// `KRILL_FALLBACK_{MODEL,EFFORT,SERVICE_TIER,COMMAND}` overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the named fallback plugin or command cannot be resolved.
+    pub fn from_fallback_env(layout: &Layout, engine_name: &str) -> Result<Self> {
+        Self::from_name_with_scope(layout, engine_name, true)
+    }
+
+    fn from_name_with_scope(layout: &Layout, engine_name: &str, fallback: bool) -> Result<Self> {
+        let timeout_ms = std::env::var("KRILL_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        let timeout = Duration::from_millis(timeout_ms);
 
         if engine_name == "command" {
-            let cmd = std::env::var("KRILL_COMMAND")
+            let cmd_var = if fallback {
+                "KRILL_FALLBACK_COMMAND"
+            } else {
+                "KRILL_COMMAND"
+            };
+            let cmd = std::env::var(cmd_var)
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| {
-                    Error::invalid_input("KRILL_ENGINE=command requires KRILL_COMMAND")
+                    Error::invalid_input(format!("engine=command requires {cmd_var}"))
                 })?;
             let mut eng = Self::new("sh", vec!["-c".into(), cmd], timeout);
-            // Omit raw KRILL_COMMAND from secret-safe runtime metadata.
+            // Omit raw command string from secret-safe runtime metadata.
             eng.info = json!({
                 "kind": "command",
                 "engine": "command",
@@ -200,7 +220,7 @@ impl PluginEngine {
             return Ok(eng);
         }
 
-        let plugin = find_plugin(layout, PluginKind::Engine, &engine_name)?;
+        let plugin = find_plugin(layout, PluginKind::Engine, engine_name)?;
         let run = plugin.entrypoint("run").ok_or_else(|| {
             Error::msg(format!(
                 "engine plugin {engine_name:?} lacks executable entrypoint {}",
@@ -208,37 +228,56 @@ impl PluginEngine {
             ))
         })?;
         let prefix = engine_name.to_ascii_uppercase().replace('-', "_");
-        let pick = |shared: &str, manifest_key: &str| -> Option<String> {
-            let env_nonempty = |k: &str| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            };
-            env_nonempty(&format!("KRILL_{shared}"))
-                .or_else(|| env_nonempty(&format!("{prefix}_{shared}")))
-                .or_else(|| {
-                    plugin
-                        .manifest
-                        .get(manifest_key)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
+        let env_nonempty = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
         };
+        let manifest_str = |key: &str| {
+            plugin
+                .manifest
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let pick = |shared: &str, manifest_key: &str| -> Option<String> {
+            let scoped = if fallback {
+                env_nonempty(&format!("KRILL_FALLBACK_{shared}"))
+            } else {
+                env_nonempty(&format!("KRILL_{shared}"))
+            };
+            scoped
+                .or_else(|| env_nonempty(&format!("{prefix}_{shared}")))
+                .or_else(|| manifest_str(manifest_key))
+        };
+        let model = pick("MODEL", "default_model");
+        let effort = pick("EFFORT", "default_effort");
+        let service_tier = pick("SERVICE_TIER", "default_service_tier");
         let mut eng = Self::new(&run, Vec::new(), timeout);
+        if fallback {
+            // Isolate fallback plugin from primary KRILL_MODEL/KRILL_EFFORT/KRILL_SERVICE_TIER
+            // while still letting per-turn req.env overrides win when present.
+            eng.extra_env
+                .push(("KRILL_MODEL".into(), model.clone().unwrap_or_default()));
+            eng.extra_env
+                .push(("KRILL_EFFORT".into(), effort.clone().unwrap_or_default()));
+            eng.extra_env.push((
+                "KRILL_SERVICE_TIER".into(),
+                service_tier.clone().unwrap_or_default(),
+            ));
+        }
         eng.info = json!({
             "kind": "plugin",
             "engine": engine_name,
-            "model": pick("MODEL", "default_model"),
-            "effort": pick("EFFORT", "default_effort"),
-            "service_tier": pick("SERVICE_TIER", "default_service_tier"),
-            "binary": std::env::var(format!("{prefix}_BIN"))
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| plugin.manifest.get("binary").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_else(|| engine_name.clone()),
+            "model": model,
+            "effort": effort,
+            "service_tier": service_tier,
+            "binary": env_nonempty(&format!("{prefix}_BIN"))
+                .or_else(|| manifest_str("binary"))
+                .unwrap_or_else(|| engine_name.to_string()),
             "entrypoint": run.display().to_string(),
             "timeout_ms": timeout_ms,
         });
@@ -248,7 +287,8 @@ impl PluginEngine {
 
 impl Engine for PluginEngine {
     fn run_turn(&self, req: &TurnRequest<'_>) -> Result<TurnResult> {
-        let mut env = req.env.to_vec();
+        let mut env = self.extra_env.clone();
+        env.extend_from_slice(req.env);
         if !env.iter().any(|(k, _)| k == "KRILL_WORKDIR") {
             env.push(("KRILL_WORKDIR".into(), req.workdir.display().to_string()));
         }
@@ -383,6 +423,36 @@ pub fn resolve_engine(layout: &Layout, mode: EngineMode) -> Result<Arc<dyn Engin
         }
     }
     Ok(Arc::new(PluginEngine::from_env(layout)?))
+}
+
+/// Resolve an optional 1-hop quota/auth fallback [`Engine`] configured via `KRILL_FALLBACK_ENGINE`.
+///
+/// Misconfigured fallbacks log a warning and return `None` rather than blocking startup.
+#[must_use]
+pub fn resolve_fallback_engine(layout: &Layout, mode: EngineMode) -> Option<Arc<dyn Engine>> {
+    if mode == EngineMode::Mock {
+        return None;
+    }
+    let raw = std::env::var("KRILL_FALLBACK_ENGINE")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())?;
+    let res: Result<Arc<dyn Engine>> = match raw.as_str() {
+        "openai" => ApiEngine::from_fallback_env(layout, ApiProtocol::OpenAi)
+            .map(|e| Arc::new(e) as Arc<dyn Engine>),
+        "anthropic" => ApiEngine::from_fallback_env(layout, ApiProtocol::Anthropic)
+            .map(|e| Arc::new(e) as Arc<dyn Engine>),
+        other => {
+            PluginEngine::from_fallback_env(layout, other).map(|e| Arc::new(e) as Arc<dyn Engine>)
+        }
+    };
+    match res {
+        Ok(eng) => Some(eng),
+        Err(err) => {
+            eprintln!("kernel: ignoring invalid KRILL_FALLBACK_ENGINE={raw:?}: {err}");
+            None
+        }
+    }
 }
 
 /// Parse plugin stdout: JSON `{"response", "session_id"?, "served_model"?, "usage"?}` (whole stdout or
