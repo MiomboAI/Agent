@@ -54,6 +54,20 @@ pub fn run_kernel(
     engine: Arc<dyn Engine>,
     stop: Arc<AtomicBool>,
 ) -> Result<KernelExit> {
+    run_kernel_with_fallback(layout, engine, None, stop)
+}
+
+/// Run the file-spool kernel with an optional 1-hop quota/auth fallback [`Engine`].
+///
+/// # Errors
+///
+/// Returns an error if directories or `run/ready` cannot be created.
+pub fn run_kernel_with_fallback(
+    layout: Layout,
+    engine: Arc<dyn Engine>,
+    fallback_engine: Option<Arc<dyn Engine>>,
+    stop: Arc<AtomicBool>,
+) -> Result<KernelExit> {
     layout.ensure_dirs()?;
     let _ = fs::remove_file(layout.reload_path());
     let started_ms = now_ms();
@@ -80,6 +94,7 @@ pub fn run_kernel(
     let core = KernelCore::new(
         layout.clone(),
         engine,
+        fallback_engine,
         InboxSpool::new(layout.inbox_dir()),
         OutboxSpool::new(layout.outbox_root()),
         ThreadStore::new(layout.threads_dir()),
@@ -114,6 +129,7 @@ pub fn run_kernel(
             "binary": core.current_exe(),
             "source_dir": source_dir,
             "runtime": core.engine_info(),
+            "fallback": core.fallback_info(),
             "subagents": layout.subagent_config(),
         }),
     )?;

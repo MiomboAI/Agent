@@ -66,7 +66,7 @@ fn workspace_prompt_fingerprint(layout: &Layout, workdir: &Path, engine_info: &V
     let mut acc = fnv1a_u64(&workdir.display().to_string());
     acc ^= fnv1a_u64(&engine_info.to_string());
     acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
-    let paths = [
+    let mut paths = vec![
         layout.root().to_path_buf(),
         layout.identity_path(),
         layout.system_path(),
@@ -76,7 +76,13 @@ fn workspace_prompt_fingerprint(layout: &Layout, workdir: &Path, engine_info: &V
         layout.root().join(".mcp.json"),
         layout.root().join("skills"),
         layout.root().join("plugins"),
+        workdir.to_path_buf(),
     ];
+    for (skill_dir, _) in skill_roots(layout, workdir) {
+        if !paths.contains(&skill_dir) {
+            paths.push(skill_dir);
+        }
+    }
     for path in paths {
         let stamp = fs::metadata(&path)
             .map(|m| {
@@ -133,7 +139,7 @@ pub(super) fn assemble_system_prompt(
             sys_sections.push(format!("[L0 Hot Memory Cache (memory.md)]\n{body}{suffix}"));
         }
     }
-    if let Some(skills_idx) = discover_skills_index(layout) {
+    if let Some(skills_idx) = discover_skills_index(layout, workdir) {
         sys_sections.push(skills_idx);
     }
     if let Some(mcps_idx) = discover_mcps_index(layout) {
@@ -390,23 +396,81 @@ fn extract_skill_description(raw: &str) -> String {
     "local skill guide".to_string()
 }
 
-/// Scan `<KRILL_ROOT>/skills/*/SKILL.md` into a deterministic one-line-per-skill pointer index.
-pub(super) fn discover_skills_index(layout: &Layout) -> Option<String> {
-    let entries = fs::read_dir(layout.root().join("skills")).ok()?;
-    let mut skills: Vec<(String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let skill_md = entry.path().join("SKILL.md");
-        if !skill_md.is_file() {
-            continue;
+/// Collect skill directories in precedence order:
+/// 1) `<KRILL_ROOT>/skills` (agent-local overrides always win on name collision)
+/// 2) `<workdir>/.agents/skills` (repo-local skills in active workdir)
+/// 3) Depth-1 `<workdir>/<child>/.agents/skills` (e.g. symlinked project checkouts inside workspace)
+fn skill_roots(layout: &Layout, workdir: &Path) -> Vec<(PathBuf, String)> {
+    let mut roots: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut push_root = |dir: PathBuf, label: String| {
+        if !dir.is_dir() {
+            return;
         }
-        let dir_name = entry.file_name().to_string_lossy().to_string();
-        let raw = fs::read_to_string(&skill_md).unwrap_or_default();
-        let desc = extract_skill_description(&raw);
-        let short: String = desc.chars().take(140).collect();
-        skills.push((
-            dir_name.clone(),
-            format!("- {dir_name}: {short} ($KRILL_ROOT/skills/{dir_name}/SKILL.md)"),
-        ));
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_canon.insert(key) {
+            roots.push((dir, label));
+        }
+    };
+
+    push_root(layout.root().join("skills"), "$KRILL_ROOT/skills".into());
+    push_root(
+        workdir.join(".agents").join("skills"),
+        format!("{}/.agents/skills", workdir.display()),
+    );
+    if let Ok(entries) = fs::read_dir(workdir) {
+        let mut children: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let name_s = name.to_string_lossy();
+                if name_s.starts_with('.') {
+                    return None;
+                }
+                let p = e.path();
+                p.is_dir().then_some(p)
+            })
+            .collect();
+        children.sort();
+        for child in children {
+            let repo_skills = child.join(".agents").join("skills");
+            if repo_skills.is_dir() {
+                let label = format!("{}/.agents/skills", child.display());
+                push_root(repo_skills, label);
+            }
+        }
+    }
+    roots
+}
+
+/// Scan `<KRILL_ROOT>/skills/*/SKILL.md` and repo-local `<workdir>[/*]/.agents/skills/*/SKILL.md`
+/// into a deterministic one-line-per-skill pointer index (`$KRILL_ROOT/skills/` wins on collisions).
+pub(super) fn discover_skills_index(layout: &Layout, workdir: &Path) -> Option<String> {
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut skills: Vec<(String, String)> = Vec::new();
+    for (root_dir, label_prefix) in skill_roots(layout, workdir) {
+        let Ok(entries) = fs::read_dir(&root_dir) else {
+            continue;
+        };
+        let mut dirs: Vec<_> = entries.flatten().collect();
+        dirs.sort_by_key(|e| e.file_name());
+        for entry in dirs {
+            let skill_md = entry.path().join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_string();
+            if !seen_names.insert(dir_name.clone()) {
+                continue;
+            }
+            let raw = fs::read_to_string(&skill_md).unwrap_or_default();
+            let desc = extract_skill_description(&raw);
+            let short: String = desc.chars().take(140).collect();
+            skills.push((
+                dir_name.clone(),
+                format!("- {dir_name}: {short} ({label_prefix}/{dir_name}/SKILL.md)"),
+            ));
+        }
     }
     if skills.is_empty() {
         return None;
@@ -638,6 +702,57 @@ mod tests {
         );
         assert_ne!(h1, h2);
         assert!(p2.contains("effort=max"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_skills_index_merges_repo_local_and_depth_one_skills_with_root_precedence() {
+        let dir = std::env::temp_dir().join(format!("krill-repo-skills-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root_dir = dir.join("agent");
+        let work_dir = root_dir.join("workspace");
+        let external_repo = dir.join("sample-repo");
+        fs::create_dir_all(root_dir.join("skills/shared-skill")).expect("mkdir root skill");
+        fs::create_dir_all(work_dir.join(".agents/skills/direct-skill"))
+            .expect("mkdir direct skill");
+        fs::create_dir_all(external_repo.join(".agents/skills/shared-skill"))
+            .expect("mkdir repo dup skill");
+        fs::create_dir_all(external_repo.join(".agents/skills/repo-only-skill"))
+            .expect("mkdir repo skill");
+
+        fs::write(
+            root_dir.join("skills/shared-skill/SKILL.md"),
+            "---\ndescription: Agent local override\n---\n",
+        )
+        .expect("write root skill");
+        fs::write(
+            work_dir.join(".agents/skills/direct-skill/SKILL.md"),
+            "---\ndescription: Workdir direct skill\n---\n",
+        )
+        .expect("write direct skill");
+        fs::write(
+            external_repo.join(".agents/skills/shared-skill/SKILL.md"),
+            "---\ndescription: Repo version shadowed by agent\n---\n",
+        )
+        .expect("write repo dup skill");
+        fs::write(
+            external_repo.join(".agents/skills/repo-only-skill/SKILL.md"),
+            "---\ndescription: Repo canonical workflow\n---\n",
+        )
+        .expect("write repo skill");
+        std::os::unix::fs::symlink(&external_repo, work_dir.join("sample-repo"))
+            .expect("symlink repo into workspace");
+
+        let layout = Layout::new(root_dir);
+        let idx = discover_skills_index(&layout, &work_dir).expect("skills index");
+        assert!(idx.contains(
+            "- shared-skill: Agent local override ($KRILL_ROOT/skills/shared-skill/SKILL.md)"
+        ));
+        assert!(!idx.contains("Repo version shadowed by agent"));
+        assert!(idx.contains("- direct-skill: Workdir direct skill"));
+        assert!(idx.contains("- repo-only-skill: Repo canonical workflow"));
+        assert!(idx.contains("sample-repo/.agents/skills/repo-only-skill/SKILL.md"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

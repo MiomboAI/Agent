@@ -50,11 +50,15 @@ from krill_plugin import (
 DEFAULT_TICK_SECS = 30
 DEFAULT_CHECKLIST_SECS = 1800
 DEFAULT_IDLE_BASE_SECS = 2 * 60 * 60
+DEFAULT_MIN_ALERT_SECS = 300
 IDLE_MAX_ESCALATIONS = 3
 PROBE_TIMEOUT_SECS = 10
+WORKER_TAIL_MAX_LINES = 12
+WORKER_TAIL_MAX_CHARS = 800
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _DONE_CHECKBOX_RE = re.compile(r"^[-*+]\s*\[[xX]\]\s*")
 _PROBE_RE = re.compile(r"`(when|watch):\s*([^`]+)`")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
 def state_path(root: Path) -> Path:
@@ -202,6 +206,43 @@ def _env_int(key: str, default: int) -> int:
         return default
 
 
+def _read_log_tail(
+    log_path: Path,
+    *,
+    max_lines: int = WORKER_TAIL_MAX_LINES,
+    max_chars: int = WORKER_TAIL_MAX_CHARS,
+) -> str:
+    """Read and ANSI-strip the last few lines of a worker's `output.log` in O(1) I/O."""
+    if not log_path.is_file():
+        return ""
+    try:
+        with log_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 8192))
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    cleaned = _ANSI_RE.sub("", raw).replace("\r", "\n")
+    lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    tail = "\n".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        tail = "…" + tail[-(max_chars - 1) :]
+    return tail
+
+
+def _format_worker_tail_block(entry: Path, name: str) -> str:
+    tail = _read_log_tail(entry / "output.log")
+    if not tail:
+        return f"Inspect with `krill ctl workers peek {name}`."
+    return (
+        f"Recent output tail:\n```\n{tail}\n```\n"
+        f"Only call `krill ctl workers peek {name}` if you need earlier context."
+    )
+
+
 def _run_probe(root: Path, cmd: str) -> tuple[int, str]:
     import subprocess
 
@@ -239,6 +280,7 @@ def status_snapshot(root: Path, *, now: int | None = None, now_dt: datetime | No
     state = load_state(root)
     idle_base_secs = _env_int("KRILL_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
     checklist_secs = _env_int("KRILL_HEARTBEAT_SECS", DEFAULT_CHECKLIST_SECS)
+    min_alert_secs = max(0, _env_int("KRILL_HEARTBEAT_MIN_ALERT_SECS", DEFAULT_MIN_ALERT_SECS))
     quiet_spec = os.environ.get("KRILL_QUIET_HOURS", "").strip()
     quiet = in_quiet_hours(quiet_spec, now_dt)
     default_addr = resolve_default_addr(root)
@@ -264,6 +306,7 @@ def status_snapshot(root: Path, *, now: int | None = None, now_dt: datetime | No
         "quiet_hours": quiet_spec or None,
         "in_quiet_hours": quiet,
         "checklist_secs": checklist_secs,
+        "min_alert_secs": min_alert_secs,
         "idle_escalation_base_secs": idle_base_secs,
         "default_addr": default_addr,
         "checklist_status": checklist_status,
@@ -307,6 +350,8 @@ def _evaluate_once_locked(
     state = load_state(root)
     idle_base_secs = _env_int("KRILL_IDLE_ESCALATION_SECS", DEFAULT_IDLE_BASE_SECS)
     checklist_secs = _env_int("KRILL_HEARTBEAT_SECS", DEFAULT_CHECKLIST_SECS)
+    min_alert_secs = max(0, _env_int("KRILL_HEARTBEAT_MIN_ALERT_SECS", DEFAULT_MIN_ALERT_SECS))
+    min_alert_ms = min_alert_secs * 1000
     prose_only_on_change = os.environ.get("KRILL_HEARTBEAT_PROSE_ONLY_ON_CHANGE", "").strip().lower() in (
         "1", "true", "yes"
     )
@@ -362,6 +407,7 @@ def _evaluate_once_locked(
                         prev["crashed_notified"] = True
                         emitted.append({"reason": "worker_crashed", "worker": name, "addr": target_addr})
                         if not dry_run:
+                            tail_block = _format_worker_tail_block(entry, name)
                             push_signal(
                                 root,
                                 target_addr,
@@ -370,7 +416,7 @@ def _evaluate_once_locked(
                                 (
                                     f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) exited unexpectedly "
                                     f"without finalizing (last status={status}, pid={pid}).\n"
-                                    f"Inspect with `krill ctl workers peek {name}`."
+                                    f"{tail_block}"
                                 ),
                                 ts_ms=ts,
                             )
@@ -401,6 +447,7 @@ def _evaluate_once_locked(
                 prev["blocked_notified"] = True
                 emitted.append({"reason": "worker_blocked", "worker": name, "addr": target_addr})
                 if not dry_run:
+                    tail_block = _format_worker_tail_block(entry, name)
                     push_signal(
                         root,
                         target_addr,
@@ -408,7 +455,8 @@ def _evaluate_once_locked(
                         "heartbeat",
                         (
                             f"Heartbeat watchdog: worker `{name}` is blocked awaiting input.\n"
-                            f"Inspect with `krill ctl workers peek {name}` and unblock with `krill ctl workers send`."
+                            f"{tail_block}\n"
+                            f"Unblock with `krill ctl workers send {name} ...`."
                         ),
                         ts_ms=ts,
                     )
@@ -429,6 +477,7 @@ def _evaluate_once_locked(
                         "addr": target_addr,
                     })
                     if not dry_run:
+                        tail_block = _format_worker_tail_block(entry, name)
                         push_signal(
                             root,
                             target_addr,
@@ -437,7 +486,8 @@ def _evaluate_once_locked(
                             (
                                 f"Heartbeat watchdog: worker `{name}` ({meta.get('engine')}) has produced no output "
                                 f"for {idle_s}s (escalation {escalations + 1}/{IDLE_MAX_ESCALATIONS}).\n"
-                                f"Check `krill ctl workers peek {name}`; reply NO_UPDATE if healthy."
+                                f"{tail_block}\n"
+                                f"Reply NO_UPDATE if healthy."
                             ),
                             ts_ms=ts,
                         )
@@ -472,17 +522,40 @@ def _evaluate_once_locked(
                 rc, out = _run_probe(root, cmd)
                 digest = hashlib.sha256(f"{rc}\n{out}".encode("utf-8")).hexdigest()[:16]
                 prev_p = probe_state.get(key)
+                prev_alert_ms = int((prev_p or {}).get("last_alert_ms") or 0)
+                in_cooldown = (
+                    not force_checklist
+                    and min_alert_ms > 0
+                    and prev_alert_ms > 0
+                    and (ts - prev_alert_ms) < min_alert_ms
+                )
                 if kind == "when":
                     if rc == 0:
                         if prev_p is None or prev_p.get("last_alert_hash") != digest:
+                            if in_cooldown:
+                                # Keep last_alert_hash=None while suppressed so a still-active
+                                # condition fires cleanly once cooldown expires.
+                                probe_state[key] = {
+                                    "kind": kind,
+                                    "last_rc": rc,
+                                    "last_hash": digest,
+                                    "last_alert_hash": None,
+                                    "last_alert_ms": prev_alert_ms,
+                                    "last_checked_ms": ts,
+                                }
+                                continue
                             triggered_probes.append(
                                 f"- [when triggered] {p['line']}\n  output:\n```\n{out or '(exit 0)'}\n```"
                             )
+                            alert_ms = ts
+                        else:
+                            alert_ms = prev_alert_ms
                         probe_state[key] = {
                             "kind": kind,
                             "last_rc": rc,
                             "last_hash": digest,
                             "last_alert_hash": digest,
+                            "last_alert_ms": alert_ms,
                             "last_checked_ms": ts,
                         }
                     else:
@@ -491,18 +564,35 @@ def _evaluate_once_locked(
                             "last_rc": rc,
                             "last_hash": digest,
                             "last_alert_hash": None,
+                            "last_alert_ms": prev_alert_ms,
                             "last_checked_ms": ts,
                         }
                 else:  # kind == "watch" (diff-gated; baseline tick spends 0 LLM tokens)
                     if prev_p is not None and prev_p.get("last_hash") != digest:
+                        if in_cooldown:
+                            # Coalesce flapping watch changes: retain last alerted hash so the
+                            # latest diff alerts once cooldown expires if still changed.
+                            probe_state[key] = {
+                                "kind": kind,
+                                "last_rc": rc,
+                                "last_hash": prev_p.get("last_hash"),
+                                "last_alert_hash": None,
+                                "last_alert_ms": prev_alert_ms,
+                                "last_checked_ms": ts,
+                            }
+                            continue
                         triggered_probes.append(
                             f"- [watch changed] {p['line']}\n  new output (exit={rc}):\n```\n{out or '(empty)'}\n```"
                         )
+                        alert_ms = ts
+                    else:
+                        alert_ms = prev_alert_ms
                     probe_state[key] = {
                         "kind": kind,
                         "last_rc": rc,
                         "last_hash": digest,
                         "last_alert_hash": None,
+                        "last_alert_ms": alert_ms,
                         "last_checked_ms": ts,
                     }
 
@@ -579,6 +669,7 @@ def _evaluate_once_locked(
         "quiet_hours": quiet_spec or None,
         "in_quiet_hours": quiet,
         "checklist_secs": checklist_secs,
+        "min_alert_secs": min_alert_secs,
         "idle_escalation_base_secs": idle_base_secs,
         "default_addr": default_addr,
         "checklist_status": checklist_status,

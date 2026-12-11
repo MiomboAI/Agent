@@ -273,6 +273,15 @@ impl LruCache {
         }
         self.order.push_back(key.to_string());
     }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(evicted) = self.map.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+    }
 }
 
 /// Single authoritative store for native API engine session files (`state/sessions/`).
@@ -368,6 +377,17 @@ impl SessionStore {
                 path.display()
             );
         }
+    }
+
+    /// Evict `session_id` from the in-memory LRU cache and remove its on-disk files.
+    /// Used to clean up ephemeral stateless turns (e.g. heartbeat triage or 1-hop failover).
+    pub(super) fn delete(&self, session_id: &str) {
+        {
+            let mut guard = self.cache.lock().expect("session cache lock poisoned");
+            guard.remove(session_id);
+        }
+        let _ = fs::remove_file(self.session_path(session_id));
+        let _ = fs::remove_file(self.archive_path(session_id));
     }
 
     /// Append dropped or compacted messages to `state/sessions/<id>.archive.jsonl` (private `0600`).

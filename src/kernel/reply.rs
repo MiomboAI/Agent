@@ -39,6 +39,46 @@ pub(super) fn is_transient_rate_limit(err: &Error) -> bool {
         || lower.contains("503 service")
 }
 
+/// Detect upstream quota, rate-limit, auth-expiry, or overload failures eligible for 1-hop failover.
+/// Never triggers on operator cancellations or ordinary local tool/prompt errors.
+pub(super) fn is_failover_eligible(err: &Error) -> bool {
+    if err.kind() == ErrorKind::Cancelled {
+        return false;
+    }
+    if err.kind() == ErrorKind::RateLimited || is_transient_rate_limit(err) {
+        return true;
+    }
+    let low = err.to_string().to_ascii_lowercase();
+    if low.contains("cancelled") {
+        return false;
+    }
+    low.contains("http 401")
+        || low.contains("http 402")
+        || low.contains("http 403")
+        || low.contains("http 429")
+        || low.contains("http 529")
+        || low.contains("status 401")
+        || low.contains("status 403")
+        || low.contains("status 429")
+        || low.contains("quota")
+        || low.contains("usage limit")
+        || low.contains("rate limit")
+        || low.contains("rate_limit")
+        || low.contains("too many requests")
+        || low.contains("insufficient_balance")
+        || low.contains("insufficient_quota")
+        || low.contains("credit")
+        || low.contains("unauthorized")
+        || low.contains("not signed in")
+        || low.contains("not logged in")
+        || low.contains("login required")
+        || low.contains("token expired")
+        || low.contains("oauth")
+        || low.contains("invalid api key")
+        || low.contains("authentication")
+        || low.contains("overloaded")
+}
+
 /// Detect external CLI failures caused by an expired, missing, or wrong-project session ID so
 /// the kernel can recover automatically with a fresh session instead of wedging the thread.
 pub(super) fn is_unresumable_session_error(err: &Error) -> bool {
@@ -265,5 +305,21 @@ mod tests {
                 "unexpected stale session match for {keep:?}"
             );
         }
+        for eligible in [
+            "API HTTP 429: too many requests",
+            "API HTTP 401: invalid api key",
+            "You've reached your weekly usage limit",
+            "Not signed in. Run login",
+            "insufficient_balance",
+        ] {
+            assert!(
+                is_failover_eligible(&Error::msg(eligible)),
+                "expected failover eligible for {eligible:?}"
+            );
+        }
+        assert!(!is_failover_eligible(&Error::cancelled("user cancel")));
+        assert!(!is_failover_eligible(&Error::msg(
+            "bash exit code 1: file not found"
+        )));
     }
 }

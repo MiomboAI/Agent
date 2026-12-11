@@ -2,8 +2,8 @@
 
 use super::prompt::{resolve_turn_workdir, PromptCache, SessionSurgerySupport};
 use super::reply::{
-    failure_notice_signature, is_provider_error_reply, is_reset_command, is_silence_reply,
-    is_transient_rate_limit, is_unresumable_session_error, strip_think_blocks,
+    failure_notice_signature, is_failover_eligible, is_provider_error_reply, is_reset_command,
+    is_silence_reply, is_transient_rate_limit, is_unresumable_session_error, strip_think_blocks,
 };
 use super::usage::merge_thread_usage;
 use crate::engine::{Engine, InterruptMask, ProgressCallback, TurnInterrupt, TurnRequest};
@@ -67,6 +67,7 @@ struct QueueState {
 pub(super) struct KernelCore {
     layout: Layout,
     engine: Arc<dyn Engine>,
+    fallback_engine: Option<Arc<dyn Engine>>,
     inbox: InboxSpool,
     outbox: OutboxSpool,
     threads: ThreadStore,
@@ -87,6 +88,7 @@ impl KernelCore {
     pub(super) fn new(
         layout: Layout,
         engine: Arc<dyn Engine>,
+        fallback_engine: Option<Arc<dyn Engine>>,
         inbox: InboxSpool,
         outbox: OutboxSpool,
         threads: ThreadStore,
@@ -99,6 +101,7 @@ impl KernelCore {
         Arc::new(Self {
             layout,
             engine,
+            fallback_engine,
             inbox,
             outbox,
             threads,
@@ -128,6 +131,10 @@ impl KernelCore {
 
     pub(super) fn engine_info(&self) -> Value {
         self.engine.info()
+    }
+
+    pub(super) fn fallback_info(&self) -> Option<Value> {
+        self.fallback_engine.as_ref().map(|e| e.info())
     }
 
     pub(super) fn next_timer_fire_ms(&self) -> Option<u64> {
@@ -502,9 +509,20 @@ impl KernelCore {
             }
         };
         let initial_revision = existing.as_ref().map_or(0, |r| r.revision);
-        let current_engine_name = self
-            .engine
-            .info()
+        let is_heartbeat = event.kind == EventKind::Signal && event.sender == "heartbeat";
+        let stateless_heartbeat = is_heartbeat
+            && self
+                .layout
+                .resolve_env(&["KRILL_HEARTBEAT_STATELESS"])
+                .as_deref()
+                .is_none_or(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "0" | "false" | "no" | "off"
+                    )
+                });
+        let primary_info = self.engine.info();
+        let current_engine_name = primary_info
             .get("engine")
             .and_then(Value::as_str)
             .map(str::to_string);
@@ -513,12 +531,16 @@ impl KernelCore {
             .and_then(|r| r.engine.as_deref())
             .zip(current_engine_name.as_deref())
             .is_some_and(|(prev, cur)| prev != cur);
-        let session_id = if engine_mismatch {
+        let session_id = if engine_mismatch || stateless_heartbeat {
             None
         } else {
             existing.as_ref().and_then(|r| r.session_id.as_deref())
         };
-        let prev_prompt_hash = existing.as_ref().and_then(|r| r.prompt_hash);
+        let prev_prompt_hash = if stateless_heartbeat {
+            None
+        } else {
+            existing.as_ref().and_then(|r| r.prompt_hash)
+        };
         if let Err(err) = self.event_log.append(NewMemoryEntry {
             addr: &event.addr,
             direction: LogDirection::In,
@@ -547,9 +569,15 @@ impl KernelCore {
         if workdir == self.layout.workspace_dir() && !workdir.is_dir() {
             let _ = create_private_dirs(&workdir);
         }
-        let (system, prompt, prompt_hash) =
-            self.build_turn_prompts(event, prompt_need, prev_prompt_hash, &workdir, attempt);
-        let env = vec![
+        let (system, prompt, prompt_hash) = self.build_turn_prompts_for_engine(
+            self.engine.as_ref(),
+            event,
+            prompt_need,
+            prev_prompt_hash,
+            &workdir,
+            attempt,
+        );
+        let base_env = vec![
             (
                 "KRILL_ROOT".into(),
                 self.layout.root().display().to_string(),
@@ -559,6 +587,13 @@ impl KernelCore {
             ("KRILL_BIN".into(), self.current_exe.clone()),
             ("PATH".into(), self.path_with_shim.clone()),
         ];
+        let mut env = base_env.clone();
+        if stateless_heartbeat {
+            env.push(("KRILL_EPHEMERAL_SESSION".into(), "1".into()));
+        }
+        if is_heartbeat {
+            Self::apply_heartbeat_overrides(&self.layout, &primary_info, &mut env);
+        }
         struct StreamState {
             started: Instant,
             last_text_emit: Option<Instant>,
@@ -694,7 +729,8 @@ impl KernelCore {
                     "kernel: stale/unresumable CLI session on {}; retrying fresh session",
                     event.addr
                 );
-                let (fresh_sys, mut fresh_prompt, _) = self.build_turn_prompts(
+                let (fresh_sys, mut fresh_prompt, _) = self.build_turn_prompts_for_engine(
+                    self.engine.as_ref(),
                     event,
                     SystemPromptNeed::Required,
                     None,
@@ -748,6 +784,56 @@ impl KernelCore {
                 }
             }
         }
+        let mut used_fallback = false;
+        if let Some(ref fallback) = self.fallback_engine {
+            let failover_reason: Option<String> = match &outcome {
+                Err(err) if is_failover_eligible(err) => Some(err.to_string()),
+                Ok(turn) if is_provider_error_reply(strip_think_blocks(&turn.response).trim()) => {
+                    Some(strip_think_blocks(&turn.response).trim().to_string())
+                }
+                _ => None,
+            };
+            if let Some(reason) = failover_reason {
+                let fb_info = fallback.info();
+                let fb_name = fb_info
+                    .get("engine")
+                    .and_then(Value::as_str)
+                    .unwrap_or("fallback");
+                let short_reason: String = reason.chars().take(160).collect();
+                eprintln!(
+                    "kernel: primary engine unavailable on {} ({short_reason}); running 1-hop fallback ({fb_name})",
+                    event.addr
+                );
+                let (fb_sys, mut fb_prompt, _) = self.build_turn_prompts_for_engine(
+                    fallback.as_ref(),
+                    event,
+                    SystemPromptNeed::Required,
+                    None,
+                    &workdir,
+                    attempt,
+                );
+                fb_prompt = format!(
+                    "[harness: primary engine unavailable ({short_reason}); running 1-hop fallback — query `krill ctl memory` if prior thread context is needed]\n{fb_prompt}"
+                );
+                let mut fb_env = base_env.clone();
+                fb_env.push(("KRILL_EPHEMERAL_SESSION".into(), "1".into()));
+                if is_heartbeat {
+                    Self::apply_heartbeat_overrides(&self.layout, &fb_info, &mut fb_env);
+                }
+                let fb_req = TurnRequest {
+                    system: fb_sys.as_deref(),
+                    prompt: &fb_prompt,
+                    session_id: None,
+                    workdir: &workdir,
+                    env: &fb_env,
+                    on_delta: can_stream.then_some(&stream_cb as crate::engine::StreamCallback<'_>),
+                    on_progress: can_stream.then_some(&progress_cb as ProgressCallback<'_>),
+                    poll_interrupt: Some(&interrupt_cb as crate::engine::InterruptCallback<'_>),
+                };
+                outcome = fallback.run_turn(&fb_req);
+                used_fallback = true;
+            }
+        }
         let turn_duration_ms =
             u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -774,65 +860,97 @@ impl KernelCore {
                         .remove(&path);
                 }
 
-                // Re-read thread record before saving: if the turn or operator mutated the session
-                // mid-turn (`ctl session compact|reset|fork`), preserve their newer session_id.
-                let latest = self.threads.load(&event.addr).ok().flatten();
-                let mutated_mid_turn = latest
-                    .as_ref()
-                    .is_some_and(|r| r.revision > initial_revision);
-                let prev_usage = if mutated_mid_turn {
-                    latest.as_ref().and_then(|r| r.usage.as_ref())
+                let completed_ms = now_ms();
+                let (logged_sid, logged_model) = if stateless_heartbeat {
+                    // Stateless heartbeat turns never overwrite or pollute the user's DM thread state.
+                    (None, turn.served_model.clone())
                 } else {
-                    existing.as_ref().and_then(|r| r.usage.as_ref())
+                    // Re-read thread record before saving: if the turn or operator mutated the session
+                    // mid-turn (`ctl session compact|reset|fork`), preserve their newer session_id.
+                    let latest = self.threads.load(&event.addr).ok().flatten();
+                    let mutated_mid_turn = latest
+                        .as_ref()
+                        .is_some_and(|r| r.revision > initial_revision);
+                    let prev_usage = if mutated_mid_turn {
+                        latest.as_ref().and_then(|r| r.usage.as_ref())
+                    } else {
+                        existing.as_ref().and_then(|r| r.usage.as_ref())
+                    };
+                    let merged_usage = turn
+                        .usage
+                        .as_ref()
+                        .map(|u| merge_thread_usage(prev_usage, u, turn_duration_ms))
+                        .or_else(|| prev_usage.cloned());
+                    let (saved_sid, saved_rev, saved_model, saved_engine, saved_prompt_hash) =
+                        if mutated_mid_turn {
+                            let lr = latest.as_ref();
+                            (
+                                lr.and_then(|r| r.session_id.clone()),
+                                lr.map_or(initial_revision, |r| r.revision),
+                                turn.served_model
+                                    .clone()
+                                    .or_else(|| lr.and_then(|r| r.last_model.clone())),
+                                lr.and_then(|r| r.engine.clone()).or(engine_name),
+                                if used_fallback {
+                                    lr.and_then(|r| r.prompt_hash)
+                                } else {
+                                    Some(prompt_hash)
+                                },
+                            )
+                        } else if used_fallback {
+                            // Never clobber primary session_id/engine on 1-hop failover so primary
+                            // resumes seamlessly once its quota/auth recovers.
+                            (
+                                existing.as_ref().and_then(|r| r.session_id.clone()),
+                                initial_revision,
+                                turn.served_model.clone().or_else(|| {
+                                    existing.as_ref().and_then(|r| r.last_model.clone())
+                                }),
+                                existing
+                                    .as_ref()
+                                    .and_then(|r| r.engine.clone())
+                                    .or(engine_name),
+                                existing.as_ref().and_then(|r| r.prompt_hash),
+                            )
+                        } else {
+                            (
+                                turn.session_id.or_else(|| {
+                                    existing.as_ref().and_then(|r| r.session_id.clone())
+                                }),
+                                initial_revision,
+                                turn.served_model.clone().or_else(|| {
+                                    existing.as_ref().and_then(|r| r.last_model.clone())
+                                }),
+                                engine_name,
+                                Some(prompt_hash),
+                            )
+                        };
+                    let record = ThreadRecord {
+                        addr: event.addr.clone(),
+                        session_id: saved_sid,
+                        last_model: saved_model,
+                        updated_ms: completed_ms,
+                        usage: merged_usage,
+                        revision: saved_rev,
+                        engine: saved_engine,
+                        // Commit prompt_hash only after a successful primary turn so failed turns never hide edits.
+                        prompt_hash: saved_prompt_hash,
+                    };
+                    if let Err(err) = self.threads.save(&record) {
+                        eprintln!("kernel: failed saving thread {}: {err}", event.addr);
+                    }
+                    (record.session_id, record.last_model)
                 };
-                let merged_usage = turn
-                    .usage
-                    .as_ref()
-                    .map(|u| merge_thread_usage(prev_usage, u, turn_duration_ms))
-                    .or_else(|| prev_usage.cloned());
-                let (saved_sid, saved_rev, saved_model, saved_engine) = if mutated_mid_turn {
-                    let lr = latest.as_ref();
-                    (
-                        lr.and_then(|r| r.session_id.clone()),
-                        lr.map_or(initial_revision, |r| r.revision),
-                        turn.served_model
-                            .or_else(|| lr.and_then(|r| r.last_model.clone())),
-                        lr.and_then(|r| r.engine.clone()).or(engine_name),
-                    )
-                } else {
-                    (
-                        turn.session_id
-                            .or_else(|| existing.as_ref().and_then(|r| r.session_id.clone())),
-                        initial_revision,
-                        turn.served_model
-                            .or_else(|| existing.as_ref().and_then(|r| r.last_model.clone())),
-                        engine_name,
-                    )
-                };
-                let record = ThreadRecord {
-                    addr: event.addr.clone(),
-                    session_id: saved_sid,
-                    last_model: saved_model,
-                    updated_ms: now_ms(),
-                    usage: merged_usage,
-                    revision: saved_rev,
-                    engine: saved_engine,
-                    // Commit prompt_hash only after a successful turn so failed turns never hide edits.
-                    prompt_hash: Some(prompt_hash),
-                };
-                if let Err(err) = self.threads.save(&record) {
-                    eprintln!("kernel: failed saving thread {}: {err}", event.addr);
-                }
                 if let Err(err) = self.event_log.append(NewMemoryEntry {
                     addr: &event.addr,
                     direction: LogDirection::Out,
                     kind: event.kind,
                     sender: "agent",
                     trust: None,
-                    session_id: record.session_id.as_deref(),
-                    model: record.last_model.as_deref(),
+                    session_id: logged_sid.as_deref(),
+                    model: logged_model.as_deref(),
                     text: &turn.response,
-                    ts_ms: record.updated_ms,
+                    ts_ms: completed_ms,
                 }) {
                     eprintln!("kernel: failed appending outbound memory log: {err}");
                 }
@@ -938,20 +1056,43 @@ impl KernelCore {
         self.deliver_reply(event, &msg, None, None);
     }
 
-    fn build_turn_prompts(
+    fn apply_heartbeat_overrides(
+        layout: &Layout,
+        engine_info: &Value,
+        env: &mut Vec<(String, String)>,
+    ) {
+        if let Some(effort) = layout.resolve_env(&["KRILL_HEARTBEAT_EFFORT"]) {
+            if !effort.eq_ignore_ascii_case("inherit") && !effort.eq_ignore_ascii_case("default") {
+                env.push(("KRILL_EFFORT".into(), effort));
+            }
+        } else if engine_info
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            // Default heartbeat triage to low reasoning effort whenever the engine uses effort.
+            env.push(("KRILL_EFFORT".into(), "low".into()));
+        }
+        if let Some(model) = layout.resolve_env(&["KRILL_HEARTBEAT_MODEL"]) {
+            env.push(("KRILL_MODEL".into(), model));
+        }
+    }
+
+    fn build_turn_prompts_for_engine(
         &self,
+        engine: &dyn Engine,
         event: &Event,
         need: SystemPromptNeed,
         prev_prompt_hash: Option<u64>,
         workdir: &Path,
         attempt: u32,
     ) -> (Option<String>, String, u64) {
-        let surgery = if self.engine.supports_session_surgery() {
+        let surgery = if engine.supports_session_surgery() {
             SessionSurgerySupport::Supported
         } else {
             SessionSurgerySupport::ResetOnly
         };
-        let engine_info = self.engine.info();
+        let engine_info = engine.info();
         let (assembled_system, prompt_hash) = self
             .prompt_cache
             .lock()
@@ -995,6 +1136,10 @@ impl KernelCore {
                     "\n[Ambient channel: reply SILENCE unless addressed or genuinely worth adding to.]",
                 );
             }
+        } else if event.kind == EventKind::Signal && event.sender == "heartbeat" {
+            header.push_str(
+                "\n[Signal: heartbeat triage — act concisely only if genuinely needed, avoid redundant tool calls when details are already inline, and reply NO_UPDATE if nothing requires notifying the user.]",
+            );
         } else if event.kind == EventKind::Signal {
             header.push_str(
                 "\n[Signal: take any needed action; reply NO_UPDATE if nothing requires notifying the user.]",
