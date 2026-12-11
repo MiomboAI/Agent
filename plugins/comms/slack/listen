@@ -7,8 +7,8 @@
 - Polls `state/outbox/slack/` and delivers replies with full rich formatting (`mrkdwn`,
   native `markdown` table blocks, Block Kit `blocks`/`attachments`, 3-step file uploads,
   and one-hop bot guard)
-- Watches `run/active.json` to show live thread thinking status via `assistant.threads.setStatus`
-  (degrading silently if the Slack app lacks `assistant:write`)
+- Watches inbound events, `run/active.json`, and running workers to show live persona
+  loading status via `assistant.threads.setStatus` (on top-level DMs, threads, and mentions)
 - Optionally maintains the Slack scheduled-message liveness lease (`LIVENESS_CHANNEL_ID`)
 """
 
@@ -50,6 +50,7 @@ from slack_lib import (
     route_slack_event,
     strip_allowlisted_bot_mentions,
 )
+from status import SlackStatusManager
 
 PING_INTERVAL = 30.0
 READ_DEADLINE = 60.0
@@ -59,28 +60,6 @@ FAILURE_COOLDOWN_SECS = 300.0
 DEDUP_CAP = 512
 MAX_OUTBOX_ATTEMPTS = 10
 OUTBOX_MAX_BACKOFF_SECS = 60.0
-
-
-def _load_status_lines(root: Path) -> list[str]:
-    path = root / "status-lines.json"
-    if not path.is_file():
-        return ["Thinking..."]
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            lines = [str(x).strip() for x in data if isinstance(x, str) and str(x).strip()]
-            if lines:
-                return lines[:10]
-        elif isinstance(data, dict):
-            for key in ("thinking", "working", "lines"):
-                val = data.get(key)
-                if isinstance(val, list):
-                    lines = [str(x).strip() for x in val if isinstance(x, str) and str(x).strip()]
-                    if lines:
-                        return lines[:10]
-    except Exception:
-        pass
-    return ["Thinking..."]
 
 
 def main() -> None:
@@ -112,17 +91,27 @@ def main() -> None:
     )
     user_cache = SlackUserCache(api)
     user_cache.refresh_bulk()
-    status_lines = _load_status_lines(root)
+    status_disabled = os.environ.get("SLACK_DISABLE_STATUS", "").strip().lower() in ("1", "true", "yes")
     print(f"slack plugin authenticated as {bot_user_id}", file=sys.stderr, flush=True)
 
     stop = threading.Event()
     socket_healthy = threading.Event()
     outbox_dir = root / "state" / "outbox" / "slack"
     run_dir = root / "run"
+    workers_dir = root / "state" / "workers"
     ensure_private_dir(outbox_dir)
     ensure_private_dir(run_dir)
+    ensure_private_dir(workers_dir)
     outbox_watcher = DirWatcher([outbox_dir])
-    status_watcher = DirWatcher([run_dir])
+    status_watcher = DirWatcher([run_dir, workers_dir])
+    status_mgr = SlackStatusManager(
+        root,
+        api,
+        bridge_channel=bridge_channel,
+        wakeup=status_watcher.wakeup,
+    )
+    if status_disabled:
+        status_mgr.disabled = True
 
     def _handle_stop(*_args: object) -> None:
         stop.set()
@@ -205,6 +194,8 @@ def main() -> None:
                                 orphaned = streams.pop(stream_id, None)
                                 if orphaned is not None:
                                     orphaned.push("", None, partial=False)
+                            if not partial:
+                                status_mgr.on_final_post(addr)
                             path.unlink(missing_ok=True)
                             outbox_retries.pop(path.name, None)
                             continue
@@ -217,6 +208,7 @@ def main() -> None:
                                 now_m = time.monotonic()
                                 prev = last_failure_by_addr.get(addr)
                                 if prev is not None and prev[0] == fsig and (now_m - prev[1]) < FAILURE_COOLDOWN_SECS:
+                                    status_mgr.on_final_post(addr)
                                     path.unlink(missing_ok=True)
                                     outbox_retries.pop(path.name, None)
                                     continue
@@ -226,6 +218,7 @@ def main() -> None:
 
                         if blocks is not None or attachments is not None:
                             api.post_rich(target, text, blocks=blocks, attachments=attachments)
+                            status_mgr.on_final_post(addr)
                         elif isinstance(stream_id, str) and stream_id:
                             sess = streams.get(stream_id)
                             if sess is None:
@@ -236,15 +229,23 @@ def main() -> None:
                                     recipient_team_id=bot_team_id,
                                     native_enabled=native_stream_enabled,
                                 )
+                            prev_ts = sess.ts
                             sess.push(text, progress, partial=partial, failed=fsig is not None)
                             if partial:
                                 if stream_id not in streams:
                                     streams[stream_id] = sess
                                     if len(streams) > 256:
                                         streams.pop(next(iter(streams)), None)
+                                posted_new = sess.ts is not None and sess.ts != prev_ts
+                                status_mgr.on_partial_post(
+                                    addr,
+                                    has_progress=has_progress,
+                                    posted_new_message=posted_new,
+                                )
                             else:
                                 streams.pop(stream_id, None)
                                 finalized_streams.append(stream_id)
+                                status_mgr.on_final_post(addr)
                         elif has_progress:
                             SlackStreamSession(
                                 api,
@@ -253,8 +254,10 @@ def main() -> None:
                                 recipient_team_id=bot_team_id,
                                 native_enabled=native_stream_enabled,
                             ).push(text, progress, partial=False, failed=fsig is not None)
+                            status_mgr.on_final_post(addr)
                         else:
                             api.send_rendered(target, text)
+                            status_mgr.on_final_post(addr)
                         path.unlink(missing_ok=True)
                         outbox_retries.pop(path.name, None)
                     except SlackApiError as exc:
@@ -287,48 +290,20 @@ def main() -> None:
     outbox_thread.start()
 
     def status_loop() -> None:
-        """Mirror in-flight kernel turns (`run/active.json`) to Slack thread thinking status."""
-        if os.environ.get("SLACK_DISABLE_STATUS", "").strip().lower() in ("1", "true", "yes"):
+        """Mirror in-flight turns & running workers to Slack persona thread status."""
+        if status_disabled:
             status_watcher.close()
             return
-        active_path = run_dir / "active.json"
-        active_threads: set[tuple[str, str]] = set()
-        unsupported = False
         try:
-            while not stop.is_set() and not unsupported:
-                desired: set[tuple[str, str]] = set()
-                if active_path.is_file():
-                    try:
-                        snap = json.loads(active_path.read_text(encoding="utf-8"))
-                        for turn in snap.get("active") or []:
-                            addr = str(turn.get("addr") or "")
-                            if not addr.startswith("slack:"):
-                                continue
-                            try:
-                                target = parse_slack_addr(addr, bridge_channel)
-                            except ValueError:
-                                continue
-                            if target.thread_ts:
-                                desired.add((target.channel, target.thread_ts))
-                    except Exception:
-                        pass
-                for ch, tts in desired - active_threads:
-                    try:
-                        api.set_thread_status(ch, tts, status_lines[0], loading_messages=status_lines)
-                        active_threads.add((ch, tts))
-                    except Exception as exc:
-                        err_s = str(exc).lower()
-                        if any(code in err_s for code in ("missing_scope", "not_allowed_token_type", "unknown_method")):
-                            unsupported = True
-                            break
-                for ch, tts in list(active_threads - desired):
-                    active_threads.discard((ch, tts))
-                    try:
-                        api.set_thread_status(ch, tts, "")
-                    except Exception:
-                        pass
-                status_watcher.wait(timeout=5.0 if status_watcher.backend != "fallback" else STATUS_POLL_SECS)
+            while not stop.is_set() and not status_mgr.disabled:
+                status_mgr.reconcile()
+                if status_watcher.backend == "fallback":
+                    wait_s = STATUS_POLL_SECS
+                else:
+                    wait_s = 2.0 if status_mgr.has_active_work else 5.0
+                status_watcher.wait(timeout=wait_s)
         finally:
+            status_mgr.clear_all()
             status_watcher.close()
 
     status_thread = threading.Thread(target=status_loop, daemon=True)
@@ -382,12 +357,12 @@ def main() -> None:
         except Exception:
             pass
 
-    def _dedup_push(key: tuple[str, str], norm: dict) -> None:
+    def _dedup_push(key: tuple[str, str], norm: dict) -> bool:
         # Reserve `key` atomically under the lock so concurrent `message` + `app_mention` frames
         # for one bridge mention can never both push to the inbox.
         with dedup_lock:
             if key in dedup_set or key in dedup_in_flight:
-                return
+                return False
             dedup_in_flight.add(key)
         try:
             push_inbox(root, norm)
@@ -398,12 +373,13 @@ def main() -> None:
         with dedup_lock:
             dedup_in_flight.discard(key)
             if key in dedup_set:
-                return
+                return True
             dedup_set.add(key)
             dedup_order.append(key)
             if len(dedup_order) > DEDUP_CAP:
                 dedup_set.discard(dedup_order.popleft())
             _save_dedup_locked()
+        return True
 
     def _process_raw_envelope(data: dict, spool_path: Path | None) -> None:
         try:
@@ -435,7 +411,17 @@ def main() -> None:
                 if routed_act is None:
                     return
                 norm, meta = routed_act
-                _dedup_push((f"act:{meta['channel']}", meta["action_ts"]), norm)
+                pushed_act = _dedup_push((f"act:{meta['channel']}", meta["action_ts"]), norm)
+                if pushed_act:
+                    act_ch = str(meta.get("channel") or "")
+                    try:
+                        act_target = parse_slack_addr(norm["addr"], bridge_channel)
+                        act_ch = act_target.channel or act_ch
+                        act_status_ts = act_target.thread_ts or str(meta.get("message_ts") or "")
+                    except ValueError:
+                        act_status_ts = str(meta.get("message_ts") or "")
+                    if act_ch and act_status_ts:
+                        status_mgr.on_inbound(norm["addr"], act_ch, act_status_ts)
                 if meta.get("is_choice") and meta.get("channel") and meta.get("message_ts"):
                     try:
                         api.update_choices_resolved(
@@ -466,15 +452,25 @@ def main() -> None:
                 with dedup_lock:
                     if key in dedup_set or key in dedup_in_flight:
                         return
-                enrich_inbound_event(
-                    norm,
-                    inner,
-                    root=root,
-                    api=api,
-                    user_cache=user_cache,
-                    bot_token=api.bot_token,
-                )
-                _dedup_push(key, norm)
+                status_tok = None
+                if not norm.get("ambient"):
+                    raw_tts = inner.get("thread_ts")
+                    status_ts = raw_tts if isinstance(raw_tts, str) and raw_tts else ts
+                    status_tok = status_mgr.on_inbound(norm["addr"], ch, status_ts)
+                pushed = False
+                try:
+                    enrich_inbound_event(
+                        norm,
+                        inner,
+                        root=root,
+                        api=api,
+                        user_cache=user_cache,
+                        bot_token=api.bot_token,
+                    )
+                    pushed = _dedup_push(key, norm)
+                finally:
+                    if not pushed and status_tok is not None:
+                        status_mgr.on_inbound_aborted(norm["addr"], status_tok)
         except Exception as exc:
             print(f"slack: inbound processing failed: {exc}", file=sys.stderr, flush=True)
         finally:

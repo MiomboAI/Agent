@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO / "plugins" / "lib"))
 sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
 
 import slack_lib  # noqa: E402
+import status as slack_status  # noqa: E402
 
 
 class TestSlackRichFormattingAndRouting(unittest.TestCase):
@@ -4200,6 +4201,264 @@ class TestMigratePlugin(unittest.TestCase):
             self.assertEqual(res["response"], "Forked cleanly!")
             self.assertEqual(res["session_id"], "forked-sid-99")
             self.assertEqual(res["served_model"], "qwen4-max")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class _FakeStatusApi:
+    def __init__(self, fail_with: Exception | None = None) -> None:
+        self.calls: list[tuple[str, str, str, list[str] | None]] = []
+        self.fail_with = fail_with
+
+    def set_thread_status(
+        self,
+        channel: str,
+        thread_ts: str,
+        status: str,
+        *,
+        loading_messages: list[str] | None = None,
+    ) -> dict[str, object]:
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.calls.append((channel, thread_ts, status, list(loading_messages) if loading_messages is not None else None))
+        return {"ok": True}
+
+
+class TestSlackStatusManager(unittest.TestCase):
+    def test_status_lines_live_reload_phases_and_fallbacks(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-status-lines-"))
+        try:
+            cache = slack_status.StatusLineCache(root)
+            self.assertEqual(cache.lines_for("thinking")[0], "is thinking...")
+            self.assertEqual(cache.lines_for("working")[0], "is working on it...")
+
+            sl_path = root / "status-lines.json"
+            sl_path.write_text(
+                json.dumps({
+                    "thinking": ["is snapping his fingers...", "is consulting the Continuum..."],
+                    "working": ["is rearranging reality...", "is testing the crew..."],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(cache.lines_for("thinking"), ["is snapping his fingers...", "is consulting the Continuum..."])
+            self.assertEqual(cache.lines_for("working"), ["is rearranging reality...", "is testing the crew..."])
+
+            # Live edit takes effect immediately without restart (bump mtime/size cleanly).
+            sl_path.write_text(json.dumps({"thinking": ["is devising a brand-new trial..."]}), encoding="utf-8")
+            self.assertEqual(cache.lines_for("thinking"), ["is devising a brand-new trial..."])
+            # Missing working falls back to persona thinking lines rather than breaking character.
+            self.assertEqual(cache.lines_for("working"), ["is devising a brand-new trial..."])
+
+            # Flat list format works for both phases.
+            sl_path.write_text(json.dumps(["is scheming...", "is pondering..."]), encoding="utf-8")
+            self.assertEqual(cache.lines_for("working"), ["is scheming...", "is pondering..."])
+
+            # Malformed JSON or empty entries fall back cleanly to defaults.
+            sl_path.write_text("{broken json", encoding="utf-8")
+            self.assertEqual(cache.lines_for("thinking")[0], "is thinking...")
+            sl_path.write_text(json.dumps({"thinking": ["valid...", ""]}), encoding="utf-8")
+            self.assertEqual(cache.lines_for("thinking")[0], "is thinking...")
+
+            # Subagent suffix formatting stays within Slack's 100-char cap.
+            self.assertEqual(slack_status.format_status_line("is working...", 1), "is working... · 1 sub agent")
+            self.assertEqual(slack_status.format_status_line("is working...", 3), "is working... · 3 sub agents")
+            long_fmt = slack_status.format_status_line("is " + "x" * 120, 2)
+            self.assertLessEqual(len(long_fmt), slack_status.MAX_STATUS_CHARS)
+            self.assertTrue(long_fmt.endswith(" · 2 sub agents"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_top_level_dm_lifecycle_phase_transition_rotation_and_fast_clear(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-status-dm-"))
+        try:
+            (root / "status-lines.json").write_text(
+                json.dumps({
+                    "thinking": ["is snapping his fingers...", "is consulting the Continuum..."],
+                    "working": ["is rearranging reality...", "is testing the crew..."],
+                }),
+                encoding="utf-8",
+            )
+            api = _FakeStatusApi()
+            wakes: list[int] = []
+            mgr = slack_status.SlackStatusManager(root, api, bridge_channel="C0BRIDGE", wakeup=lambda: wakes.append(1))
+
+            # 1) Inbound top-level DM lights up immediately before run/active.json even exists.
+            mgr.on_inbound("slack:dm:D1", "D1", "100.1", now=10.0)
+            self.assertEqual(len(wakes), 1)
+            mgr.reconcile(active_turns=[], worker_counts={}, now=10.05)
+            self.assertEqual(len(api.calls), 1)
+            ch, tts, st, loading = api.calls[-1]
+            self.assertEqual((ch, tts), ("D1", "100.1"))
+            self.assertEqual(st, "is snapping his fingers...")
+            self.assertEqual(loading, ["is snapping his fingers...", "is consulting the Continuum..."])
+
+            # 2) Kernel starts turn in active.json -> steady state, zero redundant API calls.
+            started = int(time.time() * 1000)
+            active = [{"addr": "slack:dm:D1", "kind": "message", "sender": "U0", "started_ms": started, "queued": 0}]
+            mgr.reconcile(active_turns=active, worker_counts={}, now=10.5)
+            self.assertEqual(len(api.calls), 1)
+
+            # 3) Mid-turn partial with progress posts a new message -> transitions to `working` and re-applies.
+            mgr.on_partial_post("slack:dm:D1", has_progress=True, posted_new_message=True)
+            mgr.reconcile(active_turns=active, worker_counts={}, now=12.0)
+            self.assertEqual(len(api.calls), 2)
+            self.assertEqual(api.calls[-1][2], "is rearranging reality...")
+            self.assertEqual(api.calls[-1][3], ["is rearranging reality...", "is testing the crew..."])
+
+            # 4) Final post clears immediately even if active.json briefly still holds the old started_ms.
+            mgr.on_final_post("slack:dm:D1", now=14.0)
+            mgr.reconcile(active_turns=active, worker_counts={}, now=14.01)
+            self.assertEqual(len(api.calls), 3)
+            self.assertEqual(api.calls[-1][:3], ("D1", "100.1", ""))
+
+            # 5) Next DM turn uses new ts and rotates opening phrase cleanly.
+            mgr.on_inbound("slack:dm:D1", "D1", "100.2", now=20.0)
+            mgr.reconcile(active_turns=[], worker_counts={}, now=20.05)
+            self.assertEqual(len(api.calls), 4)
+            self.assertEqual(api.calls[-1][:2], ("D1", "100.2"))
+            self.assertIn(api.calls[-1][2], {"is snapping his fingers...", "is consulting the Continuum..."})
+            self.assertNotEqual(api.calls[-1][2], "is snapping his fingers...")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_bridge_ambient_silent_while_mentions_and_threads_light_up(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-status-bridge-"))
+        try:
+            api = _FakeStatusApi()
+            mgr = slack_status.SlackStatusManager(root, api, bridge_channel="C0BRIDGE")
+            now_ms = int(time.time() * 1000)
+
+            # Unmentioned ambient #bridge turn (both top-level and threaded) must NOT flash status.
+            mgr.reconcile(
+                active_turns=[
+                    {"addr": "slack:channel:C0BRIDGE", "kind": "message", "sender": "U0", "started_ms": now_ms},
+                    {"addr": "slack:channel:C0BRIDGE:55.1", "kind": "message", "sender": "U0", "started_ms": now_ms},
+                ],
+                worker_counts={},
+                now=10.0,
+            )
+            self.assertEqual(api.calls, [])
+
+            # Direct @mention in #bridge DOES light up via on_inbound and clears when turn finishes.
+            mgr.on_inbound("slack:channel:C0BRIDGE", "C0BRIDGE", "60.1", now=11.0)
+            active = [{"addr": "slack:channel:C0BRIDGE", "kind": "message", "sender": "U0", "started_ms": now_ms + 1}]
+            mgr.reconcile(active_turns=active, worker_counts={}, now=11.1)
+            self.assertEqual(len(api.calls), 1)
+            self.assertEqual(api.calls[-1][:2], ("C0BRIDGE", "60.1"))
+            mgr.reconcile(active_turns=[], worker_counts={}, now=12.0)
+            self.assertEqual(api.calls[-1][:3], ("C0BRIDGE", "60.1", ""))
+
+            # Non-bridge thread already running across a slack restart still lights up from active.json.
+            mgr.reconcile(
+                active_turns=[{"addr": "slack:channel:C999:77.1", "kind": "message", "sender": "U0", "started_ms": now_ms + 2}],
+                worker_counts={},
+                now=13.0,
+            )
+            self.assertEqual(api.calls[-1][:2], ("C999", "77.1"))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_running_workers_keep_subagent_status_and_clear_on_completion(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-status-workers-"))
+        try:
+            (root / "status-lines.json").write_text(
+                json.dumps({"thinking": ["is thinking hard..."], "working": ["is running the lab..."]}),
+                encoding="utf-8",
+            )
+            w1 = root / "state" / "workers" / "w1"
+            w2 = root / "state" / "workers" / "w2"
+            w1.mkdir(parents=True)
+            w2.mkdir(parents=True)
+            for wdir, name in ((w1, "w1"), (w2, "w2")):
+                (wdir / "meta.json").write_text(
+                    json.dumps({
+                        "name": name,
+                        "status": "running",
+                        "pid": os.getpid(),
+                        "notify_addr": "slack:dm:D1",
+                        "started_ms": int(time.time() * 1000),
+                    }),
+                    encoding="utf-8",
+                )
+            self.assertEqual(slack_status.count_running_workers_by_addr(root), {"slack:dm:D1": 2})
+
+            api = _FakeStatusApi()
+            mgr = slack_status.SlackStatusManager(root, api)
+            mgr.on_inbound("slack:dm:D1", "D1", "100.1", now=10.0)
+            mgr.reconcile(active_turns=[], now=10.1)
+            self.assertEqual(api.calls[-1][2], "is running the lab... · 2 sub agents")
+
+            # Agent sends final ack reply while 2 workers keep running -> must re-apply after Slack auto-clear!
+            mgr.on_final_post("slack:dm:D1", now=11.0)
+            mgr.reconcile(active_turns=[], now=11.1)
+            self.assertEqual(len(api.calls), 2)
+            self.assertEqual(api.calls[-1][2], "is running the lab... · 2 sub agents")
+
+            # One worker finishes -> drops cleanly to singular suffix.
+            (w1 / "meta.json").write_text(
+                json.dumps({"name": "w1", "status": "completed", "pid": os.getpid(), "notify_addr": "slack:dm:D1"}),
+                encoding="utf-8",
+            )
+            mgr.reconcile(active_turns=[], now=12.0)
+            self.assertEqual(api.calls[-1][2], "is running the lab... · 1 sub agent")
+
+            # Last worker finishes -> status clears completely.
+            (w2 / "meta.json").write_text(
+                json.dumps({"name": "w2", "status": "completed", "pid": os.getpid(), "notify_addr": "slack:dm:D1"}),
+                encoding="utf-8",
+            )
+            mgr.reconcile(active_turns=[], now=13.0)
+            self.assertEqual(api.calls[-1][:3], ("D1", "100.1", ""))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_steered_vs_queued_abort_grace_and_error_handling(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-status-edge-"))
+        try:
+            api = _FakeStatusApi()
+            mgr = slack_status.SlackStatusManager(root, api)
+            sms = int(time.time() * 1000)
+
+            # Steered second message: queued goes 1 -> 0 -> single on_final_post clears immediately.
+            mgr.on_inbound("slack:dm:D1", "D1", "100.1", now=10.0)
+            mgr.reconcile(active_turns=[{"addr": "slack:dm:D1", "kind": "message", "started_ms": sms, "queued": 0}], worker_counts={}, now=10.1)
+            mgr.on_inbound("slack:dm:D1", "D1", "100.2", now=10.5)
+            mgr.reconcile(active_turns=[{"addr": "slack:dm:D1", "kind": "message", "started_ms": sms, "queued": 1}], worker_counts={}, now=10.6)
+            # Switched target ts: old cleared, new set.
+            self.assertEqual(api.calls[-2][:3], ("D1", "100.1", ""))
+            self.assertEqual(api.calls[-1][:2], ("D1", "100.2"))
+            # Native engine steers msg #2 -> queued drops back to 0.
+            mgr.reconcile(active_turns=[{"addr": "slack:dm:D1", "kind": "message", "started_ms": sms, "queued": 0}], worker_counts={}, now=10.8)
+            mgr.on_final_post("slack:dm:D1", now=11.0)
+            mgr.reconcile(active_turns=[], worker_counts={}, now=11.1)
+            self.assertEqual(api.calls[-1][:3], ("D1", "100.2", ""))
+
+            # Aborted inbound cleans up immediately.
+            tok = mgr.on_inbound("slack:dm:D2", "D2", "200.1", now=20.0)
+            mgr.on_inbound_aborted("slack:dm:D2", tok)
+            prev_len = len(api.calls)
+            mgr.reconcile(active_turns=[], worker_counts={}, now=20.1)
+            self.assertEqual(len(api.calls), prev_len)
+
+            # Grace window expiry self-clears if kernel never picks up the event.
+            mgr.on_inbound("slack:dm:D3", "D3", "300.1", now=30.0)
+            mgr.reconcile(active_turns=[], worker_counts={}, now=30.1)
+            self.assertEqual(api.calls[-1][:2], ("D3", "300.1"))
+            mgr.reconcile(active_turns=[], worker_counts={}, now=30.0 + slack_status.INBOUND_GRACE_SECS + 1.0)
+            self.assertEqual(api.calls[-1][:3], ("D3", "300.1", ""))
+
+            # clear_all clears active indicators on graceful shutdown.
+            mgr.on_inbound("slack:dm:D4", "D4", "400.1", now=60.0)
+            mgr.reconcile(active_turns=[], worker_counts={}, now=60.1)
+            mgr.clear_all()
+            self.assertEqual(api.calls[-1][:3], ("D4", "400.1", ""))
+
+            # Missing scope permanently disables without throwing.
+            bad_api = _FakeStatusApi(fail_with=slack_lib.SlackApiError("assistant.threads.setStatus failed: missing_scope", code="missing_scope", permanent=True))
+            bad_mgr = slack_status.SlackStatusManager(root, bad_api)
+            bad_mgr.on_inbound("slack:dm:D5", "D5", "500.1", now=70.0)
+            bad_mgr.reconcile(active_turns=[], worker_counts={}, now=70.1)
+            self.assertTrue(bad_mgr.disabled)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
