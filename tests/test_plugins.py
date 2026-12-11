@@ -3942,5 +3942,227 @@ class TestFableHardening(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+class TestMigratePlugin(unittest.TestCase):
+    def test_openclaw_inspect_dry_run_and_migration(self) -> None:
+        self.assertTrue(KRILL_BIN.is_file(), f"build agent first: {KRILL_BIN}")
+        root = Path(tempfile.mkdtemp(prefix="krill-migrate-"))
+        try:
+            fake_home = root / "home"
+            oc_dir = fake_home / ".openclaw"
+            ws_dir = oc_dir / "workspace"
+            (ws_dir / "skills" / "demo-skill").mkdir(parents=True)
+            (ws_dir / "memory").mkdir(parents=True)
+            (oc_dir / "cron").mkdir(parents=True)
+            (fake_home / ".mmx").mkdir(parents=True)
+
+            secret_bot = "xoxb-secret-bot-token-never-print"
+            secret_app = "xapp-secret-app-token-never-print"
+            secret_mmx = "sk-api-secret-minimax-key-never-print"
+
+            (fake_home / ".mmx" / "config.json").write_text(
+                json.dumps({"api_key": secret_mmx}), encoding="utf-8"
+            )
+            (oc_dir / "openclaw.json").write_text(
+                json.dumps({
+                    "agents": {
+                        "defaults": {
+                            "model": {"primary": "openai/gpt-6.1-sol"},
+                            "thinkingDefault": "max",
+                            "workspace": str(ws_dir),
+                        },
+                        "list": [{"id": "main"}],
+                    },
+                    "channels": {
+                        "slack": {
+                            "enabled": True,
+                            "mode": "socket",
+                            "dmPolicy": "open",
+                            "groupPolicy": "open",
+                            "botToken": secret_bot,
+                            "appToken": secret_app,
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (oc_dir / "cron" / "jobs.json").write_text(
+                json.dumps({"jobs": [{"id": "daily-check"}]}), encoding="utf-8"
+            )
+            (ws_dir / "IDENTITY.md").write_text(
+                "# IDENTITY.md\n\n- **Name:** Ling Long\n- **OpenClaw agent:** `main` on `brooklynn`\n",
+                encoding="utf-8",
+            )
+            (ws_dir / "SOUL.md").write_text(
+                "# SOUL.md\n\nDry, direct, engineering-first.\n"
+                "Want a sharper version? See /concepts/soul.\n\n"
+                "## Continuity\n\nRead MEMORY.md every session.\n\n"
+                "## Boundaries\n\nNever fake results.\n\n"
+                "_This file is yours to evolve. Update it as you grow._\n",
+                encoding="utf-8",
+            )
+            (ws_dir / "USER.md").write_text("# USER.md\n\nOwner: Derek.\n", encoding="utf-8")
+            (ws_dir / "MEMORY.md").write_text("OLD_MEMORY_BLOAT_DO_NOT_IMPORT\n", encoding="utf-8")
+            (ws_dir / "DREAMS.md").write_text("OLD_DREAMS_DO_NOT_IMPORT\n", encoding="utf-8")
+            (ws_dir / "memory" / "2026-12-10.md").write_text("old daily note\n", encoding="utf-8")
+            (ws_dir / "skills" / "demo-skill" / "SKILL.md").write_text(
+                "---\nname: demo-skill\ndescription: Demo\n---\n# Demo\n", encoding="utf-8"
+            )
+
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "KRILL_ROOT": str(root / "caller"),
+                "KRILL_PLUGINS_DIR": str(REPO / "plugins"),
+            }
+            (root / "caller").mkdir(parents=True)
+
+            # 1) Inspect must be secret-free and report model mapping, skills, skipped memory, and warnings.
+            insp_raw = subprocess.check_output(
+                [str(KRILL_BIN), "ctl", "migrate", "openclaw", "inspect", "--openclaw-dir", str(oc_dir)],
+                env=env,
+                text=True,
+            )
+            self.assertNotIn(secret_bot, insp_raw)
+            self.assertNotIn(secret_app, insp_raw)
+            self.assertNotIn(secret_mmx, insp_raw)
+            insp = json.loads(insp_raw)
+            self.assertEqual(insp["selected_agent"], "main")
+            self.assertEqual(insp["suggested_krill"]["engine"], "codex")
+            self.assertEqual(insp["suggested_krill"]["model"], "gpt-6.1-sol")
+            self.assertEqual(insp["suggested_krill"]["effort"], "max")
+            self.assertEqual(insp["workspace_skills"], ["demo-skill"])
+            self.assertEqual(sorted(insp["skipped_memory_artifacts"]), ["DREAMS.md", "MEMORY.md", "memory"])
+            self.assertEqual(insp["cron_jobs"], 1)
+            self.assertTrue(any("Socket Mode" in w for w in insp["cutover_warnings"]))
+
+            # 2) Shared gateway (Slack + WhatsApp with bindings) auto-selects slack agent & warns not to stop service.
+            shared_oc = root / "shared_oc"
+            shared_ws = shared_oc / "workspace-slack"
+            shared_ws.mkdir(parents=True)
+            (shared_ws / "IDENTITY.md").write_text("# Scarlett\n", encoding="utf-8")
+            (shared_oc / "openclaw.json").write_text(
+                json.dumps({
+                    "agents": {
+                        "list": [
+                            {"id": "main", "workspace": str(shared_oc / "workspace")},
+                            {"id": "slack", "workspace": str(shared_ws), "model": "minimax/MiniMax-M4"},
+                        ]
+                    },
+                    "bindings": [
+                        {"agentId": "main", "match": {"channel": "whatsapp"}},
+                        {"agentId": "slack", "match": {"channel": "slack"}},
+                    ],
+                    "channels": {
+                        "whatsapp": {"enabled": True},
+                        "slack": {"enabled": True, "botToken": secret_bot, "appToken": secret_app},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            shared_insp = json.loads(subprocess.check_output(
+                [str(KRILL_BIN), "ctl", "migrate", "openclaw", "inspect", "--openclaw-dir", str(shared_oc)],
+                env=env,
+                text=True,
+            ))
+            self.assertEqual(shared_insp["selected_agent"], "slack")
+            self.assertEqual(shared_insp["non_slack_channels"], ["whatsapp"])
+            self.assertEqual(shared_insp["suggested_krill"]["engine"], "anthropic")
+            self.assertEqual(shared_insp["suggested_krill"]["api_url"], "https://api.minimax.io/anthropic")
+            self.assertTrue(any("channels.slack.enabled=false" in w for w in shared_insp["cutover_warnings"]))
+
+            # 3) Dry run previews cleaned identity & env without writing files or leaking secrets.
+            dest = root / "linglong-agent"
+            dry_raw = subprocess.check_output(
+                [
+                    str(KRILL_BIN), "ctl", "migrate", "openclaw", "run", str(dest),
+                    "--name", "linglong",
+                    "--openclaw-dir", str(oc_dir),
+                    "--engine", "anthropic",
+                    "--model", "MiniMax-M4",
+                    "--effort", "high",
+                    "--api-url", "https://api.minimax.io/anthropic",
+                    "--api-key-from", "mmx",
+                    "--copy-slack-tokens",
+                    "--copy-skills",
+                    "--copy-plugins",
+                    "--guardrail-note", "Never run heavy tsc jobs locally.",
+                    "--dry-run",
+                ],
+                env=env,
+                text=True,
+            )
+            self.assertNotIn(secret_bot, dry_raw)
+            self.assertNotIn(secret_app, dry_raw)
+            self.assertNotIn(secret_mmx, dry_raw)
+            self.assertFalse(dest.exists())
+            dry = json.loads(dry_raw)
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["secret_keys_to_write"], ["KRILL_API_KEY", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"])
+            self.assertNotIn("/concepts/soul", dry["identity_preview"])
+            self.assertNotIn("## Continuity", dry["identity_preview"])
+            self.assertNotIn("OpenClaw agent:", dry["identity_preview"])
+
+            # 4) Full migration run scaffolds verified Krill instance with 0600 .env, cleaned identity, and skills.
+            run_raw = subprocess.check_output(
+                [
+                    str(KRILL_BIN), "ctl", "migrate", "openclaw", "run", str(dest),
+                    "--name", "linglong",
+                    "--binary", str(KRILL_BIN),
+                    "--openclaw-dir", str(oc_dir),
+                    "--engine", "anthropic",
+                    "--model", "MiniMax-M4",
+                    "--effort", "high",
+                    "--api-url", "https://api.minimax.io/anthropic",
+                    "--api-key-from", "mmx",
+                    "--workdir", str(root),
+                    "--copy-slack-tokens",
+                    "--owner-ids", "UOWNER1",
+                    "--bot-allowlist", "UPEER1,UPEER2",
+                    "--copy-skills",
+                    "--copy-plugins",
+                    "--guardrail-note", "Never run heavy tsc jobs locally.",
+                ],
+                env=env,
+                text=True,
+            )
+            self.assertNotIn(secret_bot, run_raw)
+            self.assertNotIn(secret_app, run_raw)
+            self.assertNotIn(secret_mmx, run_raw)
+            res = json.loads(run_raw)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["ctl_check_ok"])
+            self.assertEqual(res["skills_copied"], ["demo-skill"])
+            self.assertEqual(res["daemons"], ["slack", "heartbeat"])
+
+            ident = (dest / "identity.md").read_text(encoding="utf-8")
+            self.assertIn("Ling Long", ident)
+            self.assertIn("Never fake results.", ident)
+            self.assertIn("## Operational Guardrails", ident)
+            self.assertIn("Never run heavy tsc jobs locally.", ident)
+            self.assertNotIn("/concepts/soul", ident)
+            self.assertNotIn("## Continuity", ident)
+            self.assertNotIn("yours to evolve", ident)
+            self.assertNotIn("OLD_MEMORY_BLOAT", ident)
+            self.assertNotIn("OLD_DREAMS", ident)
+
+            env_path = dest / ".env"
+            self.assertEqual(env_path.stat().st_mode & 0o777, 0o600)
+            env_txt = env_path.read_text(encoding="utf-8")
+            self.assertIn("KRILL_ENGINE=anthropic", env_txt)
+            self.assertIn("KRILL_MODEL=MiniMax-M4", env_txt)
+            self.assertIn("KRILL_EFFORT=high", env_txt)
+            self.assertIn("KRILL_API_URL=https://api.minimax.io/anthropic", env_txt)
+            self.assertIn(f"KRILL_API_KEY={secret_mmx}", env_txt)
+            self.assertIn(f"SLACK_BOT_TOKEN={secret_bot}", env_txt)
+            self.assertIn(f"SLACK_APP_TOKEN={secret_app}", env_txt)
+            self.assertIn("SLACK_OWNER_IDS=UOWNER1", env_txt)
+            self.assertIn("SLACK_BOT_ALLOWLIST=UPEER1,UPEER2", env_txt)
+            self.assertTrue((dest / "skills" / "demo-skill" / "SKILL.md").is_file())
+            self.assertTrue((dest / "plugins" / "migrate" / "plugin.json").is_file())
+            self.assertEqual(json.loads((dest / "daemons.json").read_text(encoding="utf-8"))["daemons"], ["slack", "heartbeat"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

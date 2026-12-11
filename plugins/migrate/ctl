@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""OpenClaw -> Krill migration plugin (`krill ctl migrate openclaw ...`).
+
+Inspects an existing local OpenClaw installation (`~/.openclaw`), distills core
+identity (`IDENTITY.md`, `SOUL.md`, `USER.md`) without importing legacy memory
+bloat, maps model/Slack/skills configuration, provisions a verified Krill
+instance via `krill ctl clone create`, and emits safe cutover instructions.
+Secrets stay strictly local to the host and are never printed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from krill_plugin import (
+    atomic_write_text,
+    ensure_private_dir,
+    krill_root,
+    parse_env_file,
+)
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_CONCEPTS_SOUL_RE = re.compile(r"(?im)^\s*Want a sharper version\?.*$")
+_CONTINUITY_SECTION_RE = re.compile(
+    r"(?ms)^##\s+Continuity\s*\n.*?(?=^##\s+|\Z)"
+)
+_EVOLVE_FOOTER_RE = re.compile(r"(?im)^\s*_This file is yours to evolve\..*_\s*$")
+_OPENCLAW_AGENT_LINE_RE = re.compile(r"(?im)^\s*-\s*\*\*OpenClaw agent:\*\*.*$")
+
+
+def usage() -> str:
+    return (
+        "Usage: krill ctl migrate openclaw <inspect|run> [options]\n"
+        "Commands:\n"
+        "  openclaw inspect [--openclaw-dir <path>] [--agent <id>]\n"
+        "      Secret-safe audit of OpenClaw agents, identity files, Slack wiring, skills, and cutover notes\n"
+        "  openclaw run <dest> --name <slug> [options]\n"
+        "      --openclaw-dir <path>      Source OpenClaw dir (default: ~/.openclaw)\n"
+        "      --agent <id>               OpenClaw agent ID (default: slack-bound agent or 'main')\n"
+        "      --binary <path>            Krill binary to install (default: current binary)\n"
+        "      --engine <name>            Override KRILL_ENGINE (e.g. anthropic, openai, codex, claude, pi)\n"
+        "      --model <id>               Override KRILL_MODEL (e.g. MiniMax-M4)\n"
+        "      --effort <level>           Override KRILL_EFFORT (low|medium|high|max)\n"
+        "      --api-url <url>            Set KRILL_API_URL for native openai/anthropic engine\n"
+        "      --api-key-from <src>       Copy local API key into 0600 .env ('mmx', 'pi:<provider>', or 'env:<VAR>')\n"
+        "      --subagent-engine <name>   Optional SUBAGENT_ENGINE for detached workers\n"
+        "      --subagent-model <id>      Optional SUBAGENT_MODEL\n"
+        "      --subagent-effort <lvl>    Optional SUBAGENT_EFFORT\n"
+        "      --workdir <path>           Set KRILL_WORKDIR in target .env\n"
+        "      --copy-slack-tokens        Copy SLACK_BOT_TOKEN & SLACK_APP_TOKEN locally from openclaw.json\n"
+        "      --bot-allowlist <csv>      Set SLACK_BOT_ALLOWLIST in target .env\n"
+        "      --owner-ids <csv>          Set SLACK_OWNER_IDS in target .env\n"
+        "      --bridge-channel <id>      Set BRIDGE_CHANNEL_ID in target .env\n"
+        "      --daemons <csv>            Override daemons.json (default: slack,heartbeat when Slack enabled)\n"
+        "      --copy-skills              Copy OpenClaw workspace skills/ into target/skills/\n"
+        "      --copy-plugins             Copy Krill plugins/ into target/plugins/\n"
+        "      --guardrail-note <text>    Append concise operational guardrail section to identity.md\n"
+        "      --guardrail-file <path>    Read guardrail section from file\n"
+        "      --dry-run                  Preview migration plan and synthesized identity.md without writing\n"
+        "      --start                    Boot target via Layer 0 after verification\n"
+    )
+
+
+def _load_openclaw_config(oc_dir: Path) -> dict[str, Any]:
+    cfg_path = oc_dir / "openclaw.json"
+    if not cfg_path.is_file():
+        raise ValueError(f"OpenClaw config not found: {cfg_path}")
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"failed reading {cfg_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid {cfg_path}: expected JSON object")
+    return data
+
+
+def _extract_model_primary(model_obj: Any) -> str | None:
+    if isinstance(model_obj, str) and model_obj.strip():
+        return model_obj.strip()
+    if isinstance(model_obj, dict):
+        p = model_obj.get("primary")
+        if isinstance(p, str) and p.strip():
+            return p.strip()
+    return None
+
+
+def map_openclaw_model(model_spec: str | None, thinking: str | None = None) -> dict[str, str | None]:
+    """Map an OpenClaw `provider/model` string + thinking level to recommended Krill settings."""
+    effort = thinking.strip().lower() if isinstance(thinking, str) and thinking.strip() else None
+    if effort not in ("low", "medium", "high", "max", "xhigh"):
+        effort = None
+    if not model_spec or not model_spec.strip():
+        return {"engine": "codex", "model": None, "effort": effort, "api_url": None}
+    raw = model_spec.strip()
+    provider, _, model_id = raw.partition("/")
+    prov = provider.lower() if model_id else ""
+    mid = model_id.strip() if model_id else raw
+    if prov in ("openai", "openai-codex"):
+        return {"engine": "codex", "model": mid, "effort": effort, "api_url": None}
+    if prov == "anthropic":
+        return {"engine": "claude", "model": mid, "effort": effort, "api_url": None}
+    if prov == "minimax":
+        return {
+            "engine": "anthropic",
+            "model": mid,
+            "effort": effort or "high",
+            "api_url": "https://api.minimax.io/anthropic",
+        }
+    if prov in ("google", "gemini"):
+        return {"engine": "agy", "model": mid, "effort": effort, "api_url": None}
+    if prov == "xai":
+        return {"engine": "grok", "model": mid, "effort": effort, "api_url": None}
+    if prov == "meta":
+        return {"engine": "muse", "model": mid, "effort": effort, "api_url": None}
+    if prov in ("zai", "qwen", "deepseek", "fireworks", "openrouter"):
+        return {"engine": "pi", "model": raw, "effort": effort, "api_url": None}
+    return {"engine": "pi", "model": raw, "effort": effort, "api_url": None}
+
+
+def _select_agent(cfg: dict[str, Any], requested_id: str | None) -> tuple[str, dict[str, Any]]:
+    agents_block = cfg.get("agents") if isinstance(cfg.get("agents"), dict) else {}
+    raw_list = agents_block.get("list") if isinstance(agents_block.get("list"), list) else []
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in raw_list:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+            by_id[item["id"].strip()] = item
+    entries = agents_block.get("entries") if isinstance(agents_block.get("entries"), dict) else {}
+    for k, v in entries.items():
+        if isinstance(v, dict) and k not in by_id:
+            by_id[str(k)] = {"id": str(k), **v}
+
+    if requested_id:
+        return requested_id, by_id.get(requested_id, {"id": requested_id})
+
+    # Prefer the Slack-bound agent when bindings route Slack to a dedicated agent (e.g. `slack`).
+    bindings = cfg.get("bindings") if isinstance(cfg.get("bindings"), list) else []
+    for b in bindings:
+        if not isinstance(b, dict):
+            continue
+        match = b.get("match") if isinstance(b.get("match"), dict) else {}
+        if match.get("channel") == "slack" and isinstance(b.get("agentId"), str):
+            aid = b["agentId"].strip()
+            return aid, by_id.get(aid, {"id": aid})
+
+    if "main" in by_id:
+        return "main", by_id["main"]
+    if by_id:
+        first_id = next(iter(by_id))
+        return first_id, by_id[first_id]
+    return "main", {"id": "main"}
+
+
+def _resolve_workspace(oc_dir: Path, cfg: dict[str, Any], agent_cfg: dict[str, Any]) -> Path:
+    agents_block = cfg.get("agents") if isinstance(cfg.get("agents"), dict) else {}
+    defaults = agents_block.get("defaults") if isinstance(agents_block.get("defaults"), dict) else {}
+    ws_raw = agent_cfg.get("workspace") or defaults.get("workspace")
+    if isinstance(ws_raw, str) and ws_raw.strip():
+        return Path(ws_raw).expanduser()
+    return oc_dir / "workspace"
+
+
+def _slack_channel_cfg(cfg: dict[str, Any], agent_id: str) -> dict[str, Any]:
+    channels = cfg.get("channels") if isinstance(cfg.get("channels"), dict) else {}
+    slack = channels.get("slack") if isinstance(channels.get("slack"), dict) else {}
+    accounts = slack.get("accounts") if isinstance(slack.get("accounts"), dict) else {}
+    if agent_id in accounts and isinstance(accounts[agent_id], dict):
+        merged = dict(slack)
+        merged.update(accounts[agent_id])
+        return merged
+    return slack
+
+
+def _strip_openclaw_boilerplate(text: str) -> str:
+    cleaned = _CONCEPTS_SOUL_RE.sub("", text)
+    cleaned = _CONTINUITY_SECTION_RE.sub("", cleaned)
+    cleaned = _EVOLVE_FOOTER_RE.sub("", cleaned)
+    cleaned = _OPENCLAW_AGENT_LINE_RE.sub("", cleaned)
+    # Collapse excessive blank lines and trailing horizontal rules left behind by removed sections.
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    cleaned = re.sub(r"(?:\n+---\s*)+$", "", cleaned).strip()
+    return cleaned
+
+
+def synthesize_identity(ws_dir: Path, *, guardrail_note: str | None = None) -> tuple[str, list[str]]:
+    """Distill OpenClaw's core persona (`IDENTITY.md`, `SOUL.md`, `USER.md`) into one clean Krill `identity.md`."""
+    sections: list[str] = []
+    sources: list[str] = []
+    for fname in ("IDENTITY.md", "SOUL.md", "USER.md"):
+        fpath = ws_dir / fname
+        if not fpath.is_file():
+            continue
+        raw = fpath.read_text(encoding="utf-8", errors="replace").strip()
+        cleaned = _strip_openclaw_boilerplate(raw)
+        if cleaned:
+            sections.append(cleaned)
+            sources.append(fname)
+    if guardrail_note and guardrail_note.strip():
+        sections.append(f"## Operational Guardrails\n\n{guardrail_note.strip()}")
+    if not sections:
+        raise ValueError(f"no IDENTITY.md / SOUL.md / USER.md found in {ws_dir}")
+    return "\n\n---\n\n".join(sections) + "\n", sources
+
+
+def inspect_openclaw(oc_dir: Path, agent_id: str | None = None) -> dict[str, Any]:
+    """Produce a secret-safe audit of an OpenClaw directory for Krill migration."""
+    cfg = _load_openclaw_config(oc_dir)
+    selected_id, agent_cfg = _select_agent(cfg, agent_id)
+    ws_dir = _resolve_workspace(oc_dir, cfg, agent_cfg)
+    agents_block = cfg.get("agents") if isinstance(cfg.get("agents"), dict) else {}
+    defaults = agents_block.get("defaults") if isinstance(agents_block.get("defaults"), dict) else {}
+
+    model_spec = _extract_model_primary(agent_cfg.get("model")) or _extract_model_primary(defaults.get("model"))
+    thinking = agent_cfg.get("thinkingDefault") or defaults.get("thinkingDefault")
+    suggested = map_openclaw_model(model_spec, thinking if isinstance(thinking, str) else None)
+
+    channels = cfg.get("channels") if isinstance(cfg.get("channels"), dict) else {}
+    enabled_channels = [
+        ch for ch, ch_cfg in channels.items()
+        if isinstance(ch_cfg, dict) and ch_cfg.get("enabled", True) is not False
+    ]
+    bindings = cfg.get("bindings") if isinstance(cfg.get("bindings"), list) else []
+    non_slack_channels = sorted({
+        ch for ch in enabled_channels if ch != "slack"
+    } | {
+        str((b.get("match") or {}).get("channel"))
+        for b in bindings
+        if isinstance(b, dict)
+        and isinstance(b.get("match"), dict)
+        and b["match"].get("channel")
+        and b["match"].get("channel") != "slack"
+    })
+
+    slack_cfg = _slack_channel_cfg(cfg, selected_id)
+    has_slack_tokens = bool(slack_cfg.get("botToken")) and bool(slack_cfg.get("appToken"))
+
+    identity_files = {
+        fname: (ws_dir / fname).stat().st_size
+        for fname in ("IDENTITY.md", "SOUL.md", "USER.md", "AGENTS.md", "HEARTBEAT.md")
+        if (ws_dir / fname).is_file()
+    }
+    skipped_memory = [
+        fname for fname in ("MEMORY.md", "DREAMS.md", "memory")
+        if (ws_dir / fname).exists()
+    ]
+    skills = sorted(
+        p.parent.name for p in (ws_dir / "skills").glob("*/SKILL.md")
+    ) if (ws_dir / "skills").is_dir() else []
+
+    cron_count = 0
+    cj = oc_dir / "cron" / "jobs.json"
+    if cj.is_file():
+        try:
+            cd = json.loads(cj.read_text(encoding="utf-8"))
+            jobs = cd.get("jobs", cd) if isinstance(cd, dict) else cd
+            if isinstance(jobs, list):
+                cron_count = len(jobs)
+        except Exception:
+            pass
+
+    warnings: list[str] = []
+    if non_slack_channels:
+        warnings.append(
+            f"Shared OpenClaw gateway also serves {', '.join(non_slack_channels)}: "
+            "cut over by setting channels.slack.enabled=false instead of stopping openclaw-gateway.service."
+        )
+    elif has_slack_tokens:
+        warnings.append(
+            "Stop openclaw-gateway.service (or set channels.slack.enabled=false) before starting Krill "
+            "so two Socket Mode clients do not compete for the same SLACK_APP_TOKEN."
+        )
+    if cron_count > 0:
+        warnings.append(f"{cron_count} OpenClaw cron job(s) found in cron/jobs.json; migrate needed schedules to `krill ctl wake --every`.")
+
+    return {
+        "openclaw_dir": str(oc_dir),
+        "selected_agent": selected_id,
+        "workspace_dir": str(ws_dir),
+        "openclaw_model": model_spec,
+        "openclaw_thinking": thinking,
+        "suggested_krill": suggested,
+        "identity_files_bytes": identity_files,
+        "skipped_memory_artifacts": skipped_memory,
+        "workspace_skills": skills,
+        "slack": {
+            "enabled": bool(slack_cfg.get("enabled", bool(slack_cfg))),
+            "mode": slack_cfg.get("mode"),
+            "dm_policy": slack_cfg.get("dmPolicy"),
+            "group_policy": slack_cfg.get("groupPolicy"),
+            "has_bot_token": bool(slack_cfg.get("botToken")),
+            "has_app_token": bool(slack_cfg.get("appToken")),
+        },
+        "non_slack_channels": non_slack_channels,
+        "cron_jobs": cron_count,
+        "cutover_warnings": warnings,
+    }
+
+
+def _resolve_local_api_key(source: str) -> str:
+    """Resolve an API key strictly from local files/env on this host without printing it."""
+    src = source.strip()
+    if src == "mmx":
+        p = Path.home() / ".mmx" / "config.json"
+        if not p.is_file():
+            raise ValueError(f"--api-key-from mmx: {p} not found")
+        d = json.loads(p.read_text(encoding="utf-8"))
+        key = str(d.get("api_key") or d.get("apiKey") or "").strip()
+        if not key:
+            raise ValueError(f"--api-key-from mmx: missing api_key in {p}")
+        return key
+    if src.startswith("pi:"):
+        prov = src[3:].strip()
+        p = Path.home() / ".pi" / "agent" / "auth.json"
+        if not p.is_file():
+            raise ValueError(f"--api-key-from {src}: {p} not found")
+        d = json.loads(p.read_text(encoding="utf-8"))
+        entry = d.get(prov)
+        key = ""
+        if isinstance(entry, str):
+            key = entry.strip()
+        elif isinstance(entry, dict):
+            key = str(entry.get("key") or entry.get("apiKey") or entry.get("api_key") or entry.get("token") or "").strip()
+        if not key:
+            raise ValueError(f"--api-key-from {src}: missing key for provider {prov!r} in {p}")
+        return key
+    if src.startswith("env:"):
+        var = src[4:].strip()
+        key = os.environ.get(var, "").strip()
+        if not key:
+            raise ValueError(f"--api-key-from {src}: environment variable {var!r} is unset or empty")
+        return key
+    raise ValueError(f"unsupported --api-key-from {source!r} (expected 'mmx', 'pi:<provider>', or 'env:<VAR>')")
+
+
+def _resolve_krill_binary(root: Path, explicit: str | None) -> Path:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    if os.environ.get("KRILL_BIN"):
+        candidates.append(Path(os.environ["KRILL_BIN"]))
+    cur = root / "bin" / "current"
+    if cur.exists():
+        candidates.append(cur.resolve())
+    which = shutil.which("krill")
+    if which:
+        candidates.append(Path(which))
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p.resolve()
+    raise ValueError("could not locate an executable krill binary; pass --binary <path>")
+
+
+def _copy_skills(src_skills: Path, dst_skills: Path) -> list[str]:
+    if not src_skills.is_dir():
+        return []
+    ensure_private_dir(dst_skills)
+    copied: list[str] = []
+    for skill_md in sorted(src_skills.glob("*/SKILL.md")):
+        sdir = skill_md.parent
+        target = dst_skills / sdir.name
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(sdir, target)
+        copied.append(sdir.name)
+    return copied
+
+
+def _format_env_line(key: str, val: str) -> str:
+    if any(ch in val for ch in (" ", "\t", "#", '"', "'")):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'{key}="{escaped}"'
+    return f"{key}={val}"
+
+
+def _parse_run_args(argv: list[str]) -> dict[str, Any]:
+    if not argv or argv[0].startswith("-"):
+        raise ValueError("usage: krill ctl migrate openclaw run <dest> --name <slug> [options]")
+    opts: dict[str, Any] = {
+        "dest": argv[0],
+        "name": None,
+        "openclaw_dir": str(Path.home() / ".openclaw"),
+        "agent": None,
+        "binary": None,
+        "engine": None,
+        "model": None,
+        "effort": None,
+        "api_url": None,
+        "api_key_from": None,
+        "subagent_engine": None,
+        "subagent_model": None,
+        "subagent_effort": None,
+        "workdir": None,
+        "copy_slack_tokens": False,
+        "bot_allowlist": None,
+        "owner_ids": None,
+        "bridge_channel": None,
+        "daemons": None,
+        "copy_skills": False,
+        "copy_plugins": False,
+        "guardrail_note": None,
+        "guardrail_file": None,
+        "dry_run": False,
+        "start": False,
+    }
+    value_flags = {
+        "--name": "name",
+        "--openclaw-dir": "openclaw_dir",
+        "--agent": "agent",
+        "--binary": "binary",
+        "--engine": "engine",
+        "--model": "model",
+        "--effort": "effort",
+        "--api-url": "api_url",
+        "--api-key-from": "api_key_from",
+        "--subagent-engine": "subagent_engine",
+        "--subagent-model": "subagent_model",
+        "--subagent-effort": "subagent_effort",
+        "--workdir": "workdir",
+        "--bot-allowlist": "bot_allowlist",
+        "--owner-ids": "owner_ids",
+        "--bridge-channel": "bridge_channel",
+        "--daemons": "daemons",
+        "--guardrail-note": "guardrail_note",
+        "--guardrail-file": "guardrail_file",
+    }
+    bool_flags = {
+        "--copy-slack-tokens": "copy_slack_tokens",
+        "--copy-skills": "copy_skills",
+        "--copy-plugins": "copy_plugins",
+        "--dry-run": "dry_run",
+        "--start": "start",
+    }
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in bool_flags:
+            opts[bool_flags[tok]] = True
+            i += 1
+        elif tok in value_flags:
+            if i + 1 >= len(argv):
+                raise ValueError(f"{tok} requires a value")
+            opts[value_flags[tok]] = argv[i + 1]
+            i += 2
+        else:
+            raise ValueError(f"unknown option: {tok}")
+
+    name = str(opts["name"] or "").strip().lower()
+    if not name or not NAME_RE.match(name):
+        raise ValueError("--name is required and must match [a-z0-9][a-z0-9_-]{0,47}")
+    opts["name"] = name
+    return opts
+
+
+def run_openclaw_migration(argv: list[str]) -> dict[str, Any]:
+    opts = _parse_run_args(argv)
+    oc_dir = Path(opts["openclaw_dir"]).expanduser().resolve()
+    audit = inspect_openclaw(oc_dir, opts["agent"])
+    ws_dir = Path(audit["workspace_dir"])
+    dest = Path(opts["dest"]).expanduser().resolve()
+
+    guardrail = opts["guardrail_note"]
+    if opts["guardrail_file"]:
+        guardrail = Path(opts["guardrail_file"]).expanduser().read_text(encoding="utf-8")
+    identity_md, identity_sources = synthesize_identity(ws_dir, guardrail_note=guardrail)
+
+    suggested = audit["suggested_krill"]
+    engine = (opts["engine"] or suggested["engine"] or "codex").strip()
+    model = opts["model"] if opts["model"] is not None else suggested["model"]
+    effort = opts["effort"] if opts["effort"] is not None else suggested["effort"]
+    api_url = opts["api_url"] if opts["api_url"] is not None else suggested["api_url"]
+
+    slack_available = audit["slack"]["has_bot_token"] and audit["slack"]["has_app_token"]
+    daemons = opts["daemons"]
+    if daemons is None:
+        daemons = "slack,heartbeat" if (opts["copy_slack_tokens"] and slack_available) else "heartbeat"
+
+    env_kv: dict[str, str] = {
+        "KRILL_ROOT": str(dest),
+        "KRILL_NAME": opts["name"],
+        "KRILL_SESSION_PREFIX": opts["name"],
+        "KRILL_ENGINE": engine,
+    }
+    if model:
+        env_kv["KRILL_MODEL"] = str(model)
+    if effort:
+        env_kv["KRILL_EFFORT"] = str(effort)
+    if api_url:
+        env_kv["KRILL_API_URL"] = str(api_url)
+    if opts["workdir"]:
+        env_kv["KRILL_WORKDIR"] = str(Path(opts["workdir"]).expanduser())
+    if opts["subagent_engine"]:
+        env_kv["SUBAGENT_ENGINE"] = str(opts["subagent_engine"])
+    if opts["subagent_model"]:
+        env_kv["SUBAGENT_MODEL"] = str(opts["subagent_model"])
+    if opts["subagent_effort"]:
+        env_kv["SUBAGENT_EFFORT"] = str(opts["subagent_effort"])
+    if opts["bot_allowlist"]:
+        env_kv["SLACK_BOT_ALLOWLIST"] = str(opts["bot_allowlist"])
+    if opts["owner_ids"]:
+        env_kv["SLACK_OWNER_IDS"] = str(opts["owner_ids"])
+    if opts["bridge_channel"]:
+        env_kv["BRIDGE_CHANNEL_ID"] = str(opts["bridge_channel"])
+
+    secret_keys_configured: list[str] = []
+    secrets_kv: dict[str, str] = {}
+    if opts["api_key_from"]:
+        secrets_kv["KRILL_API_KEY"] = _resolve_local_api_key(opts["api_key_from"])
+        secret_keys_configured.append("KRILL_API_KEY")
+    if opts["copy_slack_tokens"]:
+        cfg = _load_openclaw_config(oc_dir)
+        sc = _slack_channel_cfg(cfg, audit["selected_agent"])
+        bt = str(sc.get("botToken") or "").strip()
+        at = str(sc.get("appToken") or "").strip()
+        if not bt or not at:
+            raise ValueError("--copy-slack-tokens requested, but botToken/appToken missing in openclaw.json")
+        secrets_kv["SLACK_BOT_TOKEN"] = bt
+        secrets_kv["SLACK_APP_TOKEN"] = at
+        secret_keys_configured.extend(["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"])
+
+    if opts["dry_run"]:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "dest": str(dest),
+            "name": opts["name"],
+            "source_agent": audit["selected_agent"],
+            "identity_sources": identity_sources,
+            "identity_bytes": len(identity_md.encode("utf-8")),
+            "identity_preview": identity_md[:600],
+            "env_public": env_kv,
+            "secret_keys_to_write": secret_keys_configured,
+            "daemons": [d.strip() for d in daemons.split(",") if d.strip()],
+            "skills_to_copy": audit["workspace_skills"] if opts["copy_skills"] else [],
+            "cutover_warnings": audit["cutover_warnings"],
+        }
+
+    root = krill_root()
+    binary = _resolve_krill_binary(root, opts["binary"])
+
+    # Delegate instance scaffolding & binary selftest to `krill ctl clone create`.
+    clone_cmd = [
+        str(binary),
+        "ctl",
+        "clone",
+        "create",
+        str(dest),
+        "--name",
+        opts["name"],
+        "--binary",
+        str(binary),
+        "--engine",
+        engine,
+        "--daemons",
+        daemons,
+    ]
+    if model:
+        clone_cmd.extend(["--model", str(model)])
+    if opts["copy_plugins"]:
+        clone_cmd.append("--copy-plugins")
+    clone_env = {**os.environ, "KRILL_ROOT": str(root)}
+    proc = subprocess.run(clone_cmd, env=clone_env, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(f"clone create failed: {proc.stderr.strip() or proc.stdout.strip()}")
+
+    atomic_write_text(dest / "identity.md", identity_md)
+
+    # Merge existing non-clobbered keys (if destination already had custom keys) with migrated config.
+    existing_env = parse_env_file(dest / ".env")
+    merged = dict(existing_env)
+    merged.update(env_kv)
+    merged.update(secrets_kv)
+    env_text = (
+        f"# Migrated from OpenClaw ({oc_dir}, agent={audit['selected_agent']})\n"
+        + "\n".join(_format_env_line(k, v) for k, v in merged.items())
+        + "\n"
+    )
+    atomic_write_text(dest / ".env", env_text)
+    os.chmod(dest / ".env", 0o600)
+
+    copied_skills = _copy_skills(ws_dir / "skills", dest / "skills") if opts["copy_skills"] else []
+
+    check_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("KRILL_", "SLACK_", "OPENAI_", "ANTHROPIC_"))
+    }
+    check_env["KRILL_ROOT"] = str(dest)
+    if opts["copy_plugins"]:
+        check_env["KRILL_PLUGINS_DIR"] = str(dest / "plugins")
+    elif os.environ.get("KRILL_PLUGINS_DIR"):
+        check_env["KRILL_PLUGINS_DIR"] = os.environ["KRILL_PLUGINS_DIR"]
+    chk = subprocess.run(
+        [str(dest / "bin" / "current"), "ctl", "check"],
+        env=check_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if chk.returncode != 0:
+        raise RuntimeError(f"migrated instance failed `ctl check`: {chk.stderr.strip() or chk.stdout.strip()}")
+
+    started = False
+    if opts["start"]:
+        log_fd = os.open(str(dest / "run" / "logs" / "boot.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(log_fd, "ab") as log_fh:
+            subprocess.Popen(
+                [str(dest / "bin" / "current"), "boot"],
+                env=check_env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+                start_new_session=True,
+            )
+        started = True
+
+    return {
+        "ok": True,
+        "dest": str(dest),
+        "name": opts["name"],
+        "source_agent": audit["selected_agent"],
+        "identity_sources": identity_sources,
+        "identity_bytes": len(identity_md.encode("utf-8")),
+        "env_public": env_kv,
+        "secret_keys_written": secret_keys_configured,
+        "daemons": [d.strip() for d in daemons.split(",") if d.strip()],
+        "skills_copied": copied_skills,
+        "ctl_check_ok": True,
+        "started": started,
+        "cutover_warnings": audit["cutover_warnings"],
+    }
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(usage(), end="")
+        return 0
+    if argv[0] != "openclaw":
+        raise ValueError(f"unknown migration source: {argv[0]!r} (supported: openclaw)")
+    rest = argv[1:]
+    if not rest or rest[0] in ("-h", "--help", "help"):
+        print(usage(), end="")
+        return 0
+    sub, sub_args = rest[0], rest[1:]
+    if sub == "inspect":
+        oc_dir = Path.home() / ".openclaw"
+        agent_id = None
+        i = 0
+        while i < len(sub_args):
+            if sub_args[i] == "--openclaw-dir" and i + 1 < len(sub_args):
+                oc_dir = Path(sub_args[i + 1]).expanduser().resolve()
+                i += 2
+            elif sub_args[i] == "--agent" and i + 1 < len(sub_args):
+                agent_id = sub_args[i + 1]
+                i += 2
+            else:
+                raise ValueError(f"unknown option for inspect: {sub_args[i]}")
+        print(json.dumps(inspect_openclaw(oc_dir, agent_id), indent=2))
+        return 0
+    if sub == "run":
+        print(json.dumps(run_openclaw_migration(sub_args), indent=2))
+        return 0
+    raise ValueError(f"unknown openclaw subcommand: {sub!r} (expected inspect|run)")
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except Exception as exc:
+        print(f"migrate: {exc}", file=sys.stderr)
+        raise SystemExit(1)

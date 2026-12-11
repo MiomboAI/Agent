@@ -1,0 +1,10 @@
+{
+  "name": "migrate",
+  "kind": "tool",
+  "runtime": "python3",
+  "description": "Migrate existing OpenClaw agents to Krill (inspect config/identity, synthesize core identity.md, map model/Slack/skills locally with safe cutover guidance)",
+  "entrypoints": {
+    "ctl": "ctl"
+  },
+  "commands": ["openclaw"]
+}
