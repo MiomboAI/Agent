@@ -42,6 +42,7 @@ from slack_lib import (
     Lease,
     SlackApi,
     SlackApiError,
+    SlackStreamSession,
     failure_banner_signature,
     is_silence_text,
     parse_bot_allowlist,
@@ -102,7 +103,13 @@ def main() -> None:
         or "agent"
     )
     lease = Lease.from_env(api, agent_name)
-    bot_user_id = api.auth_user_id()
+    bot_user_id, bot_team_id = api.auth_info()
+    native_stream_enabled = os.environ.get("SLACK_NATIVE_STREAM", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
     user_cache = SlackUserCache(api)
     user_cache.refresh_bulk()
     status_lines = _load_status_lines(root)
@@ -125,8 +132,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
-    stream_ts: dict[str, str] = {}
-    stream_last_text: dict[str, str] = {}
+    streams: dict[str, SlackStreamSession] = {}
     finalized_streams: collections.deque[str] = collections.deque(maxlen=256)
     last_failure_by_addr: dict[str, tuple[str, float]] = {}
     outbox_retries: dict[str, tuple[int, float]] = {}
@@ -176,6 +182,9 @@ def main() -> None:
                         attachments = msg.get("attachments") if isinstance(msg.get("attachments"), list) else None
                         stream_id = msg.get("stream_id")
                         partial = bool(msg.get("partial"))
+                        progress = msg.get("progress") if isinstance(msg.get("progress"), dict) else None
+                        recipient_id = msg.get("recipient_id") if isinstance(msg.get("recipient_id"), str) else None
+                        has_progress = bool(progress and isinstance(progress.get("tasks"), list) and progress["tasks"])
 
                         # Discard stale partials arriving after their final message was already sent.
                         if partial and isinstance(stream_id, str) and stream_id in finalized_streams:
@@ -183,25 +192,27 @@ def main() -> None:
                             outbox_retries.pop(path.name, None)
                             continue
 
-                        # Belt-and-suspenders guard: never leak bare SILENCE/SILENT sentinels.
-                        if blocks is None and attachments is None and is_silence_text(text):
+                        # Belt-and-suspenders guard: never leak bare SILENCE/SILENT sentinels
+                        # (progress-only partials intentionally carry empty text).
+                        if (
+                            blocks is None
+                            and attachments is None
+                            and is_silence_text(text)
+                            and not (partial and has_progress)
+                        ):
                             if isinstance(stream_id, str) and not partial:
                                 finalized_streams.append(stream_id)
-                                orphaned = stream_ts.pop(stream_id, None)
-                                stream_last_text.pop(stream_id, None)
-                                if orphaned:
-                                    try:
-                                        api.delete_message(target.channel, orphaned)
-                                    except Exception:
-                                        pass
+                                orphaned = streams.pop(stream_id, None)
+                                if orphaned is not None:
+                                    orphaned.push("", None, partial=False)
                             path.unlink(missing_ok=True)
                             outbox_retries.pop(path.name, None)
                             continue
 
                         # Belt-and-suspenders per-address cooldown on duplicate failure/quota banners.
+                        fsig = failure_banner_signature(text) if (blocks is None and attachments is None and not partial) else None
                         if blocks is None and attachments is None and not partial:
-                            fsig = failure_banner_signature(text)
-                            has_existing_draft = isinstance(stream_id, str) and stream_id in stream_ts
+                            has_existing_draft = isinstance(stream_id, str) and stream_id in streams
                             if fsig is not None and not has_existing_draft:
                                 now_m = time.monotonic()
                                 prev = last_failure_by_addr.get(addr)
@@ -216,36 +227,32 @@ def main() -> None:
                         if blocks is not None or attachments is not None:
                             api.post_rich(target, text, blocks=blocks, attachments=attachments)
                         elif isinstance(stream_id, str) and stream_id:
-                            existing = stream_ts.get(stream_id)
+                            sess = streams.get(stream_id)
+                            if sess is None:
+                                sess = SlackStreamSession(
+                                    api,
+                                    target,
+                                    recipient_user_id=recipient_id,
+                                    recipient_team_id=bot_team_id,
+                                    native_enabled=native_stream_enabled,
+                                )
+                            sess.push(text, progress, partial=partial, failed=fsig is not None)
                             if partial:
-                                if existing:
-                                    if stream_last_text.get(stream_id) != text:
-                                        api.update_rendered(target, existing, text, partial=True)
-                                        stream_last_text[stream_id] = text
-                                else:
-                                    res = api.send_partial_rendered(target, text)
-                                    if res.get("ts"):
-                                        stream_ts[stream_id] = str(res["ts"])
-                                        stream_last_text[stream_id] = text
-                                        if len(stream_ts) > 256:
-                                            oldest = next(iter(stream_ts))
-                                            stream_ts.pop(oldest, None)
-                                            stream_last_text.pop(oldest, None)
+                                if stream_id not in streams:
+                                    streams[stream_id] = sess
+                                    if len(streams) > 256:
+                                        streams.pop(next(iter(streams)), None)
                             else:
-                                if existing:
-                                    try:
-                                        api.update_rendered(target, existing, text, partial=False)
-                                    except SlackApiError as upd_exc:
-                                        if upd_exc.code in ("message_not_found", "cant_update_message"):
-                                            # Draft deleted or uneditable: fall back to fresh post instead of wedging.
-                                            api.send_rendered(target, text)
-                                        else:
-                                            raise
-                                    stream_ts.pop(stream_id, None)
-                                    stream_last_text.pop(stream_id, None)
-                                else:
-                                    api.send_rendered(target, text)
+                                streams.pop(stream_id, None)
                                 finalized_streams.append(stream_id)
+                        elif has_progress:
+                            SlackStreamSession(
+                                api,
+                                target,
+                                recipient_user_id=recipient_id,
+                                recipient_team_id=bot_team_id,
+                                native_enabled=native_stream_enabled,
+                            ).push(text, progress, partial=False, failed=fsig is not None)
                         else:
                             api.send_rendered(target, text)
                         path.unlink(missing_ok=True)

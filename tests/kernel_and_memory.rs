@@ -147,6 +147,7 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
                 addr: addr.clone(),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                sender_id: None,
                 trust: Some(TrustTier::Owner),
                 text: text.into(),
                 ts_ms: now_ms() + i as u64,
@@ -307,6 +308,7 @@ printf '{"response":"addr=%s last=%s","session_id":"plg-1"}\n' "$KRILL_ADDR" "$(
                 addr: Address::try_new(room).expect("addr"),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                sender_id: None,
                 trust: Some(TrustTier::Owner),
                 text: format!("ping-{room}"),
                 ts_ms: now_ms(),
@@ -392,6 +394,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
             addr: addr_a.clone(),
             kind: EventKind::Message,
             sender: "derek".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "Inspect prod-db-2".into(),
             ts_ms: now_ms(),
@@ -412,6 +415,7 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
             addr: addr_b.clone(),
             kind: EventKind::Message,
             sender: "alice".into(),
+            sender_id: None,
             trust: Some(TrustTier::Peer),
             text: "LONG_RUNNING_THREAD_B work in progress".into(),
             ts_ms: now_ms(),
@@ -539,6 +543,7 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
             addr: Address::try_new("cli:hints").expect("addr"),
             kind: EventKind::Message,
             sender: "derek".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "hi".into(),
             ts_ms: now_ms(),
@@ -575,6 +580,7 @@ fn kernel_composes_default_system_prompt_dynamically_from_plugin_prompt_hints() 
             addr: Address::try_new("cli:hints2").expect("addr"),
             kind: EventKind::Message,
             sender: "derek".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "hi again".into(),
             ts_ms: now_ms(),
@@ -648,6 +654,7 @@ else:
                 addr: addr.clone(),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                sender_id: None,
                 trust: Some(TrustTier::Owner),
                 text: format!("ping {n}"),
                 ts_ms: now_ms(),
@@ -693,6 +700,7 @@ else:
             addr: cancel_addr,
             kind: EventKind::Message,
             sender: "derek".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "SLEEP_FOR_CANCEL".into(),
             ts_ms: now_ms(),
@@ -780,6 +788,7 @@ fn reset_command_drops_session_without_engine_call_and_failed_turns_are_logged()
                 addr: addr.clone(),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                sender_id: None,
                 trust: Some(trust),
                 text: text.into(),
                 ts_ms: now_ms(),
@@ -893,6 +902,7 @@ print(json.dumps({"response": "".join(words), "session_id": "st-1"}), flush=True
             addr: Address::try_new("cli:stream").expect("addr"),
             kind: EventKind::Message,
             sender: "derek".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "stream please".into(),
             ts_ms: now_ms(),
@@ -1113,6 +1123,7 @@ fn self_compaction_survives_turn_end_torn_log_recovers_seq_and_skills_reload_liv
                 addr: addr.clone(),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                sender_id: None,
                 trust: Some(TrustTier::Owner),
                 text: text.into(),
                 ts_ms: now_ms(),
@@ -1242,6 +1253,7 @@ fn kernel_suppresses_ambient_quota_dedups_repeated_failures_and_normalizes_silen
                 addr: addr.clone(),
                 kind: EventKind::Message,
                 sender: "derek".into(),
+                sender_id: None,
                 trust: Some(TrustTier::Owner),
                 text: text.into(),
                 ts_ms: now_ms(),
@@ -1391,6 +1403,7 @@ fn signal_turn_returning_no_update_never_swallows_queued_owner_message() {
             addr: addr.clone(),
             kind: EventKind::Signal,
             sender: "timer".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "scheduled check".into(),
             ts_ms: now_ms(),
@@ -1416,6 +1429,7 @@ fn signal_turn_returning_no_update_never_swallows_queued_owner_message() {
             addr: addr.clone(),
             kind: EventKind::Message,
             sender: "derek".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "Are we clear to close books?".into(),
             ts_ms: now_ms() + 1,
@@ -1515,6 +1529,7 @@ fn kernel_recovers_abandoned_timers_repairs_event_log_and_quarantines_panicking_
             addr: Address::try_new("cli:poison").expect("addr"),
             kind: EventKind::Message,
             sender: "derek".into(),
+            sender_id: None,
             trust: Some(TrustTier::Owner),
             text: "POISON_PANIC".into(),
             ts_ms: now_ms(),
@@ -1555,6 +1570,77 @@ fn kernel_recovers_abandoned_timers_repairs_event_log_and_quarantines_panicking_
         valid_lines >= 2,
         "expected clean JSONL lines after torn line: {raw_log}"
     );
+
+    let _ = fs::remove_dir_all(layout.root());
+}
+
+#[test]
+fn plugin_progress_lines_and_sender_id_flow_to_outbox() {
+    use krill::store::TaskStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    let layout = temp_layout("progress-outbox");
+    let script = layout.root().join("fake-engine.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '{"progress":{"title":"Inspecting git log","tasks":[{"id":"p1","title":"Compare git history","status":"in_progress"},{"id":"p2","title":"Record causes","status":"pending"}]}}\n'
+sleep 0.05
+printf '{"progress":{"title":"2/2 complete","tasks":[{"id":"p1","title":"Compare git history","status":"complete"},{"id":"p2","title":"Record causes","status":"complete"}]}}\n'
+printf '{"response":"Tracked both down.","session_id":"s-prog"}\n'
+"#,
+    )
+    .expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let engine: Arc<dyn Engine> = Arc::new(PluginEngine::new(
+        script,
+        Vec::new(),
+        Duration::from_secs(10),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let k = {
+        let layout = layout.clone();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || run_kernel(layout, engine, stop))
+    };
+    wait_ready(&layout);
+
+    InboxSpool::new(layout.inbox_dir())
+        .push(&Event {
+            id: "slack-prog-1".into(),
+            addr: Address::try_new("slack:channel:C123:1700.1").expect("addr"),
+            kind: EventKind::Message,
+            sender: "Shay (U999)".into(),
+            sender_id: Some("U999".into()),
+            trust: Some(TrustTier::Owner),
+            text: "trace both bugs".into(),
+            ts_ms: now_ms(),
+            from_bot: false,
+            ambient: false,
+            addressed_to_other: false,
+        })
+        .expect("push");
+
+    let msgs = wait_outbox(&layout, "slack", 2, Duration::from_secs(5));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(k.join().expect("join").expect("ok"), KernelExit::Shutdown);
+
+    assert!(
+        msgs.iter().any(|m| m.partial && m.progress.is_some()),
+        "expected streamed progress partial: {msgs:?}"
+    );
+    let final_msg = msgs
+        .into_iter()
+        .find(|m| !m.partial)
+        .expect("expected final outbox reply");
+    assert_eq!(final_msg.text, "Tracked both down.");
+    assert_eq!(final_msg.recipient_id.as_deref(), Some("U999"));
+    let prog = final_msg.progress.expect("expected finalized progress");
+    assert_eq!(prog.title.as_deref(), Some("2/2 complete"));
+    assert_eq!(prog.tasks.len(), 2);
+    assert!(prog.tasks.iter().all(|t| t.status == TaskStatus::Complete));
 
     let _ = fs::remove_dir_all(layout.root());
 }

@@ -186,6 +186,9 @@ pub struct Event {
     pub kind: EventKind,
     /// Sender name or source (`"derek"`, `"timer"`, `"boot"`).
     pub sender: String,
+    /// Optional raw transport-level sender ID (e.g. Slack user ID `"U0123ABC"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
     /// Optional locally verified sender trust tier (`owner` > `lead` > `peer` > `external`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<TrustTier>,
@@ -219,12 +222,85 @@ impl Event {
             addr,
             kind: EventKind::Signal,
             sender: sender.into(),
+            sender_id: None,
             trust: None,
             text: text.into(),
             ts_ms,
             from_bot: false,
             ambient: false,
             addressed_to_other: false,
+        }
+    }
+}
+
+/// Execution state of one streamed progress step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// Planned step not yet started.
+    Pending,
+    /// Currently executing step.
+    InProgress,
+    /// Completed step.
+    Complete,
+    /// Failed step.
+    Error,
+}
+
+/// One structured progress step surfaced during a live turn (e.g. a tool call or plan step).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressTask {
+    /// Stable identifier within the turn so updates mutate the same row in place.
+    pub id: String,
+    /// Short human-readable description shown in live UIs.
+    pub title: String,
+    /// Current lifecycle status.
+    pub status: TaskStatus,
+    /// Optional extra context or detail line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// Optional short result summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// Comms-agnostic live turn progress snapshot (collapsible plan title + ordered task list).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnProgress {
+    /// Optional overarching plan title (e.g. `"2/2 complete"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Ordered progress tasks in the active turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<ProgressTask>,
+}
+
+impl TurnProgress {
+    /// Return `true` when there are no tasks and no plan title to render.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty() && self.title.as_deref().is_none_or(|t| t.trim().is_empty())
+    }
+
+    /// Finalize unfinished tasks with `terminal_status` (`Complete` or `Error`) and set the
+    /// summary header (`"N/N complete"` or `"Failed"`).
+    pub fn finalize(&mut self, terminal_status: TaskStatus) {
+        for task in &mut self.tasks {
+            if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress) {
+                task.status = terminal_status;
+            }
+        }
+        if !self.tasks.is_empty() {
+            let done = self
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Complete)
+                .count();
+            let total = self.tasks.len();
+            self.title = Some(match terminal_status {
+                TaskStatus::Error => "Failed".to_string(),
+                _ => format!("{done}/{total} complete"),
+            });
         }
     }
 }
@@ -249,6 +325,12 @@ pub struct Outbound {
     /// True when this payload is an intermediate streaming snapshot (not final).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// Optional transport-level recipient user ID copied from the triggering [`Event::sender_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_id: Option<String>,
+    /// Optional structured live task/plan progress snapshot for comms plugins with native cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TurnProgress>,
 }
 
 /// Metadata recorded by `krill ctl promote` so Layer 0 knows where to send rollback reports

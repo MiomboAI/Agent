@@ -753,6 +753,7 @@ mod tests {
             workdir: &dir,
             env: &[],
             on_delta: None,
+            on_progress: None,
             poll_interrupt: None,
         };
         let cancel = AtomicBool::new(false);

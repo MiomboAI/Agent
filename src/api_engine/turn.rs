@@ -14,7 +14,7 @@ use crate::api_engine::wire::{
 use crate::api_engine::{ApiConfig, ApiProtocol, MIN_MAX_HISTORY_CHARS};
 use crate::engine::{InterruptMask, StreamCallback, TurnInterrupt, TurnRequest};
 use crate::error::{Error, ErrorKind, Result};
-use crate::store::{fnv1a_u64, now_ms};
+use crate::store::{fnv1a_u64, now_ms, ProgressTask, TaskStatus, TurnProgress};
 use serde_json::Value;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -613,6 +613,7 @@ pub(super) fn run_unified_turn(
     let mut max_tokens_retries = 0usize;
     let mut overflow_retries = 0usize;
     let mut time_warned = false;
+    let mut progress = TurnProgress::default();
     let mut completed_steps = 0usize;
     let mut reply_prefix = String::new();
 
@@ -844,6 +845,35 @@ pub(super) fn run_unified_turn(
         state.session.messages.push(step_out.assistant_message);
         rt.store.save_checkpoint(state.session_id, state.session);
 
+        let batch_start_idx = progress.tasks.len();
+        if let Some(on_progress) = req.on_progress {
+            let step_num = completed_steps + 1;
+            for (idx, tc) in step_out.tool_calls.iter().enumerate() {
+                let title = summarize_tool_call(&tc.name, &tc.input);
+                progress.tasks.push(ProgressTask {
+                    id: format!("step-{step_num}-{idx}"),
+                    title,
+                    status: TaskStatus::InProgress,
+                    details: None,
+                    output: None,
+                });
+            }
+            if let Some(active) = progress.tasks.get(batch_start_idx) {
+                let done = progress
+                    .tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Complete)
+                    .count();
+                let total = progress.tasks.len();
+                progress.title = Some(if done > 0 {
+                    format!("{done}/{total} complete · {}", active.title)
+                } else {
+                    active.title.clone()
+                });
+            }
+            on_progress(&progress);
+        }
+
         let tool_ctx = ToolContext {
             turn_deadline: gov.deadline,
             cancelled: &gov.cancelled,
@@ -851,6 +881,20 @@ pub(super) fn run_unified_turn(
         };
         let mut outputs =
             run_tools_with_cancel_watch(&step_out.tool_calls, req, &rt.cfg.layout, &tool_ctx, &gov);
+
+        if let Some(on_progress) = req.on_progress {
+            for task in progress.tasks.iter_mut().skip(batch_start_idx) {
+                task.status = TaskStatus::Complete;
+            }
+            let done = progress
+                .tasks
+                .iter()
+                .filter(|t| t.status == TaskStatus::Complete)
+                .count();
+            let total = progress.tasks.len();
+            progress.title = Some(format!("{done}/{total} complete"));
+            on_progress(&progress);
+        }
 
         completed_steps += 1;
 
@@ -1076,4 +1120,89 @@ fn run_tools_with_cancel_watch(
         let _notify = NotifyOnDrop(&tools_done);
         execute_tool_batch(calls, req, layout, tool_ctx)
     })
+}
+
+const MAX_TOOL_TITLE_CHARS: usize = 76;
+
+/// Produce a short, human-readable, secret-safe progress label for one model tool call.
+fn summarize_tool_call(name: &str, input: &Value) -> String {
+    match name {
+        "view_image" => {
+            let file = input
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("image");
+            compact_title(&format!("Inspect {file}"), MAX_TOOL_TITLE_CHARS)
+        }
+        "bash" => {
+            let raw = input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            summarize_shell_command(raw)
+        }
+        other => compact_title(&format!("Run {other}"), MAX_TOOL_TITLE_CHARS),
+    }
+}
+
+fn summarize_shell_command(raw: &str) -> String {
+    // Pick the first non-empty, non-comment line and strip leading `cd ... &&` / `set -...` setup.
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("");
+    let mut cmd = first_line;
+    for _ in 0..3 {
+        if let Some((_, rest)) = cmd.split_once("&&") {
+            let head = cmd.split_once("&&").map_or("", |(h, _)| h.trim());
+            if head.starts_with("cd ") || head.starts_with("set ") || head.starts_with("export ") {
+                cmd = rest.trim();
+                continue;
+            }
+        }
+        break;
+    }
+    if let Some((before_heredoc, _)) = cmd.split_once("<<") {
+        cmd = before_heredoc.trim();
+    }
+    let collapsed: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "Run shell command".to_string();
+    }
+    let upper = collapsed.to_ascii_uppercase();
+    let looks_sensitive = upper.contains("TOKEN=")
+        || upper.contains("API_KEY=")
+        || upper.contains("SECRET=")
+        || upper.contains("PASSWORD=")
+        || upper.contains("AUTHORIZATION:")
+        || upper.contains("BEARER ");
+    if looks_sensitive {
+        let prog = collapsed
+            .split_whitespace()
+            .find(|tok| !tok.contains('='))
+            .unwrap_or("command");
+        return compact_title(&format!("Run {prog}"), MAX_TOOL_TITLE_CHARS);
+    }
+    let first_tok = collapsed.split_whitespace().next().unwrap_or("");
+    let label = match first_tok {
+        "rg" | "grep" | "ag" | "fd" | "find" => format!("Search: {collapsed}"),
+        "cat" | "head" | "tail" | "sed" | "nl" => format!("Read: {collapsed}"),
+        _ => format!("Run {collapsed}"),
+    };
+    compact_title(&label, MAX_TOOL_TITLE_CHARS)
+}
+
+fn compact_title(text: &str, max_chars: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = clean.chars().take(keep).collect();
+    out.push('…');
+    out
 }

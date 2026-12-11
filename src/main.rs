@@ -210,6 +210,7 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
         workdir: &workdir,
         env: &env,
         on_delta: None,
+        on_progress: None,
         poll_interrupt: Some(&interrupt_cb as krill::engine::InterruptCallback<'_>),
     };
 
@@ -333,6 +334,7 @@ fn run_selftest() -> Result<()> {
         addr: Address::try_new("selftest:room")?,
         kind: EventKind::Message,
         sender: "tester".into(),
+        sender_id: None,
         trust: None,
         text: "ping".into(),
         ts_ms: now_ms(),

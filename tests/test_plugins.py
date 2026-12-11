@@ -3660,6 +3660,287 @@ class TestFableHardening(unittest.TestCase):
                     hub.stderr.close()
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_slack_native_stream_plan_cards_and_fallbacks(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
+        import slack_lib as sl  # type: ignore
+
+        class FakeSlackApi:
+            def __init__(self, *, fail_method: dict[str, str] | None = None) -> None:
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+                self.fail_method = fail_method or {}
+                self._seq = 0
+
+            def _maybe_fail(self, method: str) -> None:
+                code = self.fail_method.get(method)
+                if code:
+                    raise sl.SlackApiError(f"{method} failed: {code}", code=code, permanent=True)
+
+            def start_stream(self, target, **kw):
+                self.calls.append(("chat.startStream", {"channel": target.channel, "thread_ts": target.thread_ts, **kw}))
+                self._maybe_fail("chat.startStream")
+                self._seq += 1
+                return {"started": True, "ts": f"1700.{self._seq}", "channel": target.channel}
+
+            def append_stream(self, channel, ts, **kw):
+                self.calls.append(("chat.appendStream", {"channel": channel, "ts": ts, **kw}))
+                self._maybe_fail("chat.appendStream")
+                return {"appended": True, "ts": ts, "channel": channel}
+
+            def stop_stream(self, channel, ts, **kw):
+                self.calls.append(("chat.stopStream", {"channel": channel, "ts": ts, **kw}))
+                self._maybe_fail("chat.stopStream")
+                return {"stopped": True, "ts": ts, "channel": channel}
+
+            def post_rich(self, target, text="", **kw):
+                self.calls.append(("chat.postMessage", {"channel": target.channel, "thread_ts": target.thread_ts, "text": text, **kw}))
+                self._maybe_fail("chat.postMessage")
+                self._seq += 1
+                return {"posted": True, "ts": f"1700.{self._seq}", "channel": target.channel}
+
+            def update_message(self, channel, ts, text="", **kw):
+                self.calls.append(("chat.update", {"channel": channel, "ts": ts, "text": text, **kw}))
+                self._maybe_fail("chat.update")
+                return {"updated": True, "ts": ts, "channel": channel}
+
+            def send_rendered(self, target, text):
+                self.calls.append(("send_rendered", {"channel": target.channel, "thread_ts": target.thread_ts, "text": text}))
+                return {"posted": True, "ts": "1700.99"}
+
+            def send_partial_rendered(self, target, text):
+                self.calls.append(("send_partial_rendered", {"channel": target.channel, "text": text}))
+                self._seq += 1
+                return {"posted": True, "ts": f"1700.{self._seq}"}
+
+            def update_rendered(self, target, ts, text, partial=False):
+                self.calls.append(("update_rendered", {"channel": target.channel, "ts": ts, "text": text, "partial": partial}))
+                return {"posted": True, "ts": ts}
+
+            def upload_text_file(self, channel, thread_ts, filename, content, initial_comment):
+                self.calls.append(("upload_text_file", {"channel": channel, "thread_ts": thread_ts, "filename": filename, "len": len(content)}))
+                return {"posted": True, "file_id": "F1"}
+
+            def delete_message(self, channel, ts):
+                self.calls.append(("chat.delete", {"channel": channel, "ts": ts}))
+                return {"deleted": True, "ts": ts}
+
+        # 1) Threaded channel turn: startStream -> delta-only appendStream -> stopStream (2/2 complete + markdown)
+        api = FakeSlackApi()
+        sess = sl.SlackStreamSession(
+            api,
+            sl.SlackTarget("C123", "1700.0"),
+            recipient_user_id="U111",
+            recipient_team_id="T222",
+        )
+        sess.push(
+            "",
+            {
+                "title": "Compare git history",
+                "tasks": [
+                    {"id": "p1", "title": "Compare git history", "status": "in_progress"},
+                    {"id": "p2", "title": "Record causes", "status": "pending"},
+                ],
+            },
+            partial=True,
+        )
+        # Re-pushing identical progress is a no-op (zero extra Slack API calls).
+        sess.push(
+            "",
+            {
+                "title": "Compare git history",
+                "tasks": [
+                    {"id": "p1", "title": "Compare git history", "status": "in_progress"},
+                    {"id": "p2", "title": "Record causes", "status": "pending"},
+                ],
+            },
+            partial=True,
+        )
+        self.assertEqual(len(api.calls), 1)
+        self.assertEqual(api.calls[0][0], "chat.startStream")
+        self.assertEqual(api.calls[0][1]["task_display_mode"], "plan")
+        self.assertEqual(api.calls[0][1]["recipient_user_id"], "U111")
+        self.assertEqual(api.calls[0][1]["recipient_team_id"], "T222")
+
+        # Update p1 -> complete, p2 -> in_progress + start streaming answer
+        sess.push(
+            "Tracked both ",
+            {
+                "title": "1/2 complete · Record causes",
+                "tasks": [
+                    {"id": "p1", "title": "Compare git history", "status": "complete"},
+                    {"id": "p2", "title": "Record causes", "status": "in_progress"},
+                ],
+            },
+            partial=True,
+        )
+        self.assertEqual(api.calls[1][0], "chat.appendStream")
+        chunks_1 = api.calls[1][1]["chunks"]
+        self.assertEqual(chunks_1[0], {"type": "plan_update", "title": "1/2 complete · Record causes"})
+        self.assertEqual([c["id"] for c in chunks_1 if c["type"] == "task_update"], ["p1", "p2"])
+        self.assertIn({"type": "markdown_text", "text": "Tracked both "}, chunks_1)
+
+        # Finalize: only p2 changes (not p1!) and only unsent markdown suffix is appended in stopStream!
+        sess.push(
+            "Tracked both down, Shay.",
+            {
+                "title": "2/2 complete",
+                "tasks": [
+                    {"id": "p1", "title": "Compare git history", "status": "complete"},
+                    {"id": "p2", "title": "Record causes", "status": "complete"},
+                ],
+            },
+            partial=False,
+        )
+        self.assertEqual(api.calls[2][0], "chat.stopStream")
+        chunks_2 = api.calls[2][1]["chunks"]
+        self.assertEqual(chunks_2[0], {"type": "plan_update", "title": "2/2 complete"})
+        self.assertEqual([c["id"] for c in chunks_2 if c["type"] == "task_update"], ["p2"])
+        self.assertIn({"type": "markdown_text", "text": "down, Shay."}, chunks_2)
+
+        # 2) Top-level DM (no thread_ts): uses static Block Kit `plan` + `markdown` blocks, falling back if invalid_blocks
+        api_dm = FakeSlackApi()
+        sess_dm = sl.SlackStreamSession(api_dm, sl.SlackTarget("D555", None))
+        self.assertEqual(sess_dm.mode, "draft")
+        sess_dm.push(
+            "All good.",
+            {"title": "1/1 complete", "tasks": [{"id": "t1", "title": "Check status", "status": "complete"}]},
+            partial=False,
+        )
+        self.assertEqual(api_dm.calls[0][0], "chat.postMessage")
+        self.assertEqual(api_dm.calls[0][1]["blocks"][0]["type"], "plan")
+        self.assertEqual(api_dm.calls[0][1]["blocks"][0]["tasks"][0]["task_id"], "t1")
+
+        # 3) Native startStream error (`invalid_thread_ts`) falls back cleanly to Block Kit plan / mrkdwn
+        api_fb = FakeSlackApi(fail_method={"chat.startStream": "invalid_thread_ts", "chat.postMessage": "invalid_blocks"})
+        sess_fb = sl.SlackStreamSession(
+            api_fb, sl.SlackTarget("C123", "1700.0"), recipient_user_id="U111", recipient_team_id="T222"
+        )
+        sess_fb.push(
+            "Recovered reply",
+            {"title": "1/1 complete", "tasks": [{"id": "t1", "title": "Step 1", "status": "complete"}]},
+            partial=False,
+        )
+        self.assertEqual([m for m, _ in api_fb.calls], ["chat.startStream", "chat.postMessage", "send_rendered"])
+
+        # 4) SILENCE final cleans up open native stream (stopStream + delete)
+        api_sil = FakeSlackApi()
+        sess_sil = sl.SlackStreamSession(
+            api_sil, sl.SlackTarget("C123", "1700.0"), recipient_user_id="U111", recipient_team_id="T222"
+        )
+        sess_sil.push("", {"tasks": [{"id": "t1", "title": "Check", "status": "in_progress"}]}, partial=True)
+        sess_sil.push("SILENCE", None, partial=False)
+        self.assertEqual([m for m, _ in api_sil.calls], ["chat.startStream", "chat.stopStream", "chat.delete"])
+
+        # 5) 50-task overflow folds into `krill_more` without exceeding Slack's 50-task cap
+        many = [{"id": f"t{i}", "title": f"Step {i}", "status": "complete"} for i in range(60)]
+        _, norm_tasks = sl._normalize_progress({"tasks": many})
+        self.assertEqual(len(norm_tasks), 50)
+        self.assertEqual(norm_tasks[-1]["id"], "krill_more")
+
+        # 6) Inbound Slack event stamps `sender_id` cleanly
+        routed = sl.route_slack_event(
+            {"type": "app_mention", "user": "U777", "channel": "C123", "ts": "1700.1", "text": "<@UBOT> hi"},
+            "UBOT",
+            None,
+            set(),
+        )
+        assert routed is not None
+        self.assertEqual(routed[0]["sender_id"], "U777")
+
+    def test_cli_engines_emit_structured_progress_lines(self) -> None:
+        import shlex
+
+        root = Path(tempfile.mkdtemp(prefix="krill-eng-prog-"))
+        try:
+            # Claude `stream-json` with `TodoWrite` + `Bash` description + `tool_result`
+            claude_events = "\n".join([
+                json.dumps({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "TodoWrite", "input": {}}}}),
+                json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"todos": [{"content": "Compare git history", "status": "completed"}, {"content": "Record causes", "status": "in_progress"}]})}}}),
+                json.dumps({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}}),
+                json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "Tracked both down.", "session_id": "cs-1"}),
+            ])
+            shim_c = root / "shim-claude.sh"
+            shim_c.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' {shlex.quote(claude_events)}\n", encoding="utf-8")
+            shim_c.chmod(0o700)
+            out_c = subprocess.check_output(
+                [str(REPO / "plugins" / "engines" / "claude" / "run")],
+                input="trace",
+                env={**os.environ, "CLAUDE_BIN": str(shim_c), "KRILL_STREAM": "1", "KRILL_WORKDIR": str(root)},
+                text=True,
+            )
+            lines_c = [json.loads(ln) for ln in out_c.strip().splitlines()]
+            progs_c = [x["progress"] for x in lines_c if "progress" in x]
+            self.assertEqual(len(progs_c), 1)
+            self.assertEqual(progs_c[0]["title"], "1/2 complete · Record causes")
+            self.assertEqual([t["status"] for t in progs_c[0]["tasks"]], ["complete", "in_progress"])
+            self.assertEqual(lines_c[-1]["response"], "Tracked both down.")
+
+            # Codex `--json` with `command_execution` (secret redacted!) + `todo_list`
+            codex_events = "\n".join([
+                json.dumps({"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "SLACK_BOT_TOKEN=xoxb-secret curl https://example.com"}}),
+                json.dumps({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "SLACK_BOT_TOKEN=xoxb-secret curl https://example.com", "exit_code": 0}}),
+                json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "Done."}}),
+            ])
+            shim_x = root / "shim-codex.sh"
+            shim_x.write_text(f"#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' {shlex.quote(codex_events)}\n", encoding="utf-8")
+            shim_x.chmod(0o700)
+            out_x = subprocess.check_output(
+                [str(REPO / "plugins" / "engines" / "codex" / "run")],
+                input="check",
+                env={**os.environ, "CODEX_BIN": str(shim_x), "KRILL_STREAM": "1", "KRILL_WORKDIR": str(root)},
+                text=True,
+            )
+            lines_x = [json.loads(ln) for ln in out_x.strip().splitlines()]
+            progs_x = [x["progress"] for x in lines_x if "progress" in x]
+            self.assertEqual(len(progs_x), 2)
+            self.assertNotIn("xoxb-secret", progs_x[0]["tasks"][0]["title"])
+            self.assertEqual(progs_x[0]["tasks"][0]["status"], "in_progress")
+            self.assertEqual(progs_x[1]["tasks"][0]["status"], "complete")
+            self.assertEqual(progs_x[1]["title"], "1/1 complete")
+
+            # Pi `--mode json` with `tool_execution_start` / `tool_execution_end`
+            pi_events = "\n".join([
+                json.dumps({"type": "tool_execution_start", "toolCallId": "pt1", "toolName": "read", "args": {"path": "/app/src/main.rs"}}),
+                json.dumps({"type": "tool_execution_end", "toolCallId": "pt1", "toolName": "read"}),
+                json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Pi done."}]}}),
+            ])
+            shim_p = root / "shim-pi.sh"
+            shim_p.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(pi_events)}\n", encoding="utf-8")
+            shim_p.chmod(0o700)
+            out_p = subprocess.check_output(
+                [str(REPO / "plugins" / "engines" / "pi" / "run")],
+                input="check",
+                env={**os.environ, "PI_BIN": str(shim_p), "KRILL_STREAM": "1", "KRILL_WORKDIR": str(root)},
+                text=True,
+            )
+            lines_p = [json.loads(ln) for ln in out_p.strip().splitlines()]
+            progs_p = [x["progress"] for x in lines_p if "progress" in x]
+            self.assertEqual(len(progs_p), 2)
+            self.assertEqual(progs_p[0]["tasks"][0]["title"], "Read main.rs")
+            self.assertEqual(progs_p[1]["title"], "1/1 complete")
+
+            # Muse `exec --json` with `tool.call.started` / `tool.call.completed`
+            muse_events = "\n".join([
+                json.dumps({"payload_type": "tool.call.started", "payload": {"id": "mt1", "name": "bash", "arguments": {"command": "git status"}}}),
+                json.dumps({"payload_type": "tool.call.completed", "payload": {"id": "mt1", "name": "bash"}}),
+                json.dumps({"payload_type": "run.terminal.completed", "payload": {"terminal": "completed", "text": "Muse done."}}),
+            ])
+            shim_m = root / "shim-muse.sh"
+            shim_m.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(muse_events)}\n", encoding="utf-8")
+            shim_m.chmod(0o700)
+            out_m = subprocess.check_output(
+                [str(REPO / "plugins" / "engines" / "muse" / "run")],
+                input="check",
+                env={**os.environ, "MUSE_BIN": str(shim_m), "KRILL_STREAM": "1", "KRILL_WORKDIR": str(root)},
+                text=True,
+            )
+            lines_m = [json.loads(ln) for ln in out_m.strip().splitlines()]
+            progs_m = [x["progress"] for x in lines_m if "progress" in x]
+            self.assertEqual(len(progs_m), 2)
+            self.assertEqual(progs_m[0]["tasks"][0]["title"], "Run git status")
+            self.assertEqual(progs_m[1]["title"], "1/1 complete")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

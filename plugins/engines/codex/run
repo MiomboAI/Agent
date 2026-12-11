@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 from krill_plugin import (
+    ProgressTracker,
     StreamEmitter,
     emit_progress,
     emit_turn,
@@ -45,6 +46,7 @@ response = ""
 last_error = None
 usage_acc: dict = {}
 stream = StreamEmitter()  # codex reports whole messages only, so this streams per message
+tracker = ProgressTracker(enabled=stream.enabled)
 for ev in run_cli_stream(argv, stdin_text=prompt):
     t = ev.get("type")
     if t in ("error", "turn.failed"):
@@ -54,21 +56,48 @@ for ev in run_cli_stream(argv, stdin_text=prompt):
         emit_progress(f"codex session {sid[:12]}")
     elif t == "turn.completed" and isinstance(ev.get("usage"), dict):
         merge_usage(usage_acc, extract_usage(ev["usage"]))
-    elif t == "item.started":
+    elif t in ("item.started", "item.updated"):
         item = ev.get("item") or {}
-        if item.get("type") == "command_execution" and item.get("command"):
-            emit_progress(f"bash: {item['command']}")
+        itype = item.get("type")
+        iid = str(item.get("id") or "")
+        if itype == "todo_list" and isinstance(item.get("items"), list):
+            tracker.set_plan([
+                (str(it.get("text") or ""), "complete" if it.get("completed") else "pending")
+                for it in item["items"]
+                if isinstance(it, dict)
+            ])
+        elif t == "item.started":
+            if itype == "command_execution" and item.get("command"):
+                emit_progress(f"bash: {item['command']}")
+                tracker.start_tool(iid, "bash", {"command": item["command"]})
+            elif itype == "file_change":
+                tracker.start_tool(iid, "file_change", item)
+            elif itype == "mcp_tool_call":
+                tracker.start_tool(iid, str(item.get("tool") or item.get("server") or "mcp"), item.get("arguments"))
+            elif itype == "web_search":
+                tracker.start_tool(iid, "web_search", {"query": item.get("query") or ""})
     elif t == "item.completed":
         item = ev.get("item") or {}
         itype = item.get("type")
+        iid = str(item.get("id") or "")
         if itype == "agent_message" and isinstance(item.get("text"), str):
             response = item["text"]
             last_error = None
             stream.set(response)
+        elif itype == "todo_list" and isinstance(item.get("items"), list):
+            tracker.set_plan([
+                (str(it.get("text") or ""), "complete" if it.get("completed") else "pending")
+                for it in item["items"]
+                if isinstance(it, dict)
+            ])
         elif itype == "command_execution" and item.get("command"):
             emit_progress(f"bash done (exit={item.get('exit_code')}): {item['command']}")
+            tracker.finish_tool(iid)
         elif itype == "file_change":
             emit_progress(f"file_change: {item.get('changes') or item.get('path') or ''}")
+            tracker.finish_tool(iid)
+        elif itype in ("mcp_tool_call", "web_search"):
+            tracker.finish_tool(iid)
 
 if last_error and not response:
     sys.stderr.write(f"codex error: {last_error[:400]}\n")

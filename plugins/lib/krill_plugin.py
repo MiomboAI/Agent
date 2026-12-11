@@ -742,6 +742,211 @@ def emit_progress(message: str) -> None:
     sys.stderr.flush()
 
 
+_MAX_TASK_TITLE_CHARS = 76
+_MAX_PROGRESS_TASKS = 48
+_SENSITIVE_CMD_MARKERS = ("TOKEN=", "API_KEY=", "SECRET=", "PASSWORD=", "AUTHORIZATION:", "BEARER ")
+
+
+def _compact_task_title(text: str, max_chars: int = _MAX_TASK_TITLE_CHARS) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def _summarize_shell_cmd(raw: str) -> str:
+    first_line = next(
+        (ln.strip() for ln in str(raw or "").splitlines() if ln.strip() and not ln.strip().startswith("#")),
+        "",
+    )
+    cmd = first_line
+    for _ in range(3):
+        if "&&" in cmd:
+            head, rest = cmd.split("&&", 1)
+            h = head.strip()
+            if h.startswith(("cd ", "set ", "export ")):
+                cmd = rest.strip()
+                continue
+        break
+    if "<<" in cmd:
+        cmd = cmd.split("<<", 1)[0].strip()
+    collapsed = " ".join(cmd.split())
+    if not collapsed:
+        return "Run shell command"
+    upper = collapsed.upper()
+    if any(m in upper for m in _SENSITIVE_CMD_MARKERS):
+        prog = next((tok for tok in collapsed.split() if "=" not in tok), "command")
+        return _compact_task_title(f"Run {prog}")
+    first = collapsed.split()[0]
+    if first in ("rg", "grep", "ag", "fd", "find"):
+        return _compact_task_title(f"Search: {collapsed}")
+    if first in ("cat", "head", "tail", "sed", "nl"):
+        return _compact_task_title(f"Read: {collapsed}")
+    return _compact_task_title(f"Run {collapsed}")
+
+
+def summarize_tool_title(tool_name: str, args: Any = None) -> str:
+    """Build a short, human-readable, secret-safe task title from a tool call name and arguments."""
+    name = str(tool_name or "tool").strip() or "tool"
+    low = name.lower()
+    d = args if isinstance(args, dict) else {}
+    desc = d.get("description")
+    if isinstance(desc, str) and desc.strip():
+        return _compact_task_title(desc)
+    if low in ("bash", "shell", "command_execution", "exec", "run_command"):
+        cmd = d.get("command") or d.get("cmd") or ""
+        return _summarize_shell_cmd(str(cmd))
+    if low in ("read", "read_file", "view_image"):
+        p = str(d.get("file_path") or d.get("path") or "").strip()
+        base = Path(p).name if p else ""
+        verb = "Inspect" if low == "view_image" else "Read"
+        return _compact_task_title(f"{verb} {base}" if base else f"{verb} file")
+    if low in ("edit", "write", "edit_file", "write_file", "notebookedit", "file_change"):
+        p = str(d.get("file_path") or d.get("path") or "").strip()
+        if not p and isinstance(d.get("changes"), list) and d["changes"]:
+            first = d["changes"][0]
+            if isinstance(first, dict):
+                p = str(first.get("path") or "")
+            elif isinstance(first, str):
+                p = first
+        base = Path(p).name if p else ""
+        return _compact_task_title(f"Edit {base}" if base else "Edit files")
+    if low in ("grep", "glob", "search", "websearch", "web_search", "find"):
+        q = str(d.get("pattern") or d.get("query") or "").strip()
+        return _compact_task_title(f"Search {q}" if q else f"Run {name}")
+    if low in ("webfetch", "web_fetch"):
+        url = str(d.get("url") or "").strip()
+        if url:
+            from urllib.parse import urlparse
+
+            host = urlparse(url).hostname or url
+            return _compact_task_title(f"Fetch {host}")
+    if low in ("agent", "task", "subagent"):
+        prompt = str(d.get("prompt") or "").strip()
+        return _compact_task_title(f"Subagent: {prompt}" if prompt else "Run subagent")
+    return _compact_task_title(f"Run {name}")
+
+
+def _normalize_task_status(raw: str | None) -> str:
+    low = str(raw or "").strip().lower()
+    if low in ("complete", "completed", "done", "ok", "success", "succeeded"):
+        return "complete"
+    if low in ("error", "failed", "failure"):
+        return "error"
+    if low in ("pending", "todo", "queued"):
+        return "pending"
+    return "in_progress"
+
+
+class ProgressTracker:
+    """Structured live task/plan progress emitter for CLI engine plugins (`KRILL_STREAM=1`).
+
+    Emits `{"progress": {"title": ..., "tasks": [...]}}` JSONL lines on stdout, which the Rust
+    kernel relays cleanly to comms plugins (e.g. Slack native `chat.*Stream` plan cards).
+    """
+
+    def __init__(self, *, enabled: bool | None = None) -> None:
+        self.enabled = (
+            enabled if enabled is not None else os.environ.get("KRILL_STREAM", "").strip() == "1"
+        )
+        self._plan_tasks: list[dict[str, str]] = []
+        self._tool_order: list[str] = []
+        self._tools: dict[str, dict[str, str]] = {}
+        self._seq = 0
+        self._last_payload = ""
+
+    def set_plan(self, items: list[tuple[str, str]]) -> None:
+        """Replace authored plan steps from `[(title, status), ...]` and emit if changed."""
+        if not self.enabled:
+            return
+        plan: list[dict[str, str]] = []
+        for idx, (title, status) in enumerate(items[:_MAX_PROGRESS_TASKS], start=1):
+            clean = _compact_task_title(title)
+            if not clean:
+                continue
+            plan.append({
+                "id": f"plan_{idx}",
+                "title": clean,
+                "status": _normalize_task_status(status),
+            })
+        if plan:
+            self._plan_tasks = plan
+            self._emit()
+
+    def upsert_plan_step(self, step_id: str, title: str | None = None, status: str | None = None) -> None:
+        """Add or update one authored plan step (e.g. Claude `TaskCreate` / `TaskUpdate`)."""
+        if not self.enabled:
+            return
+        sid = f"plan_{step_id}"
+        for entry in self._plan_tasks:
+            if entry["id"] == sid:
+                if title:
+                    entry["title"] = _compact_task_title(title)
+                if status:
+                    entry["status"] = _normalize_task_status(status)
+                self._emit()
+                return
+        if title and len(self._plan_tasks) < _MAX_PROGRESS_TASKS:
+            self._plan_tasks.append({
+                "id": sid,
+                "title": _compact_task_title(title),
+                "status": _normalize_task_status(status or "pending"),
+            })
+            self._emit()
+
+    def start_tool(self, task_id: str | None, tool_name: str, args: Any = None) -> str:
+        """Record a running tool call and emit a progress snapshot (when no authored plan overrides it)."""
+        self._seq += 1
+        tid = str(task_id or "").strip() or f"tool_{self._seq}"
+        if not self.enabled:
+            return tid
+        title = summarize_tool_title(tool_name, args)
+        if tid not in self._tools:
+            if len(self._tool_order) >= _MAX_PROGRESS_TASKS:
+                tid = "tool_overflow"
+            if tid not in self._tools:
+                self._tool_order.append(tid)
+        self._tools[tid] = {"id": tid, "title": title, "status": "in_progress"}
+        if not self._plan_tasks:
+            self._emit()
+        return tid
+
+    def finish_tool(self, task_id: str | None) -> None:
+        """Mark a previously started tool call complete."""
+        if not self.enabled or not task_id:
+            return
+        entry = self._tools.get(str(task_id))
+        if entry is None:
+            return
+        if entry["status"] != "complete":
+            entry["status"] = "complete"
+            if not self._plan_tasks:
+                self._emit()
+
+    def snapshot(self) -> dict[str, Any] | None:
+        tasks = self._plan_tasks if self._plan_tasks else [self._tools[k] for k in self._tool_order]
+        if not tasks:
+            return None
+        done = sum(1 for t in tasks if t["status"] == "complete")
+        total = len(tasks)
+        active = next((t["title"] for t in tasks if t["status"] == "in_progress"), None)
+        if active:
+            title = f"{done}/{total} complete · {active}" if done > 0 else active
+        else:
+            title = f"{done}/{total} complete"
+        return {"title": title, "tasks": tasks}
+
+    def _emit(self) -> None:
+        snap = self.snapshot()
+        if not snap:
+            return
+        line = json.dumps({"progress": snap}, ensure_ascii=False)
+        if line != self._last_payload:
+            self._last_payload = line
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+
 def extract_error_message(obj: Any) -> str | None:
     """Find a human-readable upstream error in one CLI JSON event/result (any engine's shape)."""
     if not isinstance(obj, dict):
@@ -926,6 +1131,34 @@ def run_cli_stream(
         sys.exit(rc or 1)
 
 
+def _record_message_tool_use(
+    tracker: "ProgressTracker",
+    tool_id: str,
+    name: str,
+    inp: dict[str, Any],
+) -> None:
+    low = name.lower()
+    if low == "todowrite" and isinstance(inp.get("todos"), list):
+        items = [
+            (str(t.get("content") or t.get("subject") or ""), str(t.get("status") or "pending"))
+            for t in inp["todos"]
+            if isinstance(t, dict)
+        ]
+        tracker.set_plan(items)
+        return
+    if low == "taskcreate" and inp.get("subject"):
+        tracker.upsert_plan_step(tool_id, str(inp["subject"]), "pending")
+        return
+    if low == "taskupdate" and inp.get("taskId"):
+        tracker.upsert_plan_step(
+            str(inp["taskId"]),
+            str(inp["subject"]) if inp.get("subject") else None,
+            str(inp["status"]) if inp.get("status") else None,
+        )
+        return
+    tracker.start_tool(tool_id, name, inp)
+
+
 def run_messages_stream(
     argv: list[str],
     engine: str,
@@ -934,10 +1167,13 @@ def run_messages_stream(
     stdin_text: str | None = None,
 ) -> tuple[str, str | None, str | None, dict[str, Any] | None]:
     """Run a CLI that emits Anthropic-Messages-style NDJSON (claude `stream-json`, grok
-    `streaming-messages-json`): relay text deltas to `stream`, surface tool progress, and return
-    `(reply_text, session_id, served_model, usage)` from the final `result` event."""
+    `streaming-messages-json`): relay text deltas to `stream`, emit structured tool/plan progress,
+    and return `(reply_text, session_id, served_model, usage)` from the final `result` event."""
     sid: str | None = None
     result_ev: dict[str, Any] | None = None
+    tracker = ProgressTracker(enabled=stream.enabled)
+    pending_blocks: dict[int, dict[str, Any]] = {}
+    recorded_tool_ids: set[str] = set()
     for ev in run_cli_stream(argv, stdin_text=stdin_text):
         if isinstance(ev.get("session_id"), str):
             sid = ev["session_id"]
@@ -947,14 +1183,61 @@ def run_messages_stream(
             stype = se.get("type")
             if stype == "message_start":
                 stream.reset()
-            elif stype == "content_block_delta":
-                delta = se.get("delta") or {}
-                if delta.get("type") == "text_delta":
-                    stream.append(str(delta.get("text") or ""))
+                pending_blocks.clear()
             elif stype == "content_block_start":
+                idx = se.get("index")
                 block = se.get("content_block") or {}
                 if block.get("type") == "tool_use" and block.get("name"):
-                    emit_progress(f"tool: {block['name']}")
+                    tname = str(block["name"])
+                    tid = str(block.get("id") or f"blk_{idx}")
+                    emit_progress(f"tool: {tname}")
+                    if isinstance(idx, int):
+                        pending_blocks[idx] = {
+                            "id": tid,
+                            "name": tname,
+                            "input": block.get("input") if isinstance(block.get("input"), dict) else {},
+                            "parts": [],
+                        }
+            elif stype == "content_block_delta":
+                delta = se.get("delta") or {}
+                dtype = delta.get("type")
+                if dtype == "text_delta":
+                    stream.append(str(delta.get("text") or ""))
+                elif dtype == "input_json_delta":
+                    idx = se.get("index")
+                    if isinstance(idx, int) and idx in pending_blocks:
+                        pending_blocks[idx]["parts"].append(str(delta.get("partial_json") or ""))
+            elif stype == "content_block_stop":
+                idx = se.get("index")
+                blk = pending_blocks.pop(idx, None) if isinstance(idx, int) else None
+                if blk is not None:
+                    raw_json = "".join(blk["parts"]).strip()
+                    inp = blk["input"]
+                    if raw_json:
+                        try:
+                            parsed = json.loads(raw_json)
+                            if isinstance(parsed, dict):
+                                inp = parsed
+                        except json.JSONDecodeError:
+                            pass
+                    recorded_tool_ids.add(blk["id"])
+                    _record_message_tool_use(tracker, blk["id"], blk["name"], inp)
+        elif etype == "assistant":
+            msg = ev.get("message") or {}
+            for block in msg.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name"):
+                    tid = str(block.get("id") or "")
+                    if tid and tid not in recorded_tool_ids:
+                        recorded_tool_ids.add(tid)
+                        inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        _record_message_tool_use(tracker, tid, str(block["name"]), inp)
+        elif etype == "user":
+            msg = ev.get("message") or {}
+            for block in msg.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    tuid = block.get("tool_use_id")
+                    if isinstance(tuid, str) and tuid:
+                        tracker.finish_tool(tuid)
         elif etype == "result":
             result_ev = ev
     if result_ev is None:
