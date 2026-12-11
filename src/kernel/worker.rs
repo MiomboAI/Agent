@@ -8,9 +8,10 @@ use super::reply::{
 use super::usage::merge_thread_usage;
 use crate::engine::{Engine, InterruptMask, ProgressCallback, TurnInterrupt, TurnRequest};
 use crate::store::{
-    iso_utc, next_id, now_ms, write_json_atomic_ephemeral, write_private_atomic, Address, Event,
-    EventKind, EventLog, InboxSpool, Layout, LogDirection, NewMemoryEntry, Outbound, OutboxSpool,
-    SpooledEvent, TaskStatus, ThreadRecord, ThreadStore, TimerStore, TrustTier, TurnProgress,
+    create_private_dirs, iso_utc, next_id, now_ms, write_json_atomic_ephemeral,
+    write_private_atomic, Address, Event, EventKind, EventLog, InboxSpool, Layout, LogDirection,
+    NewMemoryEntry, Outbound, OutboxSpool, SpooledEvent, TaskStatus, ThreadRecord, ThreadStore,
+    TimerStore, TrustTier, TurnProgress,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -528,6 +529,9 @@ impl KernelCore {
             SystemPromptNeed::OnlyIfChanged
         };
         let workdir = resolve_turn_workdir(&self.layout);
+        if workdir == self.layout.workspace_dir() && !workdir.is_dir() {
+            let _ = create_private_dirs(&workdir);
+        }
         let (system, prompt, prompt_hash) =
             self.build_turn_prompts(event, prompt_need, prev_prompt_hash, &workdir, attempt);
         let env = vec![

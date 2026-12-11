@@ -563,6 +563,12 @@ impl Layout {
         self.root.join("state").join("timers")
     }
 
+    /// Default agent workspace directory (`<KRILL_ROOT>/workspace`).
+    #[must_use]
+    pub fn workspace_dir(&self) -> PathBuf {
+        self.root.join("workspace")
+    }
+
     /// Last promotion metadata (`state/last-promote.json`).
     #[must_use]
     pub fn promote_meta_path(&self) -> PathBuf {
@@ -616,7 +622,7 @@ impl Layout {
         None
     }
 
-    /// Resolve the active working directory (`KRILL_WORKDIR` in process env or `.env`, falling back to `KRILL_ROOT`).
+    /// Resolve the active working directory (`KRILL_WORKDIR` in process env or `.env`, falling back to `<KRILL_ROOT>/workspace`).
     #[must_use]
     pub fn resolve_workdir(&self) -> PathBuf {
         match self.resolve_env(&["KRILL_WORKDIR"]) {
@@ -628,7 +634,7 @@ impl Layout {
                     self.root.join(p)
                 }
             }
-            None => self.root.clone(),
+            None => self.workspace_dir(),
         }
     }
 
@@ -659,6 +665,7 @@ impl Layout {
             self.sessions_dir(),
             self.timers_dir(),
             self.memory_dir(),
+            self.workspace_dir(),
         ] {
             create_private_dirs(&dir)?;
         }

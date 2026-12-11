@@ -7,9 +7,9 @@ use krill::engine::{resolve_engine, Engine, EngineMode, MockEngine, TurnInterrup
 use krill::error::{Error, Result};
 use krill::kernel::{run_kernel, KernelExit, EXIT_RELOAD};
 use krill::store::{
-    build_path_with_shim, discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin,
-    next_id, now_ms, parse_env_file, Address, Event, EventKind, InboxSpool, Layout, Outbound,
-    PluginKind, KRILL_ENV_FRESH_VAR,
+    build_path_with_shim, create_private_dirs, discover_plugins, discover_tool_plugins,
+    find_plugin, find_tool_plugin, next_id, now_ms, parse_env_file, Address, Event, EventKind,
+    InboxSpool, Layout, Outbound, PluginKind, KRILL_ENV_FRESH_VAR,
 };
 use serde_json::json;
 use std::fs;
@@ -166,12 +166,10 @@ fn run_turn_cmd(layout: &Layout, args: &[String]) -> Result<ExitCode> {
     }
 
     let engine = ApiEngine::from_env(layout, protocol)?;
-    let workdir = std::env::var("KRILL_WORKDIR")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| layout.root().to_path_buf()));
+    let workdir = layout.resolve_workdir();
+    if workdir == layout.workspace_dir() && !workdir.is_dir() {
+        let _ = create_private_dirs(&workdir);
+    }
     let session_id = std::env::var("KRILL_SESSION_ID")
         .ok()
         .map(|v| v.trim().to_string())
