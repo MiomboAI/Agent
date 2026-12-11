@@ -1,8 +1,8 @@
 //! System prompt assembly, mtime-based caching, skill/MCP indexing, and workdir resolution.
 
 use crate::store::{
-    discover_plugins, discover_tool_plugins, fnv1a_u64, parse_env_file, Layout, PluginInfo,
-    PluginKind,
+    discover_plugins, discover_tool_plugins, fnv1a_u64, host_name, parse_env_file,
+    sanitize_endpoint_url, Layout, PluginInfo, PluginKind,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -42,15 +42,16 @@ impl PromptCache {
         layout: &Layout,
         workdir: &Path,
         surgery: SessionSurgerySupport,
+        engine_info: &Value,
     ) -> (String, u64) {
-        let fp = workspace_prompt_fingerprint(layout, workdir);
+        let fp = workspace_prompt_fingerprint(layout, workdir, engine_info);
         let fresh = self
             .cached_at
             .is_some_and(|at| at.elapsed() < PROMPT_CACHE_TTL);
         if fresh && self.workdir == workdir && self.fingerprint == fp && !self.text.is_empty() {
             return (self.text.clone(), self.hash);
         }
-        let text = assemble_system_prompt(layout, workdir, surgery);
+        let text = assemble_system_prompt(layout, workdir, surgery, engine_info);
         let hash = fnv1a_u64(&text);
         self.cached_at = Some(Instant::now());
         self.workdir = workdir.to_path_buf();
@@ -61,8 +62,10 @@ impl PromptCache {
     }
 }
 
-fn workspace_prompt_fingerprint(layout: &Layout, workdir: &Path) -> u64 {
+fn workspace_prompt_fingerprint(layout: &Layout, workdir: &Path, engine_info: &Value) -> u64 {
     let mut acc = fnv1a_u64(&workdir.display().to_string());
+    acc ^= fnv1a_u64(&engine_info.to_string());
+    acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
     let paths = [
         layout.root().to_path_buf(),
         layout.identity_path(),
@@ -95,6 +98,7 @@ pub(super) fn assemble_system_prompt(
     layout: &Layout,
     workdir: &Path,
     surgery: SessionSurgerySupport,
+    engine_info: &Value,
 ) -> String {
     let mut sys_sections = Vec::new();
     if let Ok(identity) = fs::read_to_string(layout.identity_path()) {
@@ -108,6 +112,7 @@ pub(super) fn assemble_system_prompt(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| compose_default_system_prompt(layout, workdir, surgery));
     sys_sections.push(system.trim().to_string());
+    sys_sections.push(render_runtime_section(layout, workdir, engine_info));
     if let Ok(hot_cache) = fs::read_to_string(layout.memory_cache_path()) {
         let trimmed = hot_cache.trim();
         if !trimmed.is_empty() {
@@ -137,30 +142,102 @@ pub(super) fn assemble_system_prompt(
     sys_sections.join("\n\n")
 }
 
+/// Render an authoritative, cache-stable, secret-safe `[Runtime]` block from live kernel metadata.
+pub(super) fn render_runtime_section(
+    layout: &Layout,
+    workdir: &Path,
+    engine_info: &Value,
+) -> String {
+    let mut line1 = vec![
+        format!(
+            "host={} ({}/{})",
+            host_name(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+        format!("krill={}", env!("CARGO_PKG_VERSION")),
+    ];
+    if let Some(name) = layout.resolve_env(&["KRILL_NAME"]) {
+        line1.push(format!("agent={name}"));
+    }
+    let eng_name = engine_info
+        .get("engine")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let eng_kind = engine_info
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    match (eng_name, eng_kind) {
+        (Some(e), Some(k)) if e != k => line1.push(format!("engine={e} ({k})")),
+        (Some(e), _) => line1.push(format!("engine={e}")),
+        (None, Some(k)) => line1.push(format!("engine={k}")),
+        (None, None) => {}
+    }
+    if let Some(model) = engine_info
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        line1.push(format!("model={model}"));
+    }
+    if let Some(effort) = engine_info
+        .get("effort")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        line1.push(format!("effort={effort}"));
+    }
+    if let Some(tier) = engine_info
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        line1.push(format!("service_tier={tier}"));
+    }
+    if let Some(url) = engine_info
+        .get("api_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        line1.push(format!("api={}", sanitize_endpoint_url(url)));
+    }
+    if let Some(tools) = engine_info.get("tools").and_then(Value::as_array) {
+        let names: Vec<&str> = tools.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            line1.push(format!("tools={}", names.join(",")));
+        }
+    }
+
+    let sub = layout.subagent_config();
+    let sub_str = match sub.get("engine").and_then(Value::as_str) {
+        Some(eng) => {
+            let mut parts = vec![eng.to_string()];
+            if let Some(m) = sub.get("model").and_then(Value::as_str) {
+                parts.push(m.to_string());
+            }
+            if let Some(ef) = sub.get("effort").and_then(Value::as_str) {
+                parts.push(ef.to_string());
+            }
+            parts.join("/")
+        }
+        None => "inherit".to_string(),
+    };
+    let line2 = format!(
+        "root={} · workdir={} · subagents={sub_str}",
+        layout.root().display(),
+        workdir.display()
+    );
+    format!(
+        "[Runtime]\n{}\n{line2}\nTrust [Runtime] and `krill ctl status` as the sole source of truth for your host, harness, engine, model, and effort—never guess them from model weights.",
+        line1.join(" · ")
+    )
+}
+
 /// Resolve the turn working directory: honor `KRILL_WORKDIR` (process env or `<KRILL_ROOT>/.env`),
 /// falling back to `KRILL_ROOT`.
 pub(super) fn resolve_turn_workdir(layout: &Layout) -> PathBuf {
-    let configured = std::env::var("KRILL_WORKDIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            parse_env_file(&layout.env_path())
-                .remove("KRILL_WORKDIR")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
-    match configured {
-        Some(raw) => {
-            let p = PathBuf::from(&raw);
-            if p.is_absolute() {
-                p
-            } else {
-                layout.root().join(p)
-            }
-        }
-        None => layout.root().to_path_buf(),
-    }
+    layout.resolve_workdir()
 }
 
 /// Compose the default system prompt from microkernel primitives plus any `prompt_hint`
@@ -487,6 +564,80 @@ mod tests {
                 PathBuf::from("/tmp/custom-work")
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_introspection_section_is_accurate_secret_safe_and_invalidates_cache() {
+        let dir = std::env::temp_dir().join(format!("krill-rt-introspect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("system.md"), "Custom system prompt.\n").expect("write system.md");
+        fs::write(
+            dir.join(".env"),
+            "KRILL_NAME=linglong\nSUBAGENT_ENGINE=codex\nSUBAGENT_MODEL=gpt-6.2-sol\nSUBAGENT_EFFORT=high\n",
+        )
+        .expect("write .env");
+        let layout = Layout::new(dir.clone());
+        let workdir = Path::new("/tmp/fated-work");
+
+        let info_high = json!({
+            "kind": "api",
+            "engine": "anthropic",
+            "model": "MiniMax-M4",
+            "effort": "high",
+            "api_url": "https://user:topsecret@api.minimax.io/anthropic/v1/messages?api_key=leakme",
+            "tools": ["bash", "view_image"],
+        });
+        let info_max = json!({
+            "kind": "api",
+            "engine": "anthropic",
+            "model": "MiniMax-M4",
+            "effort": "max",
+            "api_url": "https://api.minimax.io/anthropic/v1/messages",
+            "tools": ["bash", "view_image"],
+        });
+
+        let mut cache = PromptCache::default();
+        let (p1, h1) = cache.get_or_build(
+            &layout,
+            workdir,
+            SessionSurgerySupport::Supported,
+            &info_high,
+        );
+        // Always injected even when custom system.md is present, with secret URL parts stripped!
+        assert!(p1.contains("Custom system prompt."));
+        assert!(p1.contains("[Runtime]"));
+        assert!(p1.contains("engine=anthropic (api)"));
+        assert!(p1.contains("model=MiniMax-M4"));
+        assert!(p1.contains("effort=high"));
+        assert!(p1.contains("api=https://api.minimax.io/anthropic/v1/messages"));
+        assert!(!p1.contains("topsecret"));
+        assert!(!p1.contains("leakme"));
+        assert!(p1.contains("tools=bash,view_image"));
+        assert!(p1.contains("workdir=/tmp/fated-work"));
+        if std::env::var("KRILL_NAME")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            assert!(p1.contains("agent=linglong"));
+        }
+        if std::env::var("SUBAGENT_ENGINE")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            assert!(p1.contains("subagents=codex/gpt-6.2-sol/high"));
+        }
+
+        // Changing effort invalidates PromptCache immediately and updates prompt_hash!
+        let (p2, h2) = cache.get_or_build(
+            &layout,
+            workdir,
+            SessionSurgerySupport::Supported,
+            &info_max,
+        );
+        assert_ne!(h1, h2);
+        assert!(p2.contains("effort=max"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

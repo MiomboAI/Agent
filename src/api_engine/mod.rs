@@ -17,7 +17,7 @@ mod wire;
 
 use crate::engine::{Engine, TurnRequest, TurnResult};
 use crate::error::{Error, Result};
-use crate::store::{next_id, Layout};
+use crate::store::{next_id, sanitize_endpoint_url, Layout};
 use serde_json::{json, Value};
 use session::SessionStore;
 use std::fmt;
@@ -377,7 +377,7 @@ impl Engine for ApiEngine {
             },
             "model": self.cfg.model,
             "effort": self.cfg.effort,
-            "api_url": self.cfg.endpoint_url(),
+            "api_url": sanitize_endpoint_url(&self.cfg.endpoint_url()),
             "max_tokens": self.cfg.max_tokens,
             "max_tool_steps": self.cfg.max_tool_steps,
             "turn_timeout_secs": self.cfg.turn_timeout.as_secs(),
