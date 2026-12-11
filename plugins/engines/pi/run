@@ -14,7 +14,7 @@ session_id = cfg["session_id"]
 
 # Skip TUI themes, prompt templates, MCP, and (unless PI_LOAD_SKILLS=1) auto-loaded global
 # skill dumps to cut headless turn latency and input token overhead by ~70%.
-argv = [
+base_argv = [
     cfg["binary"],
     "-p",
     "--mode",
@@ -27,63 +27,84 @@ argv = [
     model,
 ]
 if effort and ":" not in model:
-    argv.extend(["--thinking", effort])
+    base_argv.extend(["--thinking", effort])
 if os.environ.get("PI_LOAD_SKILLS", "").strip().lower() not in ("1", "true", "yes"):
-    argv.append("--no-skills")
-argv.extend(cfg["extra_args"])
-if session_id:
-    argv.extend(["--session", session_id])
-argv.extend(["--", prompt])
+    base_argv.append("--no-skills")
+base_argv.extend(cfg["extra_args"])
 
-sid = session_id
-response = ""
-served = None
-last_error = None
-usage_acc: dict = {}
-stream = StreamEmitter()
-tracker = ProgressTracker(enabled=stream.enabled)
-last_tool_id: str | None = None
-for ev in run_cli_stream(argv):
-    t = ev.get("type")
-    if t == "message_start" and (ev.get("message") or {}).get("role") == "assistant":
-        stream.reset()
-    elif t == "message_update":
-        ame = ev.get("assistantMessageEvent") or {}
-        if ame.get("type") == "text_delta":
-            stream.append(str(ame.get("delta") or ""))
-    if t == "session" and isinstance(ev.get("id"), str):
-        sid = ev["id"]
-        emit_progress(f"pi session {sid[:12]}")
-    elif t == "tool_execution_start":
-        tname = ev.get("toolName") or ev.get("name") or "tool"
-        args = ev.get("args")
-        detail = (args.get("command") or args.get("path") or "") if isinstance(args, dict) else ""
-        emit_progress(f"{tname}: {detail}")
-        last_tool_id = tracker.start_tool(ev.get("toolCallId") or ev.get("id"), str(tname), args)
-    elif t == "tool_execution_end":
-        tracker.finish_tool(ev.get("toolCallId") or ev.get("id") or last_tool_id)
-    elif t == "message_end":
-        msg = ev.get("message") or {}
-        if msg.get("role") == "assistant":
-            blocks = msg.get("content") or []
-            text = "".join(
-                b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
-            )
-            if msg.get("stopReason") == "error":
-                last_error = str(msg.get("errorMessage") or "upstream pi model error")
-            else:
-                if text:
-                    response = text
-                last_error = None
-            if isinstance(msg.get("model"), str):
-                served = msg["model"]
-            if isinstance(msg.get("usage"), dict):
-                merge_usage(usage_acc, extract_usage(msg["usage"]))
+
+def _run_pi_once(session_flag: str | None, sid_arg: str | None) -> tuple[str | None, str, str | None, str | None, dict, str]:
+    argv = list(base_argv)
+    if session_flag and sid_arg:
+        argv.extend([session_flag, sid_arg])
+    argv.extend(["--", prompt])
+
+    cur_sid = sid_arg
+    reply = ""
+    served_model = None
+    err_msg = None
+    usage: dict = {}
+    stream = StreamEmitter()
+    tracker = ProgressTracker(enabled=stream.enabled)
+    last_tool_id: str | None = None
+    err_chunks: list[str] = []
+    for ev in run_cli_stream(argv, stderr_out=err_chunks):
+        t = ev.get("type")
+        if t == "message_start" and (ev.get("message") or {}).get("role") == "assistant":
+            stream.reset()
+        elif t == "message_update":
+            ame = ev.get("assistantMessageEvent") or {}
+            if ame.get("type") == "text_delta":
+                stream.append(str(ame.get("delta") or ""))
+        if t == "session" and isinstance(ev.get("id"), str):
+            cur_sid = ev["id"]
+            emit_progress(f"pi session {cur_sid[:12]}")
+        elif t == "tool_execution_start":
+            tname = ev.get("toolName") or ev.get("name") or "tool"
+            args = ev.get("args")
+            detail = (args.get("command") or args.get("path") or "") if isinstance(args, dict) else ""
+            emit_progress(f"{tname}: {detail}")
+            last_tool_id = tracker.start_tool(ev.get("toolCallId") or ev.get("id"), str(tname), args)
+        elif t == "tool_execution_end":
+            tracker.finish_tool(ev.get("toolCallId") or ev.get("id") or last_tool_id)
+        elif t == "message_end":
+            msg = ev.get("message") or {}
+            if msg.get("role") == "assistant":
+                blocks = msg.get("content") or []
+                text = "".join(
+                    b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                )
+                if msg.get("stopReason") == "error":
+                    err_msg = str(msg.get("errorMessage") or "upstream pi model error")
+                else:
+                    if text:
+                        reply = text
+                    err_msg = None
+                if isinstance(msg.get("model"), str):
+                    served_model = msg["model"]
+                if isinstance(msg.get("usage"), dict):
+                    merge_usage(usage, extract_usage(msg["usage"]))
+    return cur_sid, reply, served_model, err_msg, usage, "".join(err_chunks).strip()
+
+
+sid, response, served, last_error, usage_acc, stderr_text = _run_pi_once(
+    "--session" if session_id else None, session_id
+)
+# When KRILL_WORKDIR changes, `pi --session` exits 0 with a `[y/N]` fork prompt on stderr;
+# automatically fork the session non-interactively into the current workdir with zero history loss.
+low_err = stderr_text.lower()
+if not response and not last_error and session_id and (
+    "different project" in low_err or "fork this session" in low_err
+):
+    emit_progress(f"pi: forking session {session_id[:12]} into current workdir")
+    sid, response, served, last_error, usage_acc, stderr_text = _run_pi_once("--fork", session_id)
 
 if last_error:
     sys.stderr.write(f"pi error: {last_error[:400]}\n")
     sys.exit(1)
 if not response:
+    if stderr_text:
+        sys.stderr.write(stderr_text[-400:] + "\n")
     sys.stderr.write("no assistant reply in pi output\n")
     sys.exit(1)
 emit_turn(response=response, session_id=sid, served_model=served or model, usage=usage_acc or None)

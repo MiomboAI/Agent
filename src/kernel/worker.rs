@@ -3,7 +3,7 @@
 use super::prompt::{resolve_turn_workdir, PromptCache, SessionSurgerySupport};
 use super::reply::{
     failure_notice_signature, is_provider_error_reply, is_reset_command, is_silence_reply,
-    is_transient_rate_limit, strip_think_blocks,
+    is_transient_rate_limit, is_unresumable_session_error, strip_think_blocks,
 };
 use super::usage::merge_thread_usage;
 use crate::engine::{Engine, InterruptMask, ProgressCallback, TurnInterrupt, TurnRequest};
@@ -502,7 +502,22 @@ impl KernelCore {
             }
         };
         let initial_revision = existing.as_ref().map_or(0, |r| r.revision);
-        let session_id = existing.as_ref().and_then(|r| r.session_id.as_deref());
+        let current_engine_name = self
+            .engine
+            .info()
+            .get("engine")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let engine_mismatch = existing
+            .as_ref()
+            .and_then(|r| r.engine.as_deref())
+            .zip(current_engine_name.as_deref())
+            .is_some_and(|(prev, cur)| prev != cur);
+        let session_id = if engine_mismatch {
+            None
+        } else {
+            existing.as_ref().and_then(|r| r.session_id.as_deref())
+        };
         let prev_prompt_hash = existing.as_ref().and_then(|r| r.prompt_hash);
         if let Err(err) = self.event_log.append(NewMemoryEntry {
             addr: &event.addr,
@@ -666,8 +681,37 @@ impl KernelCore {
         let turn_started = Instant::now();
         let mut outcome = self.engine.run_turn(&req);
         // Native engines handle retries safely inside their step loop without re-executing tools.
-        // External CLI plugins receive one cancel-aware transient rate-limit retry only.
+        // External CLI plugins receive stale-session recovery (missing/expired/wrong-workdir
+        // session ID) and one cancel-aware transient rate-limit retry.
         if !self.engine.supports_steer() {
+            if session_id.is_some()
+                && outcome
+                    .as_ref()
+                    .err()
+                    .is_some_and(is_unresumable_session_error)
+            {
+                eprintln!(
+                    "kernel: stale/unresumable CLI session on {}; retrying fresh session",
+                    event.addr
+                );
+                let (fresh_sys, mut fresh_prompt, _) = self.build_turn_prompts(
+                    event,
+                    SystemPromptNeed::Required,
+                    None,
+                    &workdir,
+                    attempt,
+                );
+                fresh_prompt = format!(
+                    "[harness: previous CLI session was unavailable in this workdir; started a fresh session — query `krill ctl memory` if prior thread context is needed]\n{fresh_prompt}"
+                );
+                let fresh_req = TurnRequest {
+                    system: fresh_sys.as_deref(),
+                    prompt: &fresh_prompt,
+                    session_id: None,
+                    ..req
+                };
+                outcome = self.engine.run_turn(&fresh_req);
+            }
             if let Err(ref err) = outcome {
                 if is_transient_rate_limit(err) {
                     eprintln!(
@@ -710,12 +754,7 @@ impl KernelCore {
         let consumed_steers =
             std::mem::take(&mut *steered_paths.lock().expect("steered paths lock poisoned"));
 
-        let engine_name = self
-            .engine
-            .info()
-            .get("engine")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let engine_name = current_engine_name;
         let used_stream_id = stream_emitted.load(Ordering::Relaxed).then_some(stream_id);
         let mut final_progress = stream_state
             .lock()

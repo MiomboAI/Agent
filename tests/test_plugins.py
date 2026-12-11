@@ -4163,6 +4163,46 @@ class TestMigratePlugin(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_pi_engine_auto_forks_cross_project_session(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-pi-fork-"))
+        try:
+            shim = root / "fake-pi.py"
+            shim.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--session' in args:\n"
+                "    sys.stderr.write('Session found in different project: /root/projects/q-agent\\n')\n"
+                "    sys.stderr.write('Fork this session into current directory? [y/N] ')\n"
+                "    sys.exit(0)\n"
+                "if '--fork' in args:\n"
+                "    print(json.dumps({'type': 'session', 'id': 'forked-sid-99'}))\n"
+                "    print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'model': 'qwen4-max', 'content': [{'type': 'text', 'text': 'Forked cleanly!'}]}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            shim.chmod(0o700)
+            env = {
+                **os.environ,
+                "PI_BIN": str(shim),
+                "KRILL_WORKDIR": str(root),
+                "KRILL_SESSION_ID": "old-sid-11",
+                "KRILL_MODEL": "qwen/qwen4-max",
+            }
+            out = subprocess.check_output(
+                [str(REPO / "plugins" / "engines" / "pi" / "run")],
+                input="hello Q",
+                env=env,
+                text=True,
+            )
+            res = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(res["response"], "Forked cleanly!")
+            self.assertEqual(res["session_id"], "forked-sid-99")
+            self.assertEqual(res["served_model"], "qwen4-max")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

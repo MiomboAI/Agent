@@ -1016,6 +1016,7 @@ def run_cli_stream(
     argv: list[str],
     *,
     capture_stderr: bool = False,
+    stderr_out: list[str] | None = None,
     stdin_text: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Run a streaming JSONL engine CLI and yield parsed JSON objects line-by-line in real time.
@@ -1027,13 +1028,14 @@ def run_cli_stream(
     import subprocess
     import threading
 
+    want_err = capture_stderr or stderr_out is not None
     workdir = os.environ.get("KRILL_WORKDIR") or os.getcwd()
     proc = subprocess.Popen(
         argv,
         cwd=workdir,
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE if capture_stderr else None,
+        stderr=subprocess.PIPE if want_err else None,
         text=True,
         bufsize=1,
     )
@@ -1057,7 +1059,7 @@ def run_cli_stream(
     err_tail: collections.deque[str] = collections.deque()
     err_bytes = [0]
     err_thread = None
-    if capture_stderr and proc.stderr is not None:
+    if want_err and proc.stderr is not None:
         def _drain_err() -> None:
             try:
                 while True:
@@ -1123,10 +1125,15 @@ def run_cli_stream(
             in_thread.join(timeout=1.0)
         if err_thread is not None:
             err_thread.join(timeout=1.0)
+            if stderr_out is not None and err_tail:
+                stderr_out.append("".join(err_tail)[-65536:])
     if completed_stream and rc != 0:
         tail = "\n".join(tail_lines)[-500:]
+        err_text = "".join(err_tail)[-65536:].strip()
         if capture_stderr:
-            raise CliStreamError(rc or 1, "".join(err_tail)[-65536:].strip(), tail)
+            raise CliStreamError(rc or 1, err_text, tail)
+        if err_text:
+            sys.stderr.write(err_text + ("\n" if not err_text.endswith("\n") else ""))
         _report_cli_failure(argv, rc, last_error, tail)
         sys.exit(rc or 1)
 
