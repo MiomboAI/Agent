@@ -261,6 +261,13 @@ fn kernel_bootstraps_identity_l0_memory_logs_l2_and_queries_l1_fts5() {
     assert!(!status_raw.contains("super-secret-value-999"));
     let status_json: serde_json::Value = serde_json::from_str(&status_raw).expect("status json");
     assert_eq!(status_json["runtime"]["kind"], "mock");
+    assert!(status_json["host"]["hostname"]
+        .as_str()
+        .is_some_and(|h| !h.is_empty()));
+    assert_eq!(status_json["host"]["os"], std::env::consts::OS);
+    assert_eq!(status_json["host"]["arch"], std::env::consts::ARCH);
+    assert!(status_json["workdir"].as_str().is_some());
+    assert!(status_json["subagents"].is_object());
     assert!(status_json["self_mod"]["binary"].as_str().is_some());
     assert!(status_json["self_mod"]["source_dir"].as_str().is_some());
     assert!(status_json["workspace"]["env_keys"]

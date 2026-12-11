@@ -48,6 +48,24 @@ pub fn signal_pgid(pgid: u32, sig: i32) -> bool {
     unsafe { libc::kill(-raw, sig) == 0 }
 }
 
+/// Return the machine's current hostname via POSIX `gethostname` (never spawns a subprocess).
+#[must_use]
+pub fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid writable storage of length `buf.len()`; we force NUL termination below.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc != 0 {
+        return "unknown".to_string();
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..len]).trim().to_string();
+    if name.is_empty() {
+        "unknown".to_string()
+    } else {
+        name
+    }
+}
+
 /// Kernel-backed directory watcher (`inotify` on Linux, `kqueue` on macOS/BSD, polling fallback elsewhere).
 ///
 /// Allows `run_kernel` to sleep with 0.00% idle CPU while waking in <1 ms on new inbox/reload files.

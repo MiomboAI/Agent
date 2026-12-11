@@ -14,8 +14,9 @@ use self::worker::KernelCore;
 use crate::engine::Engine;
 use crate::error::Result;
 use crate::store::{
-    build_path_with_shim, create_private_dirs, now_ms, replace_symlink_atomic, write_json_atomic,
-    DirWatcher, EventLog, InboxSpool, Layout, OutboxSpool, ThreadStore, TimerStore,
+    build_path_with_shim, create_private_dirs, host_name, now_ms, replace_symlink_atomic,
+    write_json_atomic, DirWatcher, EventLog, InboxSpool, Layout, OutboxSpool, ThreadStore,
+    TimerStore,
 };
 use serde_json::json;
 use std::fs;
@@ -102,10 +103,18 @@ pub fn run_kernel(
         &json!({
             "pid": std::process::id(),
             "version": env!("CARGO_PKG_VERSION"),
+            "name": layout.resolve_env(&["KRILL_NAME"]),
+            "host": {
+                "hostname": host_name(),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+            },
+            "workdir": layout.resolve_workdir(),
             "started_ms": started_ms,
             "binary": core.current_exe(),
             "source_dir": source_dir,
             "runtime": core.engine_info(),
+            "subagents": layout.subagent_config(),
         }),
     )?;
 

@@ -13,11 +13,11 @@ pub(crate) use self::fs::next_seq;
 pub use self::fs::{
     build_fresh_child_env, build_path_with_shim, create_private_dirs, fnv1a_hex, fnv1a_u64,
     is_executable_file, is_safe_identifier, iso_utc, next_id, now_ms, parse_env_file,
-    replace_symlink_atomic, sanitize_session_id, write_json_atomic, write_json_atomic_ephemeral,
-    write_json_compact_atomic, write_private_atomic, write_private_atomic_ephemeral,
-    KRILL_ENV_FRESH_VAR,
+    replace_symlink_atomic, sanitize_endpoint_url, sanitize_session_id, write_json_atomic,
+    write_json_atomic_ephemeral, write_json_compact_atomic, write_private_atomic,
+    write_private_atomic_ephemeral, KRILL_ENV_FRESH_VAR,
 };
-pub use self::os::{is_pid_alive, signal_pgid, signal_pid, DirWatcher};
+pub use self::os::{host_name, is_pid_alive, signal_pgid, signal_pid, DirWatcher};
 pub use self::plugins::{
     discover_plugins, discover_tool_plugins, find_plugin, find_tool_plugin, PluginInfo, PluginKind,
 };
@@ -591,6 +591,55 @@ impl Layout {
             }
         }
         dirs
+    }
+
+    /// Resolve the first non-empty trimmed value from process env, falling back to `<KRILL_ROOT>/.env`.
+    #[must_use]
+    pub fn resolve_env(&self, keys: &[&str]) -> Option<String> {
+        for key in keys {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        let dotenv = parse_env_file(&self.env_path());
+        for key in keys {
+            if let Some(val) = dotenv.get(*key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve the active working directory (`KRILL_WORKDIR` in process env or `.env`, falling back to `KRILL_ROOT`).
+    #[must_use]
+    pub fn resolve_workdir(&self) -> PathBuf {
+        match self.resolve_env(&["KRILL_WORKDIR"]) {
+            Some(raw) => {
+                let p = PathBuf::from(&raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    self.root.join(p)
+                }
+            }
+            None => self.root.clone(),
+        }
+    }
+
+    /// Secret-safe configured subagent defaults (`SUBAGENT_ENGINE`, `SUBAGENT_MODEL`, `SUBAGENT_EFFORT`).
+    #[must_use]
+    pub fn subagent_config(&self) -> serde_json::Value {
+        serde_json::json!({
+            "engine": self.resolve_env(&["SUBAGENT_ENGINE", "KRILL_SUBAGENT_ENGINE"]),
+            "model": self.resolve_env(&["SUBAGENT_MODEL", "KRILL_SUBAGENT_MODEL"]),
+            "effort": self.resolve_env(&["SUBAGENT_EFFORT", "KRILL_SUBAGENT_EFFORT"]),
+        })
     }
 
     /// Create all private (`0700`) runtime and state directories.

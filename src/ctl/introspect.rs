@@ -4,8 +4,8 @@ use super::next_flag_value;
 use super::ops::collect_declared_config_files_from;
 use crate::error::{Error, Result};
 use crate::store::{
-    create_private_dirs, discover_plugins, discover_tool_plugins, is_pid_alive, next_id, now_ms,
-    parse_env_file, write_json_atomic, Address, EventLog, InboxSpool, Layout, PluginKind,
+    create_private_dirs, discover_plugins, discover_tool_plugins, host_name, is_pid_alive, next_id,
+    now_ms, parse_env_file, write_json_atomic, Address, EventLog, InboxSpool, Layout, PluginKind,
     ThreadRecord, ThreadStore, TimerStore,
 };
 use serde_json::{json, Value};
@@ -37,6 +37,25 @@ pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value
     let runtime = ready
         .and_then(|v| v.get("runtime").cloned())
         .unwrap_or(Value::Null);
+    let name = ready
+        .and_then(|v| v.get("name").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| layout.resolve_env(&["KRILL_NAME"]));
+    let host = ready
+        .and_then(|v| v.get("host").cloned())
+        .unwrap_or_else(|| {
+            json!({
+                "hostname": host_name(),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+            })
+        });
+    let workdir = ready
+        .and_then(|v| v.get("workdir").cloned())
+        .unwrap_or_else(|| json!(layout.resolve_workdir()));
+    let subagents = ready
+        .and_then(|v| v.get("subagents").cloned())
+        .unwrap_or_else(|| layout.subagent_config());
     let binary = ready
         .and_then(|v| v.get("binary").and_then(Value::as_str))
         .map(str::to_string)
@@ -110,11 +129,15 @@ pub(super) fn status_value(layout: &Layout, current_addr: Option<&str>) -> Value
     json!({
         "running": pid.is_some(),
         "version": version,
+        "name": name,
+        "host": host,
         "pid": pid,
         "started_ms": started_ms,
         "uptime_ms": uptime_ms,
         "root": layout.root(),
+        "workdir": workdir,
         "runtime": runtime,
+        "subagents": subagents,
         "last_served_model": last_served_model,
         "current_addr": current_addr,
         "active_turns": active_turns,

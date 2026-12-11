@@ -425,6 +425,20 @@ pub(super) fn list_sorted_json(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Strip any embedded userinfo, query string, or fragment from an endpoint URL for safe logging/introspection.
+#[must_use]
+pub fn sanitize_endpoint_url(raw: &str) -> String {
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let Some((scheme, rest)) = no_query.split_once("://") else {
+        return no_query.to_string();
+    };
+    let slash = rest.find('/').unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(slash);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    format!("{scheme}://{host_port}{tail}")
+}
+
 /// Sanitize an identifier for safe inclusion in spool filenames.
 pub(super) fn sanitize_stem(id: &str) -> String {
     let s: String = id

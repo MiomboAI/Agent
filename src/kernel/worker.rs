@@ -908,11 +908,12 @@ impl KernelCore {
         } else {
             SessionSurgerySupport::ResetOnly
         };
+        let engine_info = self.engine.info();
         let (assembled_system, prompt_hash) = self
             .prompt_cache
             .lock()
             .expect("prompt cache lock poisoned")
-            .get_or_build(&self.layout, workdir, surgery);
+            .get_or_build(&self.layout, workdir, surgery, &engine_info);
         let changed = prev_prompt_hash.is_some_and(|h| h != prompt_hash);
         let system =
             if (need == SystemPromptNeed::Required || changed) && !assembled_system.is_empty() {
@@ -934,7 +935,7 @@ impl KernelCore {
             iso_utc(event.ts_ms)
         );
         if changed && need == SystemPromptNeed::OnlyIfChanged {
-            header.push_str("\n[harness: identity/system/memory updated on disk]");
+            header.push_str("\n[harness: identity/system/runtime/memory updated]");
         }
         if attempt > 1 {
             header.push_str(&format!(
