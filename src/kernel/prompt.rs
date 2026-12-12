@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_HOT_MEMORY_CHARS: usize = 8_000;
+const MAX_AGENTS_MD_CHARS: usize = 8_000;
 const PROMPT_CACHE_TTL: Duration = Duration::from_secs(2);
 
 const DEFAULT_SYSTEM_PROMPT_BASE: &str = "\
@@ -84,6 +85,11 @@ fn workspace_prompt_fingerprint(layout: &Layout, workdir: &Path, engine_info: &V
             paths.push(skill_dir);
         }
     }
+    for agents_md in agents_md_candidates(workdir) {
+        if !paths.contains(&agents_md) {
+            paths.push(agents_md);
+        }
+    }
     for path in paths {
         let stamp = fs::metadata(&path)
             .map(|m| {
@@ -119,6 +125,9 @@ pub(super) fn assemble_system_prompt(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| compose_default_system_prompt(layout, workdir, surgery));
     sys_sections.push(system.trim().to_string());
+    if let Some(agents_md) = discover_agents_md_section(layout, workdir, engine_info) {
+        sys_sections.push(agents_md);
+    }
     sys_sections.push(render_runtime_section(layout, workdir, engine_info));
     if let Ok(hot_cache) = fs::read_to_string(layout.memory_cache_path()) {
         let trimmed = hot_cache.trim();
@@ -484,6 +493,91 @@ pub(super) fn discover_skills_index(layout: &Layout, workdir: &Path) -> Option<S
     ))
 }
 
+/// Candidate `AGENTS.md` files (outer host `$HOME/AGENTS.md` then `<workdir>/AGENTS.md`),
+/// deduplicated by canonical path.
+fn agents_md_candidates(workdir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_if_file = |p: PathBuf| {
+        if !p.is_file() {
+            return;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(canon) {
+            out.push(p);
+        }
+    };
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            push_if_file(PathBuf::from(trimmed).join("AGENTS.md"));
+        }
+    }
+    push_if_file(workdir.join("AGENTS.md"));
+    out
+}
+
+/// Auto-load host and workspace `AGENTS.md` instructions for engines that do not natively
+/// discover `AGENTS.md` (e.g., native API engines, `grok`, `pi`, `muse`, `kimi`).
+/// Skipped for engines declaring `"loads_agents_md": true`, mock engines, or `KRILL_NO_AGENTS_MD=1`.
+pub(super) fn discover_agents_md_section(
+    layout: &Layout,
+    workdir: &Path,
+    engine_info: &Value,
+) -> Option<String> {
+    if engine_info
+        .get("loads_agents_md")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if engine_info.get("kind").and_then(Value::as_str) == Some("mock") {
+        return None;
+    }
+    if layout
+        .resolve_env(&["KRILL_NO_AGENTS_MD"])
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return None;
+    }
+    render_agents_md_paths(&agents_md_candidates(workdir), MAX_AGENTS_MD_CHARS)
+}
+
+fn render_agents_md_paths(paths: &[PathBuf], max_chars: usize) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    for p in paths {
+        let Ok(raw) = fs::read_to_string(p) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            blocks.push(format!("# {}\n{trimmed}", p.display()));
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let combined = blocks.join("\n\n");
+    let mut body = String::new();
+    let mut truncated = false;
+    for (idx, ch) in combined.chars().enumerate() {
+        if idx >= max_chars {
+            truncated = true;
+            break;
+        }
+        body.push(ch);
+    }
+    let suffix = if truncated {
+        "\n…(truncated; read the full AGENTS.md on disk if needed)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "[Host & Workspace Instructions (AGENTS.md)]\n{body}{suffix}"
+    ))
+}
+
 /// Scan `<KRILL_ROOT>/mcp.json` / `.mcp.json` into a secret-safe server name index.
 pub(super) fn discover_mcps_index(layout: &Layout) -> Option<String> {
     let mut names: Vec<String> = Vec::new();
@@ -758,6 +852,48 @@ mod tests {
         assert!(idx.contains("- direct-skill: Workdir direct skill"));
         assert!(idx.contains("- repo-only-skill: Repo canonical workflow"));
         assert!(idx.contains("sample-repo/.agents/skills/repo-only-skill/SKILL.md"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agents_md_auto_loads_for_non_native_engines_and_skips_engines_that_load_it() {
+        let dir = std::env::temp_dir().join(format!("krill-agents-md-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root_dir = dir.join("agent");
+        let work_dir = root_dir.join("workspace");
+        fs::create_dir_all(&work_dir).expect("mkdir workdir");
+        fs::write(
+            work_dir.join("AGENTS.md"),
+            "## Standing Rules\nNever run banned suites.\n",
+        )
+        .expect("write workspace AGENTS.md");
+        let layout = Layout::new(root_dir.clone());
+
+        // Native API engine (loads_agents_md omitted/false) receives workspace AGENTS.md.
+        let api_info = json!({ "kind": "api", "engine": "anthropic", "model": "MiniMax-M4" });
+        let sec = discover_agents_md_section(&layout, &work_dir, &api_info)
+            .expect("expected AGENTS.md section for api engine");
+        assert!(sec.contains("[Host & Workspace Instructions (AGENTS.md)]"));
+        assert!(sec.contains("Never run banned suites."));
+
+        // Codex/Claude/Agy engines declaring loads_agents_md=true skip duplicate injection.
+        let codex_info = json!({ "kind": "plugin", "engine": "codex", "loads_agents_md": true });
+        assert!(discover_agents_md_section(&layout, &work_dir, &codex_info).is_none());
+
+        // Mock engine skips host AGENTS.md for deterministic tests.
+        let mock_info = json!({ "kind": "mock", "engine": "mock" });
+        assert!(discover_agents_md_section(&layout, &work_dir, &mock_info).is_none());
+
+        // Truncation cap protects context budget cleanly.
+        let big = work_dir.join("BIG.md");
+        fs::write(&big, "x".repeat(500)).expect("write big");
+        let capped = render_agents_md_paths(&[big], 120).expect("capped section");
+        assert!(capped.contains("…(truncated;"));
+
+        // KRILL_NO_AGENTS_MD=1 opts out cleanly.
+        fs::write(root_dir.join(".env"), "KRILL_NO_AGENTS_MD=1\n").expect("write .env");
+        assert!(discover_agents_md_section(&layout, &work_dir, &api_info).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

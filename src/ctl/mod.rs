@@ -52,6 +52,11 @@ pub fn dispatch_ctl(
         let tools = discover_tool_plugins(layout);
         return Err(Error::invalid_input(ctl_usage(&tools)));
     };
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        if let Some(help) = builtin_help(cmd.as_str()) {
+            return Ok(CtlDispatch::InProcess(help.to_string()));
+        }
+    }
     match cmd.as_str() {
         "-h" | "--help" | "help" => {
             let tools = discover_tool_plugins(layout);
@@ -99,6 +104,9 @@ pub fn dispatch_ctl(
             &ops::event_value(layout, rest, default_agent_addr)?,
         )?)),
         "reload" => {
+            if !rest.is_empty() {
+                return Err(Error::invalid_input("usage: krill ctl reload"));
+            }
             ops::trigger_reload(layout)?;
             Ok(CtlDispatch::InProcess(serde_json::to_string_pretty(
                 &json!({ "reloading": true }),
@@ -317,4 +325,63 @@ fn ctl_usage(tools: &[PluginInfo]) -> String {
         }
     }
     out
+}
+
+fn builtin_help(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "status" => "usage: krill ctl status\n\nShow live self-introspection, active turns, daemons & plugins.",
+        "daemons" => "usage: krill ctl daemons\n\nShow Layer 0 supervised daemons, PIDs, restarts & log paths.",
+        "sessions" => "usage: krill ctl sessions [--active] [--limit N]\n\nList active & recent sessions with token/cache telemetry.",
+        "session" => "usage: krill ctl session <addr|session_id> [--tail N] | reset <addr> | compact <addr> <summary...> | fork <src> <dst>",
+        "check" => "usage: krill ctl check [--binary <path>] [--skip-plugins]\n\nVerify binary selftest, Python plugins & JSON configs.",
+        "wake" => "usage: krill ctl wake <delay_secs> <prompt...> [--addr <addr>] [--every <secs>]",
+        "timers" => "usage: krill ctl timers\n\nList pending scheduled wake-ups.",
+        "cancel-timer" => "usage: krill ctl cancel-timer <id>\n\nCancel a pending scheduled wake-up.",
+        "cancel" => "usage: krill ctl cancel [addr]\n\nCancel an in-flight turn cleanly between tool steps.",
+        "restart" => "usage: krill ctl restart <daemon|all>\n\nHot-restart a Layer 0 supervised daemon (or all daemons).",
+        "event" => "usage: krill ctl event --text <text> [--addr <addr>] [--sender S] [--trust owner|lead|peer|external] [--kind signal|message]",
+        "reload" => "usage: krill ctl reload\n\nTrigger graceful kernel reload after in-flight turns drain (re-reads .env under Layer 0).",
+        "promote" => "usage: krill ctl promote <binary> [--addr <addr>] [--note <text>] [--skip-selftest] [--skip-plugins] [--no-reload]",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctl_reload_help_and_unknown_args_never_trigger_live_reload() {
+        let dir = std::env::temp_dir().join(format!("krill-ctl-help-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let layout = Layout::new(dir.clone());
+
+        let help = dispatch_ctl(&layout, &["reload".into(), "--help".into()], None)
+            .expect("reload --help should succeed");
+        match help {
+            CtlDispatch::InProcess(txt) => assert!(txt.contains("usage: krill ctl reload")),
+            CtlDispatch::Plugin { .. } => panic!("expected in-process help"),
+        }
+        assert!(
+            !layout.reload_path().exists(),
+            "reload --help must not write run/reload"
+        );
+
+        let err = dispatch_ctl(&layout, &["reload".into(), "--bogus".into()], None);
+        assert!(err.is_err(), "reload --bogus must be rejected");
+        assert!(
+            !layout.reload_path().exists(),
+            "reload --bogus must not write run/reload"
+        );
+
+        let ok = dispatch_ctl(&layout, &["reload".into()], None).expect("bare reload works");
+        match ok {
+            CtlDispatch::InProcess(txt) => assert!(txt.contains("\"reloading\": true")),
+            CtlDispatch::Plugin { .. } => panic!("expected in-process reload"),
+        }
+        assert!(layout.reload_path().exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
