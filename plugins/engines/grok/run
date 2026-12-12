@@ -16,7 +16,7 @@ session_id = cfg["session_id"]
 # `streaming-messages-json` + `--include-partial-messages` emits Anthropic-Messages-style NDJSON with
 # live text deltas; `--prompt-file` avoids argv E2BIG on large prompts.
 with prompt_file(prompt) as pfile:
-    argv = [cfg["binary"], "--always-approve"]
+    argv = [cfg["binary"], "--always-approve", "--no-memory"]
     if session_id:
         argv.extend(["--resume", session_id])
     argv.extend([

@@ -298,6 +298,10 @@ pub(super) struct RequestOptions {
     pub(super) use_max_completion_tokens: bool,
     /// Include configured reasoning effort (`reasoning_effort` / `output_config.effort`).
     pub(super) send_effort: bool,
+    /// Pair Anthropic `output_config.effort` with `thinking: { "type": "adaptive" }` (auto-downgraded on 400/422).
+    pub(super) send_adaptive_thinking: bool,
+    /// Optional per-call `max_tokens` cap override (used on 400/422 fallback for endpoints below 32k).
+    pub(super) max_tokens_override: Option<u32>,
 }
 
 /// Build the wire JSON body for either OpenAI Chat Completions or Anthropic Messages.
@@ -365,9 +369,13 @@ pub(super) fn build_request_body(
                 messages.iter().map(strip_images_in_value).collect()
             };
             apply_anthropic_cache_breakpoint(&mut wire_messages);
+            let max_tokens = opts
+                .max_tokens_override
+                .or(cfg.max_tokens)
+                .unwrap_or(super::DEFAULT_ANTHROPIC_MAX_TOKENS);
             let mut body = json!({
                 "model": cfg.model,
-                "max_tokens": cfg.max_tokens.unwrap_or(super::DEFAULT_ANTHROPIC_MAX_TOKENS),
+                "max_tokens": max_tokens,
                 "messages": wire_messages,
                 "stream": true,
             });
@@ -394,6 +402,9 @@ pub(super) fn build_request_body(
                 }
                 if opts.send_effort {
                     if let Some(ref eff) = cfg.effort {
+                        if opts.send_adaptive_thinking {
+                            obj.insert("thinking".into(), json!({ "type": "adaptive" }));
+                        }
                         obj.insert("output_config".into(), json!({ "effort": eff }));
                     }
                 }

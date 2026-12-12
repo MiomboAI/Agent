@@ -31,7 +31,10 @@ const DEFAULT_OPENAI_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com/v1";
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5";
 /// Default completion token cap for Anthropic Messages API (which requires `max_tokens`).
-pub(super) const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 16_384;
+/// Sized at 32,768 because adaptive thinking tokens share the `max_tokens` output ceiling;
+/// endpoints with a lower cap automatically fall back to `FALLBACK_ANTHROPIC_MAX_TOKENS` on 400/422.
+pub(super) const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 32_768;
+pub(super) const FALLBACK_ANTHROPIC_MAX_TOKENS: u32 = 16_384;
 const DEFAULT_MAX_TOOL_STEPS: usize = 120;
 /// Default stored session history character budget (~100k tokens at ~4 chars/token).
 const DEFAULT_MAX_HISTORY_CHARS: usize = 400_000;
@@ -294,6 +297,8 @@ pub struct ApiEngine {
     vision_supported: AtomicBool,
     use_max_completion_tokens: AtomicBool,
     effort_supported: AtomicBool,
+    adaptive_thinking_supported: AtomicBool,
+    anthropic_max_tokens_fallback: AtomicBool,
     tool_choice_none_supported: AtomicBool,
 }
 
@@ -337,6 +342,8 @@ impl ApiEngine {
             vision_supported: AtomicBool::new(true),
             use_max_completion_tokens: AtomicBool::new(false),
             effort_supported: AtomicBool::new(true),
+            adaptive_thinking_supported: AtomicBool::new(true),
+            anthropic_max_tokens_fallback: AtomicBool::new(false),
             tool_choice_none_supported: AtomicBool::new(true),
         }
     }
@@ -429,6 +436,8 @@ impl Engine for ApiEngine {
             vision_supported: &self.vision_supported,
             use_max_completion_tokens: &self.use_max_completion_tokens,
             effort_supported: &self.effort_supported,
+            adaptive_thinking_supported: &self.adaptive_thinking_supported,
+            anthropic_max_tokens_fallback: &self.anthropic_max_tokens_fallback,
             tool_choice_none_supported: &self.tool_choice_none_supported,
         };
         let run_res = run_unified_turn(&rt, &session_id, &mut session, active_turn_start, req);
@@ -672,6 +681,8 @@ mod tests {
                 send_images: true,
                 use_max_completion_tokens: false,
                 send_effort: true,
+                send_adaptive_thinking: true,
+                max_tokens_override: None,
             },
         );
         let wire_off = body_off["messages"].as_array().expect("messages");
@@ -691,6 +702,8 @@ mod tests {
                 send_images: true,
                 use_max_completion_tokens: false,
                 send_effort: true,
+                send_adaptive_thinking: true,
+                max_tokens_override: None,
             },
         );
         let wire_turn = body_turn["messages"].as_array().expect("messages");

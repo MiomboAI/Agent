@@ -313,6 +313,7 @@ fn anthropic_sse_sends_prompt_caching_streams_deltas_and_runs_bash_tool() {
                 .iter()
                 .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
             assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+            assert_eq!(body["thinking"]["type"], "adaptive");
             assert_eq!(body["output_config"]["effort"], "high");
             assert_eq!(
                 body["tools"]
@@ -2732,5 +2733,82 @@ fn api_engine_honors_per_turn_effort_model_and_ephemeral_session() {
         "ephemeral turn must leave zero session files on disk: {session_files:?}"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn anthropic_auto_downgrades_adaptive_thinking_and_max_tokens_on_http_400() {
+    let dir = temp_dir("anthropic-adaptive-fallback");
+    let layout = Layout::new(dir.clone());
+    layout.ensure_dirs().expect("dirs");
+
+    let step = Arc::new(Mutex::new(0usize));
+    let step_bg = Arc::clone(&step);
+
+    let (base_url, recorded, server) = spawn_mock_http(
+        3,
+        Box::new(move |_path, _headers, body| {
+            let mut n = step_bg.lock().expect("step");
+            *n += 1;
+            match *n {
+                1 => {
+                    assert_eq!(body["thinking"]["type"], "adaptive");
+                    assert_eq!(body["output_config"]["effort"], "medium");
+                    assert_eq!(body["max_tokens"], 32_768);
+                    MockReply::Status(
+                        400,
+                        json!({"type": "error", "error": {"type": "invalid_request_error", "message": "thinking adaptive is not supported by this model"}}),
+                    )
+                }
+                2 => {
+                    assert!(body.get("thinking").is_none());
+                    assert_eq!(body["output_config"]["effort"], "medium");
+                    assert_eq!(body["max_tokens"], 32_768);
+                    MockReply::Status(
+                        400,
+                        json!({"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: 32768 > 16384 limit"}}),
+                    )
+                }
+                _ => {
+                    assert!(body.get("thinking").is_none());
+                    assert_eq!(body["output_config"]["effort"], "medium");
+                    assert_eq!(body["max_tokens"], 16_384);
+                    MockReply::Json(json!({
+                        "model": "claude-legacy",
+                        "stop_reason": "end_turn",
+                        "content": [{ "type": "text", "text": "FALLBACK_OK" }],
+                        "usage": { "input_tokens": 10, "output_tokens": 4 }
+                    }))
+                }
+            }
+        }),
+    );
+
+    let mut cfg = ApiConfig::new(
+        ApiProtocol::Anthropic,
+        base_url,
+        "test-key",
+        "claude-legacy",
+        layout.clone(),
+    );
+    cfg.effort = Some("medium".into());
+    let engine = ApiEngine::new(cfg);
+
+    let res = engine
+        .run_turn(&TurnRequest {
+            system: Some("Sys"),
+            prompt: "hi",
+            session_id: Some("s-fallback"),
+            workdir: &dir,
+            env: &[],
+            on_delta: None,
+            on_progress: None,
+            poll_interrupt: None,
+        })
+        .expect("turn should recover via 400 fallback");
+    server.join().expect("server");
+
+    assert_eq!(res.response, "FALLBACK_OK");
+    assert_eq!(recorded.lock().expect("rec").len(), 3);
     let _ = fs::remove_dir_all(&dir);
 }
