@@ -45,6 +45,7 @@ from slack_lib import (
     SlackStreamSession,
     failure_banner_signature,
     is_silence_text,
+    load_participated_threads,
     parse_bot_allowlist,
     parse_slack_addr,
     route_slack_event,
@@ -59,6 +60,7 @@ LEASE_INTERVAL = 300.0
 STATUS_POLL_SECS = 0.5
 FAILURE_COOLDOWN_SECS = 300.0
 DEDUP_CAP = 512
+MAX_PARTICIPATED_THREADS = 4096
 MAX_OUTBOX_ATTEMPTS = 10
 OUTBOX_MAX_BACKOFF_SECS = 60.0
 
@@ -94,6 +96,23 @@ def main() -> None:
     user_cache.refresh_bulk()
     status_disabled = os.environ.get("SLACK_DISABLE_STATUS", "").strip().lower() in ("1", "true", "yes")
     worker_cards_disabled = os.environ.get("SLACK_DISABLE_WORKER_CARDS", "").strip().lower() in ("1", "true", "yes")
+    follow_threads = os.environ.get("SLACK_FOLLOW_THREADS", "1").strip().lower() not in ("0", "false", "no", "off")
+    threads_lock = threading.Lock()
+    participated_threads: collections.OrderedDict[tuple[str, str], None] = collections.OrderedDict()
+    if follow_threads:
+        for pair in load_participated_threads(root, max_threads=MAX_PARTICIPATED_THREADS):
+            participated_threads[pair] = None
+
+    def _remember_thread(channel: str, thread_ts: str | None) -> None:
+        if not follow_threads or not channel or not thread_ts or channel.startswith("D"):
+            return
+        pair = (channel, thread_ts)
+        with threads_lock:
+            participated_threads[pair] = None
+            participated_threads.move_to_end(pair)
+            while len(participated_threads) > MAX_PARTICIPATED_THREADS:
+                participated_threads.popitem(last=False)
+
     print(f"slack plugin authenticated as {bot_user_id}", file=sys.stderr, flush=True)
 
     stop = threading.Event()
@@ -174,6 +193,8 @@ def main() -> None:
                         continue
                     try:
                         target = parse_slack_addr(addr, bridge_channel)
+                        if target.thread_ts and not target.channel.startswith("D"):
+                            _remember_thread(target.channel, target.thread_ts)
                         text = str(msg.get("text") or "")
                         if msg.get("reply_to_bot"):
                             text = strip_allowlisted_bot_mentions(text, bot_allowlist)
@@ -450,6 +471,11 @@ def main() -> None:
 
             inner = envelope_payload.get("event")
             if isinstance(inner, dict):
+                if follow_threads:
+                    with threads_lock:
+                        known_threads: set[tuple[str, str]] | None = set(participated_threads.keys())
+                else:
+                    known_threads = None
                 routed = route_slack_event(
                     inner,
                     bot_user_id,
@@ -457,10 +483,14 @@ def main() -> None:
                     bot_allowlist,
                     owner_ids=owner_ids,
                     owner_only=owner_only,
+                    participated_threads=known_threads,
                 )
                 if routed is None:
                     return
                 norm, ch, ts = routed
+                if not ch.startswith("D") and not norm.get("ambient"):
+                    raw_tts_mem = inner.get("thread_ts")
+                    _remember_thread(ch, raw_tts_mem if isinstance(raw_tts_mem, str) and raw_tts_mem else ts)
                 key = (ch, ts)
                 with dedup_lock:
                     if key in dedup_set or key in dedup_in_flight:
