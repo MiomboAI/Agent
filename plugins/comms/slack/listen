@@ -51,6 +51,7 @@ from slack_lib import (
     strip_allowlisted_bot_mentions,
 )
 from status import SlackStatusManager
+from worker_cards import SlackWorkerCardManager
 
 PING_INTERVAL = 30.0
 READ_DEADLINE = 60.0
@@ -92,6 +93,7 @@ def main() -> None:
     user_cache = SlackUserCache(api)
     user_cache.refresh_bulk()
     status_disabled = os.environ.get("SLACK_DISABLE_STATUS", "").strip().lower() in ("1", "true", "yes")
+    worker_cards_disabled = os.environ.get("SLACK_DISABLE_WORKER_CARDS", "").strip().lower() in ("1", "true", "yes")
     print(f"slack plugin authenticated as {bot_user_id}", file=sys.stderr, flush=True)
 
     stop = threading.Event()
@@ -112,6 +114,14 @@ def main() -> None:
     )
     if status_disabled:
         status_mgr.disabled = True
+    worker_cards = SlackWorkerCardManager(
+        root,
+        api,
+        bridge_channel=bridge_channel,
+        on_card_posted=lambda a: status_mgr.on_partial_post(a, has_progress=True, posted_new_message=True),
+    )
+    if worker_cards_disabled:
+        worker_cards.disabled = True
 
     def _handle_stop(*_args: object) -> None:
         stop.set()
@@ -290,17 +300,20 @@ def main() -> None:
     outbox_thread.start()
 
     def status_loop() -> None:
-        """Mirror in-flight turns & running workers to Slack persona thread status."""
-        if status_disabled:
+        """Mirror in-flight turns & running workers to Slack worker progress cards and persona status."""
+        if status_disabled and worker_cards_disabled:
             status_watcher.close()
             return
         try:
-            while not stop.is_set() and not status_mgr.disabled:
-                status_mgr.reconcile()
+            while not stop.is_set() and not (status_mgr.disabled and worker_cards.disabled):
+                if not worker_cards.disabled:
+                    worker_cards.reconcile()
+                if not status_mgr.disabled:
+                    status_mgr.reconcile()
                 if status_watcher.backend == "fallback":
                     wait_s = STATUS_POLL_SECS
                 else:
-                    wait_s = 2.0 if status_mgr.has_active_work else 5.0
+                    wait_s = 2.0 if (status_mgr.has_active_work or worker_cards.has_active_workers) else 5.0
                 status_watcher.wait(timeout=wait_s)
         finally:
             status_mgr.clear_all()

@@ -30,6 +30,7 @@ sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
 
 import slack_lib  # noqa: E402
 import status as slack_status  # noqa: E402
+import worker_cards as slack_worker_cards  # noqa: E402
 
 
 class TestSlackRichFormattingAndRouting(unittest.TestCase):
@@ -4482,6 +4483,176 @@ class TestSlackStatusManager(unittest.TestCase):
             bad_mgr.on_inbound("slack:dm:D5", "D5", "500.1", now=70.0)
             bad_mgr.reconcile(active_turns=[], worker_counts={}, now=70.1)
             self.assertTrue(bad_mgr.disabled)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class _FakeWorkerCardApi:
+    def __init__(self, *, reject_plan_blocks: bool = False) -> None:
+        self.calls: list[dict] = []
+        self.reject_plan_blocks = reject_plan_blocks
+        self._seq = 0
+
+    def post_rich(self, target, text: str = "", *, blocks=None, attachments=None) -> dict:
+        if self.reject_plan_blocks and blocks:
+            raise slack_lib.SlackApiError("chat.postMessage failed: invalid_blocks", code="invalid_blocks", permanent=True)
+        self._seq += 1
+        ts = f"1700.{self._seq}"
+        self.calls.append({"op": "post", "channel": target.channel, "thread_ts": target.thread_ts, "text": text, "blocks": blocks, "ts": ts})
+        return {"posted": True, "ts": ts, "channel": target.channel}
+
+    def update_message(self, channel: str, ts: str, text: str = "", *, blocks=None, attachments=None) -> dict:
+        if self.reject_plan_blocks and blocks:
+            raise slack_lib.SlackApiError("chat.update failed: invalid_blocks", code="invalid_blocks", permanent=True)
+        self.calls.append({"op": "update", "channel": channel, "ts": ts, "text": text, "blocks": blocks})
+        return {"updated": True, "ts": ts, "channel": channel}
+
+
+class TestSlackWorkerCardManager(unittest.TestCase):
+    def _write_worker(self, root: Path, name: str, meta: dict) -> Path:
+        wdir = root / "state" / "workers" / name
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return wdir
+
+    def test_worker_batch_lifecycle_plan_blocks_redaction_and_second_batch(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-wcard-life-"))
+        try:
+            # Pre-existing finished worker on startup must NOT trigger a stale replay card.
+            self._write_worker(root, "old-done", {
+                "name": "old-done", "engine": "shell", "status": "completed",
+                "pid": os.getpid(), "notify_addr": "slack:channel:C1:900.1", "started_ms": 1000, "duration_ms": 5000,
+            })
+            api = _FakeWorkerCardApi()
+            posted_addrs: list[str] = []
+            mgr = slack_worker_cards.SlackWorkerCardManager(
+                root,
+                api,
+                on_card_posted=posted_addrs.append,
+                min_show_delay_secs=0.0,
+                min_update_interval_secs=2.0,
+            )
+            mgr.reconcile(now_mono=10.0, now_ms=10_000)
+            self.assertEqual(api.calls, [])
+
+            # Spawn 2 parallel workers with a secret in last_activity -> single live plan card posted, secret redacted!
+            self._write_worker(root, "audit-sql", {
+                "name": "audit-sql", "engine": "codex", "model": "gpt-6.2-astra", "status": "running",
+                "pid": os.getpid(), "notify_addr": "slack:channel:C1:900.1", "started_ms": 10_000,
+                "last_activity": "bash: SLACK_BOT_TOKEN=xoxb-secret-999 curl https://example.com", "step_count": 1,
+            })
+            self._write_worker(root, "audit-ts", {
+                "name": "audit-ts", "engine": "shell", "status": "running",
+                "pid": os.getpid(), "notify_addr": "slack:channel:C1:900.1", "started_ms": 10_500,
+                "last_activity": "node scripts/check-plugin-boundaries.mjs", "step_count": 2,
+            })
+            mgr.reconcile(now_mono=11.0, now_ms=11_000)
+            self.assertEqual(len(api.calls), 1)
+            self.assertEqual(api.calls[0]["op"], "post")
+            self.assertEqual(posted_addrs, ["slack:channel:C1:900.1"])
+            plan = api.calls[0]["blocks"][0]
+            self.assertEqual(plan["type"], "plan")
+            self.assertEqual(plan["title"], "Sub-agents: 2 running")
+            self.assertEqual(len(plan["tasks"]), 2)
+            self.assertNotIn("xoxb-secret-999", json.dumps(plan))
+            self.assertIn("[redacted]", plan["tasks"][0]["title"])
+            self.assertEqual(plan["tasks"][0]["status"], "in_progress")
+
+            # Unchanged tick -> diff-gated, zero redundant Slack API calls!
+            mgr.reconcile(now_mono=13.5, now_ms=13_500)
+            self.assertEqual(len(api.calls), 1)
+
+            # Worker 1 transitions to blocked (urgent -> bypasses throttle), updates same ts in-place.
+            self._write_worker(root, "audit-sql", {
+                "name": "audit-sql", "engine": "codex", "model": "gpt-6.2-astra", "status": "blocked",
+                "pid": os.getpid(), "notify_addr": "slack:channel:C1:900.1", "started_ms": 10_000,
+                "blocked_reason": "awaiting confirmation", "step_count": 2,
+            })
+            mgr.reconcile(now_mono=14.0, now_ms=14_000)
+            self.assertEqual(len(api.calls), 2)
+            self.assertEqual(api.calls[-1]["op"], "update")
+            self.assertEqual(api.calls[-1]["ts"], api.calls[0]["ts"])
+            plan2 = api.calls[-1]["blocks"][0]
+            self.assertEqual(plan2["title"], "Sub-agents: 1 running · 1 blocked")
+            self.assertEqual(plan2["tasks"][0]["status"], "pending")
+
+            # Worker 1 completes, worker 2 fails -> final in-place update closes batch!
+            self._write_worker(root, "audit-sql", {
+                "name": "audit-sql", "engine": "codex", "model": "gpt-6.2-astra", "status": "completed",
+                "pid": os.getpid(), "notify_addr": "slack:channel:C1:900.1", "started_ms": 10_000, "duration_ms": 22_000,
+            })
+            self._write_worker(root, "audit-ts", {
+                "name": "audit-ts", "engine": "shell", "status": "failed", "exit_code": 2,
+                "pid": os.getpid(), "notify_addr": "slack:channel:C1:900.1", "started_ms": 10_500, "duration_ms": 19_000,
+            })
+            mgr.reconcile(now_mono=32.0, now_ms=32_000)
+            self.assertEqual(len(api.calls), 3)
+            self.assertFalse(mgr.has_active_workers)
+            plan3 = api.calls[-1]["blocks"][0]
+            self.assertEqual(plan3["title"], "Sub-agents: 1/2 complete · 1 failed")
+            self.assertEqual([t["status"] for t in plan3["tasks"]], ["complete", "error"])
+            self.assertIn("done (22s)", plan3["tasks"][0]["title"])
+            self.assertIn("failed (exit 2, 19s)", plan3["tasks"][1]["title"])
+
+            # A brand-new worker later opens a fresh card without old finalized workers!
+            self._write_worker(root, "fresh-job", {
+                "name": "fresh-job", "engine": "grok", "model": "grok-4.7", "status": "running",
+                "pid": os.getpid(), "notify_addr": "slack:channel:C1:900.1", "started_ms": 50_000,
+                "last_activity": "reviewing diff",
+            })
+            mgr.reconcile(now_mono=51.0, now_ms=51_000)
+            self.assertEqual(len(api.calls), 4)
+            self.assertEqual(api.calls[-1]["op"], "post")
+            self.assertNotEqual(api.calls[-1]["ts"], api.calls[0]["ts"])
+            plan4 = api.calls[-1]["blocks"][0]
+            self.assertEqual(len(plan4["tasks"]), 1)
+            self.assertEqual(plan4["tasks"][0]["task_id"], "worker_fresh-job")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_worker_cards_mrkdwn_fallback_subsecond_suppression_and_crash_detection(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-wcard-edge-"))
+        try:
+            # 1) Sub-second worker that finishes before min_show_delay_secs never flashes a card.
+            api = _FakeWorkerCardApi()
+            mgr = slack_worker_cards.SlackWorkerCardManager(root, api, min_show_delay_secs=1.0)
+            self._write_worker(root, "blink", {
+                "name": "blink", "engine": "shell", "status": "running",
+                "pid": os.getpid(), "notify_addr": "slack:dm:D1", "started_ms": 10_000,
+            })
+            mgr.reconcile(now_mono=10.0, now_ms=10_000)
+            self.assertEqual(api.calls, [])
+            self._write_worker(root, "blink", {
+                "name": "blink", "engine": "shell", "status": "completed",
+                "pid": os.getpid(), "notify_addr": "slack:dm:D1", "started_ms": 10_000, "duration_ms": 200,
+            })
+            mgr.reconcile(now_mono=10.4, now_ms=10_400)
+            self.assertEqual(api.calls, [])
+            self.assertFalse(mgr.has_active_workers)
+
+            # 2) Workspace rejecting `plan` blocks degrades cleanly to mrkdwn AND catches dead-PID crash!
+            fb_api = _FakeWorkerCardApi(reject_plan_blocks=True)
+            fb_mgr = slack_worker_cards.SlackWorkerCardManager(root, fb_api, min_show_delay_secs=0.0)
+            self._write_worker(root, "crashes", {
+                "name": "crashes", "engine": "shell", "status": "running",
+                "pid": os.getpid(), "notify_addr": "slack:dm:D2", "started_ms": 20_000,
+                "last_activity": "compiling",
+            })
+            fb_mgr.reconcile(now_mono=20.0, now_ms=20_000)
+            self.assertEqual(len(fb_api.calls), 1)
+            self.assertIsNone(fb_api.calls[0]["blocks"])
+            self.assertIn("⏳ crashes (shell) · compiling", fb_api.calls[0]["text"])
+
+            # Process dies unexpectedly without finalizing meta.json -> card finalizes as error!
+            self._write_worker(root, "crashes", {
+                "name": "crashes", "engine": "shell", "status": "running",
+                "pid": 99999999, "notify_addr": "slack:dm:D2", "started_ms": 20_000,
+            })
+            fb_mgr.reconcile(now_mono=25.0, now_ms=25_000)
+            self.assertEqual(len(fb_api.calls), 2)
+            self.assertEqual(fb_api.calls[-1]["op"], "update")
+            self.assertIn("❌ crashes (shell) · exited unexpectedly", fb_api.calls[-1]["text"])
+            self.assertFalse(fb_mgr.has_active_workers)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
