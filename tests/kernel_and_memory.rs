@@ -483,18 +483,26 @@ fn cross_session_introspection_lists_live_active_turns_and_reads_other_transcrip
         assert_eq!(det["recent_events"].as_array().map_or(0, Vec::len), 2);
     }
 
-    // Release Thread B and verify `active_count` returns to 0!
+    // Release Thread B and verify `active_count` returns to 0 once the worker clears `run/active.json`.
     hold_b.store(false, Ordering::SeqCst);
     assert_eq!(
         wait_outbox(&layout, "slack", 2, Duration::from_secs(5)).len(),
         2
     );
-    let active_after = Command::new(agent_bin())
-        .args(["ctl", "sessions", "--active"])
-        .env("KRILL_ROOT", layout.root())
-        .output()
-        .expect("ctl sessions --active");
-    let after_json: Value = serde_json::from_slice(&active_after.stdout).expect("json");
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    let mut after_json = serde_json::json!({});
+    while Instant::now() < drain_deadline {
+        let active_after = Command::new(agent_bin())
+            .args(["ctl", "sessions", "--active"])
+            .env("KRILL_ROOT", layout.root())
+            .output()
+            .expect("ctl sessions --active");
+        after_json = serde_json::from_slice(&active_after.stdout).expect("json");
+        if after_json["active_count"] == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(after_json["active_count"], 0);
 
     stop.store(true, Ordering::Relaxed);
