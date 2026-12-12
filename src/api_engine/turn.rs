@@ -11,7 +11,10 @@ use crate::api_engine::wire::{
     evict_oldest_images_in_messages, messages_contain_images, read_step_response,
     remove_trailing_harness_note, RequestOptions, StepOutput, StopReason, StreamAbort, ToolMode,
 };
-use crate::api_engine::{ApiConfig, ApiProtocol, MIN_MAX_HISTORY_CHARS};
+use crate::api_engine::{
+    ApiConfig, ApiProtocol, DEFAULT_ANTHROPIC_MAX_TOKENS, FALLBACK_ANTHROPIC_MAX_TOKENS,
+    MIN_MAX_HISTORY_CHARS,
+};
 use crate::engine::{InterruptMask, StreamCallback, TurnInterrupt, TurnRequest};
 use crate::error::{Error, ErrorKind, Result};
 use crate::store::{fnv1a_u64, now_ms, ProgressTask, TaskStatus, TurnProgress};
@@ -174,6 +177,8 @@ pub(super) struct TurnRuntime<'a> {
     pub(super) vision_supported: &'a AtomicBool,
     pub(super) use_max_completion_tokens: &'a AtomicBool,
     pub(super) effort_supported: &'a AtomicBool,
+    pub(super) adaptive_thinking_supported: &'a AtomicBool,
+    pub(super) anthropic_max_tokens_fallback: &'a AtomicBool,
     pub(super) tool_choice_none_supported: &'a AtomicBool,
 }
 
@@ -306,6 +311,18 @@ impl TurnRuntime<'_> {
                 && self.use_max_completion_tokens.load(Ordering::Relaxed);
             effective_opts.send_effort =
                 opts.send_effort && self.effort_supported.load(Ordering::Relaxed);
+            effective_opts.send_adaptive_thinking = self.cfg.protocol == ApiProtocol::Anthropic
+                && effective_opts.send_effort
+                && opts.send_adaptive_thinking
+                && self.adaptive_thinking_supported.load(Ordering::Relaxed);
+            effective_opts.max_tokens_override = if self.cfg.protocol == ApiProtocol::Anthropic
+                && self.anthropic_max_tokens_fallback.load(Ordering::Relaxed)
+                && self.cfg.max_tokens == Some(DEFAULT_ANTHROPIC_MAX_TOKENS)
+            {
+                Some(FALLBACK_ANTHROPIC_MAX_TOKENS)
+            } else {
+                opts.max_tokens_override
+            };
             if effective_opts.tool_mode == ToolMode::DisabledKeepSchema
                 && !self.tool_choice_none_supported.load(Ordering::Relaxed)
             {
@@ -351,6 +368,32 @@ impl TurnRuntime<'_> {
                             .store(true, Ordering::Relaxed);
                         eprintln!(
                             "api_engine: switching to max_completion_tokens after HTTP {status}"
+                        );
+                        compat_retries += 1;
+                        continue;
+                    }
+                    if self.cfg.protocol == ApiProtocol::Anthropic
+                        && effective_opts.send_adaptive_thinking
+                        && self.cfg.effort.is_some()
+                        && (lower.contains("thinking") || lower.contains("adaptive"))
+                    {
+                        self.adaptive_thinking_supported
+                            .store(false, Ordering::Relaxed);
+                        eprintln!(
+                            "api_engine: disabling adaptive thinking block after HTTP {status}"
+                        );
+                        compat_retries += 1;
+                        continue;
+                    }
+                    if self.cfg.protocol == ApiProtocol::Anthropic
+                        && !self.anthropic_max_tokens_fallback.load(Ordering::Relaxed)
+                        && self.cfg.max_tokens == Some(DEFAULT_ANTHROPIC_MAX_TOKENS)
+                        && lower.contains("max_tokens")
+                    {
+                        self.anthropic_max_tokens_fallback
+                            .store(true, Ordering::Relaxed);
+                        eprintln!(
+                            "api_engine: falling back default Anthropic max_tokens to {FALLBACK_ANTHROPIC_MAX_TOKENS} after HTTP {status}"
                         );
                         compat_retries += 1;
                         continue;
@@ -568,6 +611,8 @@ impl TurnRuntime<'_> {
                 send_images: true,
                 use_max_completion_tokens: false,
                 send_effort: true,
+                send_adaptive_thinking: true,
+                max_tokens_override: None,
             },
             req.on_delta,
             &wrap_gov,
@@ -685,6 +730,8 @@ pub(super) fn run_unified_turn(
                 send_images: true,
                 use_max_completion_tokens: false,
                 send_effort: true,
+                send_adaptive_thinking: true,
+                max_tokens_override: None,
             },
             step_on_delta,
             &gov,
