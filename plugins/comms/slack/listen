@@ -48,6 +48,7 @@ from slack_lib import (
     load_participated_threads,
     parse_bot_allowlist,
     parse_slack_addr,
+    resolve_sandbox_links,
     route_slack_event,
     strip_allowlisted_bot_mentions,
 )
@@ -246,6 +247,9 @@ def main() -> None:
                                 last_failure_by_addr[addr] = (fsig, now_m)
                             elif fsig is None:
                                 last_failure_by_addr.pop(addr, None)
+
+                        if not partial and text and "sandbox:/" in text:
+                            text = resolve_sandbox_links(api, target, text)
 
                         if blocks is not None or attachments is not None:
                             api.post_rich(target, text, blocks=blocks, attachments=attachments)

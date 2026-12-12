@@ -7,7 +7,7 @@
     "listen": "listen",
     "ctl": "ctl"
   },
-  "prompt_hint": "Slack (`krill ctl comms slack`): `post` (`--blocks-json`, `--attachments-json`), `choices`, `upload` (`--title`, `--comment`), `react|unreact`, `update|delete`, `ephemeral`, `schedule` (`--help` for args).",
+  "prompt_hint": "Slack (`krill ctl comms slack`): `post` (`--blocks-json`, `--attachments-json`), `choices`, `upload` (`--title`, `--comment` — always share images/files via `upload`, never `sandbox:/` or local paths), `react|unreact`, `update|delete`, `ephemeral`, `schedule` (`--help` for args).",
   "env": {
     "required": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
     "optional": [
