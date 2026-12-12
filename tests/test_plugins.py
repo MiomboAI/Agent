@@ -4656,6 +4656,120 @@ class TestSlackWorkerCardManager(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_participated_channel_thread_followups_route_without_retagging(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="krill-thread-follow-"))
+        try:
+            threads_dir = root / "state" / "threads"
+            threads_dir.mkdir(parents=True)
+            (threads_dir / "t1.json").write_text(
+                json.dumps({
+                    "addr": "slack:channel:C0GEN:1700.100",
+                    "updated_ms": 2000,
+                }),
+                encoding="utf-8",
+            )
+            (threads_dir / "t_dm.json").write_text(
+                json.dumps({
+                    "addr": "slack:dm:D0DM",
+                    "updated_ms": 3000,
+                }),
+                encoding="utf-8",
+            )
+            loaded = set(slack_lib.load_participated_threads(root))
+            self.assertEqual(loaded, {("C0GEN", "1700.100")})
+
+            # 1) Untagged inline reply in participated channel thread -> routes directly (ambient=False)!
+            ev_follow = {
+                "type": "message",
+                "channel": "C0GEN",
+                "channel_type": "channel",
+                "user": "U0OWNER",
+                "ts": "1700.200",
+                "thread_ts": "1700.100",
+                "text": "what do you use for workers?",
+            }
+            routed = slack_lib.route_slack_event(
+                ev_follow,
+                bot_user_id="U0BOT1",
+                bridge_channel_id=None,
+                bot_allowlist={"U0BOT2"},
+                owner_ids={"U0OWNER"},
+                participated_threads=loaded,
+            )
+            self.assertIsNotNone(routed)
+            norm, ch, ts = routed
+            self.assertEqual((ch, ts), ("C0GEN", "1700.200"))
+            self.assertEqual(norm["addr"], "slack:channel:C0GEN:1700.100")
+            self.assertFalse(norm["ambient"])
+            self.assertFalse(norm["addressed_to_other"])
+
+            # 2) Top-level untagged message in same channel -> STILL ignored!
+            ev_top = {
+                "type": "message",
+                "channel": "C0GEN",
+                "channel_type": "channel",
+                "user": "U0OWNER",
+                "ts": "1700.300",
+                "text": "unrelated channel chatter",
+            }
+            self.assertIsNone(
+                slack_lib.route_slack_event(
+                    ev_top, "U0BOT1", None, {"U0BOT2"}, owner_ids={"U0OWNER"}, participated_threads=loaded
+                )
+            )
+
+            # 3) Untagged reply in a DIFFERENT thread -> STILL ignored!
+            ev_other_thread = {
+                "type": "message",
+                "channel": "C0GEN",
+                "channel_type": "channel",
+                "user": "U0OWNER",
+                "ts": "1700.400",
+                "thread_ts": "1700.399",
+                "text": "different thread",
+            }
+            self.assertIsNone(
+                slack_lib.route_slack_event(
+                    ev_other_thread, "U0BOT1", None, {"U0BOT2"}, owner_ids={"U0OWNER"}, participated_threads=loaded
+                )
+            )
+
+            # 4) Reply in participated thread explicitly tagging ANOTHER user/bot -> ambient + addressed_to_other!
+            ev_other_tag = {
+                "type": "message",
+                "channel": "C0GEN",
+                "channel_type": "channel",
+                "user": "U0OWNER",
+                "ts": "1700.500",
+                "thread_ts": "1700.100",
+                "text": "<@U0BOT2> can you also check the SQL?",
+            }
+            routed_other = slack_lib.route_slack_event(
+                ev_other_tag, "U0BOT1", None, {"U0BOT2"}, owner_ids={"U0OWNER"}, participated_threads=loaded
+            )
+            self.assertIsNotNone(routed_other)
+            self.assertTrue(routed_other[0]["ambient"])
+            self.assertTrue(routed_other[0]["addressed_to_other"])
+
+            # 5) Another allowlisted bot replying WITHOUT tagging us -> STILL dropped (zero bot loops)!
+            ev_bot = {
+                "type": "message",
+                "channel": "C0GEN",
+                "channel_type": "channel",
+                "user": "U0BOT2",
+                "bot_id": "B0BOT2",
+                "ts": "1700.600",
+                "thread_ts": "1700.100",
+                "text": "SQL looks fine.",
+            }
+            self.assertIsNone(
+                slack_lib.route_slack_event(
+                    ev_bot, "U0BOT1", None, {"U0BOT2"}, owner_ids={"U0OWNER"}, participated_threads=loaded
+                )
+            )
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

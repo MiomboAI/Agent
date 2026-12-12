@@ -122,6 +122,49 @@ def strip_allowlisted_bot_mentions(text: str, allowlist: set[str]) -> str:
     return _MENTION_RE.sub(_replace, text)
 
 
+def load_participated_threads(
+    root: Path,
+    *,
+    prefix: str = "slack",
+    max_threads: int = 4096,
+) -> list[tuple[str, str]]:
+    """Load persisted `(channel, thread_ts)` channel threads from `state/threads/*.json`."""
+    threads_dir = root / "state" / "threads"
+    if not threads_dir.is_dir():
+        return []
+    wanted_prefix = f"{prefix}:channel:"
+    scored: list[tuple[int, str, str]] = []
+    try:
+        entries = list(threads_dir.glob("*.json"))
+    except OSError:
+        return []
+    for p in entries:
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        addr = rec.get("addr")
+        if not isinstance(addr, str) or not addr.startswith(wanted_prefix):
+            continue
+        rest = addr[len(wanted_prefix) :]
+        if ":" not in rest:
+            continue
+        ch, tts = rest.split(":", 1)
+        if ch and tts and not ch.startswith("D"):
+            scored.append((int(rec.get("updated_ms") or 0), ch, tts))
+    scored.sort(key=lambda item: item[0])
+    seen: set[tuple[str, str]] = set()
+    ordered: list[tuple[str, str]] = []
+    for _, ch, tts in scored[-max_threads:]:
+        pair = (ch, tts)
+        if pair not in seen:
+            seen.add(pair)
+            ordered.append(pair)
+    return ordered
+
+
 def route_slack_event(
     event: dict[str, Any],
     bot_user_id: str,
@@ -130,6 +173,7 @@ def route_slack_event(
     prefix: str = "slack",
     owner_ids: set[str] | None = None,
     owner_only: bool = False,
+    participated_threads: Any = None,
 ) -> tuple[dict[str, Any], str, str] | None:
     user = event.get("user")
     if not isinstance(user, str) or not user or user == bot_user_id:
@@ -155,6 +199,8 @@ def route_slack_event(
         is_app_mention, implied_type = False, "im"
     elif etype == "message.channels":
         is_app_mention, implied_type = False, "channel"
+    elif etype in ("message.groups", "message.mpim"):
+        is_app_mention, implied_type = False, "group"
     else:
         return None
 
@@ -184,11 +230,18 @@ def route_slack_event(
     if is_app_mention and is_dm:
         return None
     is_bridge = bool(bridge_channel_id) and channel == bridge_channel_id
-    if not is_dm and not is_app_mention and not is_bridge:
-        return None
-
     ts = event.get("ts") if isinstance(event.get("ts"), str) else ""
     thread_ts = event.get("thread_ts") if isinstance(event.get("thread_ts"), str) else None
+    in_participated_thread = bool(
+        not is_dm
+        and participated_threads
+        and thread_ts
+        and thread_ts != ts
+        and (channel, thread_ts) in participated_threads
+    )
+    if not is_dm and not is_app_mention and not is_bridge and not in_participated_thread:
+        return None
+
     if is_dm:
         addr = f"{prefix}:dm:{channel}:{thread_ts}" if thread_ts else f"{prefix}:dm:{channel}"
     elif is_bridge and not thread_ts:
@@ -196,8 +249,12 @@ def route_slack_event(
     else:
         addr = f"{prefix}:channel:{channel}:{thread_ts or ts}"
 
-    ambient = is_bridge and not mentions_self
-    addressed_to_other = is_bridge and any(uid != bot_user_id for uid in mentioned_ids) and not mentions_self
+    addressed_to_other = (
+        (is_bridge or in_participated_thread)
+        and any(uid != bot_user_id for uid in mentioned_ids)
+        and not mentions_self
+    )
+    ambient = (is_bridge and not mentions_self) or (in_participated_thread and addressed_to_other)
     clean_text = re.sub(rf"<@{re.escape(bot_user_id)}(?:\|[^>]*)?>", "", raw_text).strip()
 
     normalized: dict[str, Any] = {
