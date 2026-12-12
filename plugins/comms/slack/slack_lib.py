@@ -55,6 +55,22 @@ def failure_banner_signature(text: str) -> str | None:
     return None
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _RESTORE_RE = re.compile("\x01(\\d+)\x02")
+_SANDBOX_MD_RE = re.compile(r"(!?)\[([^\]]*)\]\(sandbox:(/{1,3}[^)\s]+)\)")
+_SANDBOX_BARE_RE = re.compile(r"<?sandbox:(/{1,3}[^\s<>()]+)>?")
+_MAX_SANDBOX_UPLOAD_BYTES = 50 * 1024 * 1024
+_SENSITIVE_FILE_NAMES = frozenset({
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "credentials.json",
+    "auth.json",
+    "token.json",
+    "secrets.json",
+})
+_SENSITIVE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx", ".jks"})
+_SENSITIVE_DIRS = frozenset({".ssh", ".aws", ".gnupg"})
 _PROSE_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?m)^#{1,6}\s+(.+)$"), r"*\1*"),
     (re.compile(r"(?m)^\s*(?:-{3,}|\*{3,}|_{3,})\s*$"), "──────────"),
@@ -354,6 +370,122 @@ def to_slack_mrkdwn(text: str) -> str:
     body = _INLINE_CODE_RE.sub(_hold_inline, body)
     for pattern, replacement in _PROSE_RULES:
         body = pattern.sub(replacement, body)
+    return _RESTORE_RE.sub(lambda m: held[int(m.group(1))], body)
+
+
+def _is_sensitive_upload_path(path: Path) -> bool:
+    """Block auto-uploading private keys, .env files, or credential stores via sandbox: links."""
+    candidates = [path]
+    try:
+        resolved = path.resolve()
+        if resolved != path:
+            candidates.append(resolved)
+    except OSError:
+        pass
+    for p in candidates:
+        name = p.name.lower()
+        if (
+            name in _SENSITIVE_FILE_NAMES
+            or name.startswith(".env.")
+            or name.endswith(".env")
+            or p.suffix.lower() in _SENSITIVE_EXTS
+            or any(part.lower() in _SENSITIVE_DIRS for part in p.parts)
+        ):
+            return True
+    return False
+
+
+def _normalize_sandbox_path(raw_path: str) -> Path:
+    decoded = urllib.parse.unquote(raw_path)
+    return Path("/" + decoded.lstrip("/"))
+
+
+def resolve_sandbox_links(api: "SlackApi", target: SlackTarget, text: str) -> str:
+    """Auto-upload local files referenced by ChatGPT-style `sandbox:/...` links and rewrite them.
+
+    Preserves code fences and inline code untouched, deduplicates uploads when the same file is
+    referenced multiple times in one message, refuses sensitive files (`.env`, private keys, etc.),
+    and degrades gracefully if an upload fails or a path does not exist.
+    """
+    if not text or "sandbox:/" not in text:
+        return text
+
+    body, held = _hold_fences(text)
+
+    def _hold_inline(match: re.Match[str]) -> str:
+        held.append(match.group(0))
+        return f"\x01{len(held) - 1}\x02"
+
+    body = _INLINE_CODE_RE.sub(_hold_inline, body)
+    if "sandbox:/" not in body:
+        return _RESTORE_RE.sub(lambda m: held[int(m.group(1))], body)
+
+    uploaded: dict[str, str | None] = {}
+
+    def _upload_once(raw_path: str, title_hint: str) -> tuple[str | None, str]:
+        local_path = _normalize_sandbox_path(raw_path)
+        fname = local_path.name or "file"
+        try:
+            key = os.path.realpath(str(local_path))
+        except OSError:
+            key = str(local_path)
+        if key in uploaded:
+            return uploaded[key], fname
+        if not local_path.is_file() or _is_sensitive_upload_path(local_path):
+            uploaded[key] = None
+            return None, fname
+        try:
+            size = local_path.stat().st_size
+        except OSError:
+            uploaded[key] = None
+            return None, fname
+        if size <= 0 or size > _MAX_SANDBOX_UPLOAD_BYTES:
+            uploaded[key] = None
+            return None, fname
+        try:
+            res = api.upload_file(target, local_path, title=title_hint or fname)
+        except Exception as exc:
+            print(f"slack: auto-upload for sandbox:{local_path} failed: {exc}", file=sys.stderr, flush=True)
+            uploaded[key] = None
+            return None, fname
+        permalink = ""
+        files = res.get("files")
+        if isinstance(files, list):
+            for f in files:
+                if isinstance(f, dict):
+                    url = str(f.get("permalink") or f.get("url_private") or "").strip()
+                    if url:
+                        permalink = url
+                        break
+        uploaded[key] = permalink
+        return permalink, fname
+
+    def _replace_md(match: re.Match[str]) -> str:
+        label = match.group(2).strip()
+        raw_path = match.group(3)
+        res, fname = _upload_once(raw_path, label)
+        if res is None:
+            return match.group(0)
+        display = label or fname
+        if res:
+            return f"[{display}]({res})"
+        return f"{display} (uploaded to Slack)"
+
+    def _replace_bare(match: re.Match[str]) -> str:
+        raw_path = match.group(1)
+        trimmed = raw_path.rstrip(".,;:!?")
+        punct = raw_path[len(trimmed) :]
+        if not trimmed:
+            return match.group(0)
+        res, fname = _upload_once(trimmed, "")
+        if res is None:
+            return match.group(0)
+        if res:
+            return f"{res}{punct}"
+        return f"{fname} (uploaded to Slack){punct}"
+
+    body = _SANDBOX_MD_RE.sub(_replace_md, body)
+    body = _SANDBOX_BARE_RE.sub(_replace_bare, body)
     return _RESTORE_RE.sub(lambda m: held[int(m.group(1))], body)
 
 
@@ -863,6 +995,8 @@ class SlackApi:
     def send_rendered(self, target: SlackTarget, text: str) -> dict[str, Any]:
         if is_silence_text(text):
             return {"posted": False}
+        if "sandbox:/" in text:
+            text = resolve_sandbox_links(self, target, text)
         plan = plan_post(text)
         kind = plan["kind"]
         if kind == "empty":

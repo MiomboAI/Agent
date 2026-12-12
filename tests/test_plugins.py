@@ -4828,5 +4828,96 @@ class TestCodexWebSearch(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestSlackSandboxLinks(unittest.TestCase):
+    def test_resolve_sandbox_links_uploads_once_preserves_code_and_blocks_secrets(self) -> None:
+        sys.path.insert(0, str(REPO / "plugins" / "comms" / "slack"))
+        import slack_lib  # type: ignore
+
+        tmp = Path(tempfile.mkdtemp(prefix="krill-sandbox-links-"))
+        try:
+            img = tmp / "concepts.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nfake-png-bytes")
+            bare_file = tmp / "chart.jpg"
+            bare_file.write_bytes(b"\xff\xd8\xff\xe0fake-jpg")
+            secret_env = tmp / ".env"
+            secret_env.write_text("SLACK_BOT_TOKEN=xoxb-secret\n", encoding="utf-8")
+            secret_link = tmp / "innocent.png"
+            secret_link.symlink_to(secret_env)
+            auth_file = tmp / "auth.json"
+            auth_file.write_text('{"token":"secret"}', encoding="utf-8")
+
+            uploads: list[tuple[str, str | None, Path, str | None]] = []
+
+            class FakeApi:
+                def upload_file(self, target, source, *, filename=None, title=None, initial_comment=None):
+                    uploads.append((target.channel, target.thread_ts, Path(source), title))
+                    name = Path(source).name
+                    return {
+                        "posted": True,
+                        "file_id": f"F_{name}",
+                        "filename": name,
+                        "files": [{"permalink": f"https://team.slack.com/files/UBOT/F_{name}/{name}"}],
+                    }
+
+            target = slack_lib.SlackTarget(channel="C0TEST", thread_ts="1700.123")
+            api = FakeApi()
+
+            # 1) Markdown image + duplicate download link + bare URL with trailing period + code spans/fences
+            raw = (
+                f"Here are the mockups:\n"
+                f"![UI mockups](sandbox:{img})\n"
+                f"[Download full-res](sandbox:{img})\n"
+                f"Also see sandbox:{bare_file}.\n"
+                f"Keep inline `sandbox:{img}` untouched.\n"
+                f"```\nsandbox:{bare_file}\n```\n"
+            )
+            rewritten = slack_lib.resolve_sandbox_links(api, target, raw)
+
+            # Uploaded concepts.png ONCE (deduped) and chart.jpg ONCE (code fence ignored)
+            self.assertEqual(len(uploads), 2, uploads)
+            self.assertEqual(uploads[0][:3], ("C0TEST", "1700.123", img))
+            self.assertEqual(uploads[0][3], "UI mockups")
+            self.assertEqual(uploads[1][:3], ("C0TEST", "1700.123", bare_file))
+
+            self.assertIn(f"[UI mockups](https://team.slack.com/files/UBOT/F_concepts.png/concepts.png)", rewritten)
+            self.assertIn(f"[Download full-res](https://team.slack.com/files/UBOT/F_concepts.png/concepts.png)", rewritten)
+            self.assertNotIn("![UI mockups]", rewritten)
+            self.assertIn("Also see https://team.slack.com/files/UBOT/F_chart.jpg/chart.jpg.", rewritten)
+            self.assertIn(f"`sandbox:{img}`", rewritten)
+            self.assertIn(f"```\nsandbox:{bare_file}\n```", rewritten)
+
+            # Renders cleanly to Slack mrkdwn links
+            mrkdwn = slack_lib.to_slack_mrkdwn(rewritten)
+            self.assertIn("<https://team.slack.com/files/UBOT/F_concepts.png/concepts.png|UI mockups>", mrkdwn)
+
+            # 2) Sensitive files (.env, symlink to .env, auth.json) and missing paths are NEVER uploaded
+            uploads.clear()
+            bad = (
+                f"[env](sandbox:{secret_env}) "
+                f"![sneaky](sandbox:{secret_link}) "
+                f"sandbox:{auth_file} "
+                f"![missing](sandbox:{tmp / 'nope.png'})"
+            )
+            out_bad = slack_lib.resolve_sandbox_links(api, target, bad)
+            self.assertEqual(uploads, [])
+            self.assertEqual(out_bad, bad)
+
+            # 3) Upload error degrades gracefully without throwing
+            class FailingApi:
+                def upload_file(self, *args, **kwargs):
+                    raise RuntimeError("slack 500")
+
+            fail_txt = f"![pic](sandbox:{img})"
+            self.assertEqual(slack_lib.resolve_sandbox_links(FailingApi(), target, fail_txt), fail_txt)
+
+            # 4) Slack plugin prompt_hint explicitly warns against sandbox:/ and directs to upload
+            manifest = json.loads((REPO / "plugins" / "comms" / "slack" / "plugin.json").read_text(encoding="utf-8"))
+            hint = manifest.get("prompt_hint", "")
+            self.assertIn("sandbox:/", hint)
+            self.assertIn("upload", hint)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
