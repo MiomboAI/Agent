@@ -4771,5 +4771,62 @@ class TestSlackWorkerCardManager(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+class TestCodexWebSearch(unittest.TestCase):
+    def test_codex_engine_enables_live_web_search_by_default_and_honors_opt_out(self) -> None:
+        import shlex
+
+        tmp = Path(tempfile.mkdtemp(prefix="krill-codex-search-"))
+        try:
+            argv_file = tmp / "argv.txt"
+            shim = tmp / "fake-codex.sh"
+            shim.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" > {shlex.quote(str(argv_file))}\n"
+                "cat >/dev/null\n"
+                "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"sid-search-1\"}'\n"
+                "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}'\n",
+                encoding="utf-8",
+            )
+            shim.chmod(0o700)
+            run_script = REPO / "plugins" / "engines" / "codex" / "run"
+
+            def run_with(extra_env: dict[str, str]) -> str:
+                env = os.environ.copy()
+                for k in (
+                    "KRILL_MODEL",
+                    "KRILL_EFFORT",
+                    "KRILL_SERVICE_TIER",
+                    "KRILL_SESSION_ID",
+                    "CODEX_WEB_SEARCH",
+                    "KRILL_WEB_SEARCH",
+                ):
+                    env.pop(k, None)
+                env["CODEX_BIN"] = str(shim)
+                env["KRILL_WORKDIR"] = str(tmp)
+                env.update(extra_env)
+                out = subprocess.check_output([str(run_script)], input="hello", env=env, text=True)
+                self.assertEqual(json.loads(out)["response"], "ok")
+                return argv_file.read_text(encoding="utf-8").strip()
+
+            # 1) Fresh turn: top-level `--search` before `exec` by default
+            fresh_argv = run_with({})
+            self.assertTrue(fresh_argv.startswith("--search exec "), fresh_argv)
+
+            # 2) Resumed turn: top-level `--search` before `exec resume <sid>`
+            resume_argv = run_with({"KRILL_SESSION_ID": "sid-search-1"})
+            self.assertTrue(resume_argv.startswith("--search exec resume sid-search-1 "), resume_argv)
+
+            # 3) Opt-out via CODEX_WEB_SEARCH or KRILL_WEB_SEARCH
+            optout1 = run_with({"CODEX_WEB_SEARCH": "0"})
+            self.assertTrue(optout1.startswith("exec "), optout1)
+            self.assertNotIn("--search", optout1)
+
+            optout2 = run_with({"KRILL_WEB_SEARCH": "disabled"})
+            self.assertTrue(optout2.startswith("exec "), optout2)
+            self.assertNotIn("--search", optout2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
