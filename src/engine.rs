@@ -269,12 +269,18 @@ impl PluginEngine {
                 service_tier.clone().unwrap_or_default(),
             ));
         }
+        let loads_agents_md = plugin
+            .manifest
+            .get("loads_agents_md")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         eng.info = json!({
             "kind": "plugin",
             "engine": engine_name,
             "model": model,
             "effort": effort,
             "service_tier": service_tier,
+            "loads_agents_md": loads_agents_md,
             "binary": env_nonempty(&format!("{prefix}_BIN"))
                 .or_else(|| manifest_str("binary"))
                 .unwrap_or_else(|| engine_name.to_string()),
